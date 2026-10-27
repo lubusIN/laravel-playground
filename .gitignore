@@ -40,3 +40,6 @@ Thumbs.db
 # Base image build workspace & temporary template archives
 assets/laravel-base/.build/
 apps/playground/public/rootfs-*.zip
+assets/r2/
+.wrangler/
+

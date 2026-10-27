@@ -144,18 +144,14 @@ const exceeding = files.filter((f) => f.size > CLOUDFLARE_PAGES_MAX_FILE_BYTES);
 if (exceeding.length === 0) {
   console.log("  ✅ All assets comply with the 25 MiB single-file limit!");
 } else {
-  console.warn(`  ⚠️ Found ${exceeding.length} asset(s) exceeding Cloudflare Pages 25 MiB limit:`);
+  console.error(`  ❌ Found ${exceeding.length} asset(s) exceeding Cloudflare Pages 25 MiB limit:`);
   for (const f of exceeding) {
     const diff = f.size - CLOUDFLARE_PAGES_MAX_FILE_BYTES;
-    console.warn(`     • ${f.relPath}: ${formatBytes(f.size)} (+${formatBytes(diff)} over limit)`);
+    console.error(`     • ${f.relPath}: ${formatBytes(f.size)} (+${formatBytes(diff)} over limit)`);
   }
-  console.warn("\n  ℹ️ RECOMMENDATION FOR ASSETS EXCEEDING 25 MiB:");
-  console.warn("     Cloudflare Pages Free/Pro plans reject static files > 25 MiB.");
-  console.warn("     For oversized runtime binaries (such as icu.dat or experimental PHP 8.4/8.5 builds):");
-  console.warn("     1. Host oversized binaries on Cloudflare R2 (or an S3 bucket / external CDN).");
-  console.warn("     2. Or configure a Cloudflare Worker route / proxy to serve them.");
-  console.warn("     3. For PHP 8.3 (Laravel 12 default), php_8_3.wasm (~24.5 MiB) complies with the limit.");
-  hasWarnings = true;
+  console.error("\n  ℹ️ Cloudflare Pages Free/Pro plans reject static files > 25 MiB.");
+  console.error("     Configure VITE_ICU_DATA_URL to host oversized binaries on Cloudflare R2.");
+  hasErrors = true;
 }
 
 // 6. Top Largest Assets

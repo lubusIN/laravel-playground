@@ -1,6 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -17,12 +18,88 @@ const isolationHeaders = {
 
 const require = createRequire(import.meta.url);
 
+function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string }) {
+  const VIRTUAL_ID = "virtual:php-wasm-icu-data";
+  const RESOLVED_ID = "\0" + VIRTUAL_ID;
+
+  return {
+    name: "php-wasm-icu-data",
+    enforce: "pre" as const,
+    resolveId(id: string) {
+      if (id.includes("shared/icu.dat") || id.includes("icu.dat?url") || id === VIRTUAL_ID) {
+        return RESOLVED_ID;
+      }
+      return null;
+    },
+    load(id: string) {
+      if (id !== RESOLVED_ID) return null;
+
+      if (options.icuUrl) {
+        return `export default ${JSON.stringify(options.icuUrl)};`;
+      }
+
+      if (options.isBuild) {
+        this.error(
+          "Build failed: VITE_ICU_DATA_URL environment variable is required for production builds because icu.dat (29.4 MiB) exceeds Cloudflare Pages' 25 MiB limit.\n" +
+          "Upload icu.dat to Cloudflare R2 using `node tools/prepare-r2-icu.mjs` and configure VITE_ICU_DATA_URL in Cloudflare Pages."
+        );
+      }
+
+      return `export default "/__local_icu_dat__";`;
+    },
+    configureServer(server: any) {
+      server.middlewares.use(handleLocalIcu);
+    },
+    configurePreviewServer(server: any) {
+      server.middlewares.use(handleLocalIcu);
+    }
+  };
+}
+
+function handleLocalIcu(req: any, res: any, next: any) {
+  const url = (req.url?.split("?")[0] ?? "");
+  if (url === "/__local_icu_dat__") {
+    let finalPath: string | null = null;
+    try {
+      const pkgPath = require.resolve("@php-wasm/web/package.json");
+      const resolved = path.join(path.dirname(pkgPath), "shared", "icu.dat");
+      if (fs.existsSync(resolved)) finalPath = resolved;
+    } catch {}
+
+    if (!finalPath) {
+      const candidates = [
+        path.resolve(__dirname, "../../node_modules/.pnpm/@php-wasm+web@3.1.1/node_modules/@php-wasm/web/shared/icu.dat"),
+        path.resolve(__dirname, "node_modules/@php-wasm/web/shared/icu.dat")
+      ];
+      finalPath = candidates.find(c => fs.existsSync(c)) || null;
+    }
+
+    if (!finalPath) {
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("icu.dat not found in node_modules");
+      return;
+    }
+
+    const stat = fs.statSync(finalPath);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", stat.size);
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    fs.createReadStream(finalPath).pipe(res);
+    return;
+  }
+  next();
+}
+
 function phpWasmAssetUrlFix() {
   const shouldPatch = (id: string) =>
     id.includes("node_modules") && id.includes("@php-wasm") && id.split("?")[0]!.endsWith(".js");
 
   const addUrlQuery = (specifier: string) => {
     if (specifier.includes("?")) return specifier;
+    if (specifier.endsWith("icu.dat")) return specifier;
     if (specifier.endsWith(".wasm") || specifier.endsWith(".dat") || specifier.endsWith(".so")) return `${specifier}?url`;
     return specifier;
   };
@@ -240,90 +317,108 @@ function restrictedComposerProxyPlugin() {
   };
 }
 
-export default defineConfig({
-  plugins: [
-    phpWasmAssetUrlFix(),
-    tailwindMonacoIntellisenseData(),
-    devScopeFallback(),
-    restrictedComposerProxyPlugin(),
-    react(),
-    VitePWA({
-      strategies: "injectManifest",
-      srcDir: "src",
-      filename: "sw.ts",
-      injectRegister: null,
-      manifest: {
-        name: "Laravel Playground",
-        short_name: "Laravel",
-        theme_color: "#ff2d20",
-        background_color: "#f6f7f9",
-        display: "standalone",
-        start_url: "/",
-        scope: "/"
-      },
-      injectManifest: {
-        // PHP wasm is large; allow it (and other large assets) to be precached if desired.
-        // We explicitly ignore the base image zip to avoid slowing SW install.
-        maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
-        globIgnores: ["**/rootfs*.zip", "**/vendor/**", "**/assets/*worker*.js"]
-      },
-      devOptions: {
-        enabled: false,
-        type: "module"
-      }
-    })
-  ],
-  resolve: {
-    alias: [
-      {
-        find: /^ini$/,
-        replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/ini.ts")
-      }
-    ]
-  },
-  assetsInclude: ["**/*.dat", "**/*.so", "**/*.wasm"],
-  build: {
-    target: "es2022",
-    rollupOptions: {
-      input: {
-        app: path.resolve(__dirname, "index.html")
-      }
-    }
-  },
-  server: {
-    headers: isolationHeaders,
-    proxy: {
-      "/__artisan_page__": {
-        target: "https://artisan.page",
-        changeOrigin: true,
-        secure: true,
-        rewrite: (p) => p.replace(/^\/__artisan_page__/, "/api")
-      }
-    }
-  },
-  preview: {
-    headers: isolationHeaders
-  },
-  optimizeDeps: {
-    exclude: [
-      "@php-wasm/web",
-      "@php-wasm/universal",
-      "@php-wasm/web-7-4",
-      "@php-wasm/web-8-0",
-      "@php-wasm/web-8-1",
-      "@php-wasm/web-8-2",
-      "@php-wasm/web-8-3",
-      "@php-wasm/web-8-4",
-      "@php-wasm/web-8-5"
+export default defineConfig(({ command }) => {
+  const isBuild = command === "build";
+  const icuUrl = process.env.VITE_ICU_DATA_URL;
+
+  return {
+    plugins: [
+      phpWasmIcuDataPlugin({ isBuild, icuUrl }),
+      phpWasmAssetUrlFix(),
+      tailwindMonacoIntellisenseData(),
+      devScopeFallback(),
+      restrictedComposerProxyPlugin(),
+      react(),
+      VitePWA({
+        strategies: "injectManifest",
+        srcDir: "src",
+        filename: "sw.ts",
+        injectRegister: null,
+        manifest: {
+          name: "Laravel Playground",
+          short_name: "Laravel",
+          theme_color: "#ff2d20",
+          background_color: "#f6f7f9",
+          display: "standalone",
+          start_url: "/",
+          scope: "/"
+        },
+        injectManifest: {
+          // PHP wasm is large; allow it (and other large assets) to be precached if desired.
+          // We explicitly ignore the base image zip to avoid slowing SW install.
+          maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
+          globIgnores: ["**/rootfs*.zip", "**/vendor/**", "**/assets/*worker*.js"]
+        },
+        devOptions: {
+          enabled: false,
+          type: "module"
+        }
+      })
     ],
-    esbuildOptions: {
-      loader: {
-        ".so": "binary",
-        ".dat": "binary"
+    resolve: {
+      alias: [
+        {
+          find: /^ini$/,
+          replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/ini.ts")
+        },
+        {
+          find: /^@php-wasm\/web-8-4$/,
+          replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/php-wasm-8-4-stub.ts")
+        },
+        {
+          find: /^@php-wasm\/web-8-5$/,
+          replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/php-wasm-8-5-stub.ts")
+        }
+      ]
+    },
+    assetsInclude: ["**/*.dat", "**/*.so", "**/*.wasm"],
+    build: {
+      target: "es2022",
+      rollupOptions: {
+        input: {
+          app: path.resolve(__dirname, "index.html")
+        }
       }
+    },
+    server: {
+      headers: isolationHeaders,
+      proxy: {
+        "/__artisan_page__": {
+          target: "https://artisan.page",
+          changeOrigin: true,
+          secure: true,
+          rewrite: (p) => p.replace(/^\/__artisan_page__/, "/api")
+        }
+      }
+    },
+    preview: {
+      headers: isolationHeaders
+    },
+    optimizeDeps: {
+      exclude: [
+        "@php-wasm/web",
+        "@php-wasm/universal",
+        "@php-wasm/web-7-4",
+        "@php-wasm/web-8-0",
+        "@php-wasm/web-8-1",
+        "@php-wasm/web-8-2",
+        "@php-wasm/web-8-3",
+        "@php-wasm/web-8-4",
+        "@php-wasm/web-8-5"
+      ],
+      esbuildOptions: {
+        loader: {
+          ".so": "binary",
+          ".dat": "binary"
+        }
+      }
+    },
+    worker: {
+      format: "es",
+      plugins: () => [
+        phpWasmIcuDataPlugin({ isBuild, icuUrl }),
+        phpWasmAssetUrlFix()
+      ]
     }
-  },
-  worker: {
-    format: "es"
-  }
+  };
 });
