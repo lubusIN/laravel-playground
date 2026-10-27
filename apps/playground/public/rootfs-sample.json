@@ -1,0 +1,7 @@
+{
+  "files": {
+    "public/index.php": "<?php header('Content-Type: text/html; charset=utf-8'); ?><!doctype html><html><head><meta charset='utf-8'><title>Laravel Playground</title></head><body style='font-family: ui-sans-serif, system-ui; padding: 24px;'><h1>Laravel Playground (Stub)</h1><p><code>rootfs.zip</code> was not found.</p><ol><li>Run <code>pnpm base-image</code> (requires Composer + internet)</li><li>Restart dev server</li><li>Refresh this page</li></ol><p>Editing files will still work, but this is not real Laravel.</p></body></html>",
+    "routes/web.php": "<?php\n\n// This stub rootfs does not include Laravel. Build a real rootfs.zip to run actual routes.\n"
+  }
+}
+

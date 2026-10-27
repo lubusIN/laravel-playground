@@ -1,0 +1,21 @@
+import type { Config } from "tailwindcss";
+import defaultTheme from "tailwindcss/defaultTheme";
+
+export default {
+  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        bg: "#f6f7f9",
+        panel: "#ffffff",
+        border: "rgba(17, 24, 39, 0.12)",
+        muted: "#6b7280",
+        brand: "#ff2d20"
+      },
+      fontFamily: {
+        sans: ['"Instrument Sans"', ...defaultTheme.fontFamily.sans]
+      }
+    }
+  },
+  plugins: []
+} satisfies Config;

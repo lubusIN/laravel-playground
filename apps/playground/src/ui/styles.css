@@ -1,0 +1,44 @@
+@import url("https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wght@0,400..700;1,400..700&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  html,
+  body {
+    height: 100%;
+    font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  body {
+    @apply bg-bg font-sans text-slate-900;
+  }
+
+  input,
+  button,
+  select,
+  textarea,
+  optgroup {
+    font-family: inherit;
+  }
+
+  /* Monospace overrides for code & terminal contexts */
+  code,
+  kbd,
+  samp,
+  pre,
+  .mono,
+  .font-mono,
+  .monaco-editor .view-lines,
+  .monaco-editor .margin {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace !important;
+  }
+}
+

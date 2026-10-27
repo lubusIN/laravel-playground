@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Laravel browser runtime experiment</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <main>
+      <span class="badge">Isolated experiment · desktop Chromium</span>
+      <h1>Build assets in browser Linux</h1>
+      <p id="description">Runs real Node, Vite and Tailwind with bundled dependencies. Generated assets are separately tested through the Laravel PHP-WASM preview.</p>
+      <p><a href="/">Asset build test</a> · <a href="/?task=workspace">Laravel workspace build</a> · <a href="/?task=install">Package install test</a> · <a href="/?task=install&amp;fixture=transitive">Transitive install test</a> · <a href="/?task=install&amp;fixture=transitive&amp;persist=1">Persistent install test</a></p>
+      <p class="warning">The upstream emulator reserves 2,300 MiB of WASM memory. This is not a production-ready runtime.</p>
+      <div class="actions">
+        <label id="workspace-picker" hidden>Laravel workspace ZIP <input id="workspace-archive" type="file" accept=".zip,application/zip"></label>
+        <button id="run" disabled>Run browser build</button>
+        <button id="stop" class="secondary" hidden>Stop and clear runtime</button>
+        <button id="clear-state" class="secondary" hidden>Clear persisted packages</button>
+      </div>
+      <p id="status" role="status">Checking runtime image…</p>
+      <progress id="progress" hidden></progress>
+      <p id="metrics"></p>
+      <pre id="timings" aria-label="Measured runtime stages" hidden></pre>
+      <pre id="logs" aria-label="Runtime output"></pre>
+      <iframe id="preview" title="Compiled asset verification" sandbox="allow-scripts" hidden></iframe>
+    </main>
+    <script type="module" src="/main.mjs"></script>
+  </body>
+</html>

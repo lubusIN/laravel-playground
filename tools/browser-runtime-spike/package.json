@@ -1,0 +1,26 @@
+{
+  "name": "@laravel-playground/browser-runtime-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "image": "docker build --platform linux/arm64 -t laravel-playground/browser-build-spike:0.1.0 .",
+    "convert": "node convert.mjs",
+    "compress": "node compress.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test-browser.mjs",
+    "test:workspace": "node test-browser.mjs --workspace",
+    "test:install": "node test-browser.mjs --install-only",
+    "test:transitive": "node test-browser.mjs --install-only --transitive",
+    "test:persistence": "node test-browser.mjs --install-only --transitive --persistence",
+    "test:profile": "node profile-browser.mjs",
+    "test:trace": "node test-browser.mjs --install-only --trace",
+    "test:cache-disabled": "LP_COMPILE_CACHE=disabled node test-browser.mjs --install-only",
+    "test:compatibility": "node compatibility-browser.mjs",
+    "test:laravel": "node test-browser.mjs --laravel-only",
+    "test:ui": "node test-browser.mjs --ui-only"
+  },
+  "dependencies": {
+    "xterm-pty": "0.12.0"
+  }
+}

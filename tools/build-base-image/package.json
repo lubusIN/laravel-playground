@@ -1,0 +1,8 @@
+{
+  "name": "@laravel-playground/build-base-image",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ./build-base-image.mjs"
+  }
+}

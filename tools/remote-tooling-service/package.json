@@ -1,0 +1,19 @@
+{
+  "name": "@laravel-playground/local-companion",
+  "private": true,
+  "type": "module",
+  "version": "0.2.0",
+  "description": "Local companion for isolated Laravel Playground Composer and npm builds.",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "yauzl": "^3.1.3"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node server.mjs",
+    "worker-image": "docker build -f Dockerfile.worker -t laravel-playground/tooling-worker:0.2.0 ."
+  }
+}

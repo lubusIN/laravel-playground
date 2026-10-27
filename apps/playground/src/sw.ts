@@ -1,0 +1,397 @@
+/// <reference lib="webworker" />
+
+type PlaygroundConnection = {
+  clientId: string;
+  token: string;
+  connectedAt: number;
+  lastSeenAt: number;
+};
+
+type PendingReply = {
+  scope: string;
+  token: string;
+  clientId: string;
+  resolve: (value: any) => void;
+  reject: (reason?: any) => void;
+  timeoutId: number;
+};
+
+// Workbox (vite-plugin-pwa) injectManifest entrypoint.
+// @ts-expect-error __WB_MANIFEST is injected at build time by Workbox.
+self.__precacheManifest = self.__WB_MANIFEST;
+
+const connections = new Map<string, PlaygroundConnection>();
+const pendingReplies = new Map<string, PendingReply>();
+
+let previewOutboundAllowlist = new Set<string>();
+const lastNeedConnectAt = new Map<string, number>();
+
+function parsePreviewScopeFromPathname(pathname: string): { scope: string; basePath: string } | null {
+  if (!pathname.startsWith("/preview/")) return null;
+  const parts = pathname.split("/");
+  // ["", "preview", "<scope>", ...]
+  const scope = parts[2];
+  if (!scope) return null;
+  return { scope, basePath: `/preview/${scope}` };
+}
+
+function stripBasePath(pathname: string, basePath: string): string {
+  if (pathname === basePath) return "/";
+  if (pathname.startsWith(basePath + "/")) {
+    const next = pathname.slice(basePath.length);
+    return next.startsWith("/") ? next : `/${next}`;
+  }
+  return pathname || "/";
+}
+
+function toScopedLocation(location: string, requestUrl: string, basePath: string): string {
+  try {
+    const req = new URL(requestUrl, self.location.origin);
+    const loc = new URL(location, req);
+    if (loc.origin !== req.origin) {
+      // If the redirect points to localhost / 127.0.0.1 (common when Laravel default APP_URL is unset),
+      // normalize it to the current origin and scope so it does not fail with connection refused.
+      if (loc.hostname === req.hostname || loc.hostname === "localhost" || loc.hostname === "127.0.0.1") {
+        loc.protocol = req.protocol;
+        loc.host = req.host;
+      } else {
+        return loc.toString();
+      }
+    }
+
+    if (loc.pathname === basePath || loc.pathname.startsWith(basePath + "/")) return loc.toString();
+    loc.pathname = `${basePath}${loc.pathname}`.replace(/\/{2,}/g, "/");
+    return loc.toString();
+  } catch {
+    return location;
+  }
+}
+
+function removeCspDirective(directiveName: string, policy: string): string {
+  const leadingWs = /^[\u{9}\u{A}\u{C}\u{D}\u{20}]+/u;
+  const trailingWs = /[\u{9}\u{A}\u{C}\u{D}\u{20}]+$/u;
+  const ws = /[\u{9}\u{A}\u{C}\u{D}\u{20}]/u;
+  return policy
+    .split(";")
+    .filter((part) => {
+      const trimmed = part.replace(leadingWs, "").replace(trailingWs, "");
+      const [name] = trimmed.split(ws, 1);
+      return name.toLowerCase() !== directiveName.toLowerCase();
+    })
+    .join(";");
+}
+
+function upsertFrameAncestorsSelf(policy: string): string {
+  const cleaned = removeCspDirective("frame-ancestors", policy).trim().replace(/;{2,}/g, ";");
+  if (!cleaned) return "frame-ancestors 'self'";
+  return `${cleaned.replace(/;+\s*$/g, "")}; frame-ancestors 'self'`;
+}
+
+async function getConnectedClient(scope: string): Promise<{ conn: PlaygroundConnection; client: Client } | null> {
+  const conn = connections.get(scope);
+  if (!conn) return null;
+  const client = (await self.clients.get(conn.clientId)) as Client | undefined;
+  if (!client) {
+    connections.delete(scope);
+    return null;
+  }
+  return { conn, client };
+}
+
+async function requestConnect(scope: string) {
+  const now = Date.now();
+  const last = lastNeedConnectAt.get(scope) ?? 0;
+  if (now - last < 1500) return;
+  lastNeedConnectAt.set(scope, now);
+
+  const clients = await self.clients.matchAll({ includeUncontrolled: true });
+  for (const c of clients) {
+    try {
+      const u = new URL((c as any).url ?? "", self.location.origin);
+      if (u.pathname.startsWith("/preview/")) continue;
+    } catch {
+      continue;
+    }
+    c.postMessage({ type: "playground/need-connect", scope });
+  }
+}
+
+async function waitForConnectedClient(scope: string, timeoutMs: number): Promise<{ conn: PlaygroundConnection; client: Client } | null> {
+  const deadline = Date.now() + Math.max(50, timeoutMs);
+  while (Date.now() < deadline) {
+    const connected = await getConnectedClient(scope);
+    if (connected) return connected;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return null;
+}
+
+function waitForReply(requestId: string, scope: string, token: string, clientId: string): Promise<any> {
+  const timeoutMs = 25_000;
+  return new Promise((resolve, reject) => {
+    const timeoutId = self.setTimeout(() => {
+      pendingReplies.delete(requestId);
+      reject(new Error("Request timed out"));
+    }, timeoutMs);
+    pendingReplies.set(requestId, { scope, token, clientId, resolve, reject, timeoutId });
+  });
+}
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      await self.clients.claim();
+      const clients = await self.clients.matchAll({ includeUncontrolled: true });
+      for (const c of clients) {
+        c.postMessage({ type: "playground/sw-active", scriptURL: self.location.href });
+      }
+    })()
+  );
+});
+
+self.addEventListener("message", (event: ExtendableMessageEvent) => {
+  const data = (event as any).data as any;
+  const source = (event as any).source as Client | null;
+  if (!data) return;
+
+  if (data.type === "playground/ping") {
+    source?.postMessage({ type: "playground/sw-active", scriptURL: self.location.href });
+    return;
+  }
+
+  if (data.type === "playground/config") {
+    if (!source) return;
+
+    // Only allow the main app to configure, not preview clients.
+    try {
+      const u = new URL((source as any).url ?? "", self.location.origin);
+      if (u.pathname.startsWith("/preview/")) return;
+    } catch {
+      return;
+    }
+
+    const raw = Array.isArray(data.previewOutboundAllowlist) ? data.previewOutboundAllowlist : [];
+    const next = new Set<string>();
+    for (const v of raw) {
+      if (typeof v !== "string") continue;
+      try {
+        const origin = new URL(v).origin;
+        if (origin && origin !== "null") next.add(origin);
+      } catch {
+        // ignore invalid
+      }
+    }
+    previewOutboundAllowlist = next;
+    return;
+  }
+
+  if (data.type === "playground/connect") {
+    const scope = typeof data.scope === "string" ? data.scope : "";
+    const token = typeof data.token === "string" ? data.token : "";
+    if (!source || !scope || !token) return;
+
+    // Only allow the main app to connect, not preview clients.
+    try {
+      const u = new URL((source as any).url ?? "", self.location.origin);
+      if (u.pathname.startsWith("/preview/")) return;
+    } catch {
+      return;
+    }
+
+    connections.set(scope, { clientId: source.id, token, connectedAt: Date.now(), lastSeenAt: Date.now() });
+    source.postMessage({ type: "playground/connected", scope });
+    return;
+  }
+
+  if (data.type === "playground/response") {
+    const requestId = typeof data.requestId === "string" ? data.requestId : "";
+    const scope = typeof data.scope === "string" ? data.scope : "";
+    const token = typeof data.token === "string" ? data.token : "";
+    if (!requestId || !scope || !token || !source) return;
+    const pending = pendingReplies.get(requestId);
+    if (!pending) return;
+    if (pending.scope !== scope || pending.token !== token || pending.clientId !== source.id) return;
+    clearTimeout(pending.timeoutId);
+    pendingReplies.delete(requestId);
+    pending.resolve(data.response);
+    return;
+  }
+});
+
+self.addEventListener("fetch", (event: FetchEvent) => {
+  const url = new URL(event.request.url);
+  const direct = parsePreviewScopeFromPathname(url.pathname);
+  let scope = direct?.scope ?? null;
+  let basePath = direct?.basePath ?? null;
+  let scopeSource: "direct" | "referrer" | null = direct ? "direct" : null;
+  if (!scope || !basePath) {
+    try {
+      const ref = new URL(event.request.referrer);
+      const fromRef = parsePreviewScopeFromPathname(ref.pathname);
+      scope = fromRef?.scope ?? null;
+      basePath = fromRef?.basePath ?? null;
+      scopeSource = fromRef ? "referrer" : null;
+    } catch {
+      scope = null;
+      basePath = null;
+      scopeSource = null;
+    }
+  }
+
+  if (!scope || !basePath) return;
+
+  // Sandbox: outbound networking from the preview is blocked by default.
+  if (url.origin !== self.location.origin) {
+    if (previewOutboundAllowlist.has(url.origin)) {
+      event.respondWith(fetch(event.request));
+      return;
+    }
+
+    event.waitUntil(
+      (async () => {
+        const clients = await self.clients.matchAll({ includeUncontrolled: true });
+        for (const c of clients) {
+          c.postMessage({
+            type: "playground/log",
+            entry: {
+              ts: new Date().toISOString(),
+              source: "sw",
+              level: "warn",
+              message: `blocked outbound request: ${url.toString()}`,
+              data: { url: url.toString(), method: event.request.method }
+            }
+          });
+        }
+      })()
+    );
+    event.respondWith(
+      new Response("Outbound networking is disabled in this playground (MVP).", {
+        status: 403,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          "Cross-Origin-Resource-Policy": "cross-origin"
+        }
+      })
+    );
+    return;
+  }
+
+  // Keep iframe navigations scoped: if a navigation goes to an unscoped same-origin URL
+  // (e.g. clicking `<a href="/login">`), redirect it into `/preview/<scope>/...` so
+  // subsequent subresource requests keep a scoped referrer.
+  if (event.request.mode === "navigate" && scopeSource === "referrer") {
+    if (!(url.pathname === basePath || url.pathname.startsWith(basePath + "/"))) {
+      const redirectUrl = new URL(self.location.origin);
+      redirectUrl.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
+      redirectUrl.search = url.search;
+      event.respondWith(
+        new Response(null, {
+          status: 302,
+          headers: {
+            Location: redirectUrl.toString(),
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "cross-origin"
+          }
+        })
+      );
+      return;
+    }
+  }
+
+  const effectiveUrl = (() => {
+    if (url.pathname.startsWith(basePath + "/") || url.pathname === basePath) return url;
+    const next = new URL(url);
+    next.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
+    return next;
+  })();
+
+  event.respondWith(
+    (async () => {
+      let connected = await getConnectedClient(scope);
+      if (!connected) {
+        event.waitUntil(requestConnect(scope));
+        connected = await waitForConnectedClient(scope, 800);
+      }
+      if (!connected) {
+        return new Response("Playground runtime is not connected. Reload the app tab and try again.", {
+          status: 503,
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "cross-origin"
+          }
+        });
+      }
+
+      const contentType = event.request.headers.get("content-type") ?? "";
+      const bodyBytes =
+        event.request.method === "POST" || event.request.method === "PUT" || event.request.method === "PATCH" || event.request.method === "DELETE"
+          ? new Uint8Array(await event.request.clone().arrayBuffer())
+          : undefined;
+
+      const headersObj: Record<string, string> = {};
+      for (const [k, v] of event.request.headers.entries()) headersObj[k] = v;
+
+      const phpUrl = new URL(effectiveUrl);
+      phpUrl.pathname = stripBasePath(phpUrl.pathname, basePath);
+
+      const requestId = crypto.randomUUID();
+      const conn = connected.conn;
+
+      connected.client.postMessage({
+        type: "playground/request",
+        requestId,
+        scope,
+        token: conn.token,
+        req: {
+          body: bodyBytes,
+          url: phpUrl.toString(),
+          method: event.request.method,
+          headers: {
+            ...headersObj,
+            Host: phpUrl.host,
+            // Safari and Firefox don't expose User-Agent in fetch events.
+            "User-agent": self.navigator.userAgent,
+            "Content-type": contentType
+          }
+        }
+      });
+
+      const raw = await waitForReply(requestId, scope, conn.token, connected.client.id);
+
+      // Allow embedding the preview in a same-origin iframe (do not allow cross-origin framing).
+      raw.headers["x-frame-options"] = ["SAMEORIGIN"];
+      if (Array.isArray(raw.headers["content-security-policy"]) && raw.headers["content-security-policy"].length) {
+        raw.headers["content-security-policy"] = raw.headers["content-security-policy"].map((p: string) => upsertFrameAncestorsSelf(p));
+      } else {
+        raw.headers["content-security-policy"] = ["frame-ancestors 'self'"];
+      }
+
+      const locHeader = raw.headers.location || raw.headers.Location;
+      if (raw.httpStatusCode >= 300 && raw.httpStatusCode <= 399 && locHeader) {
+        const locVal = Array.isArray(locHeader) ? locHeader[0] : String(locHeader);
+        const next = toScopedLocation(locVal, effectiveUrl.toString(), basePath);
+        return new Response(null, {
+          status: raw.httpStatusCode,
+          headers: {
+            Location: next,
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "cross-origin"
+          }
+        });
+      }
+
+      const body = [101, 103, 204, 205, 304].includes(raw.httpStatusCode) ? null : raw.bytes;
+      const headers = new Headers(raw.headers);
+      headers.set("x-laravel-playground-sw", "1");
+      headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+      headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+      return new Response(body, { status: raw.httpStatusCode, headers });
+    })()
+  );
+});

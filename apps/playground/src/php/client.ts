@@ -1,0 +1,512 @@
+import { consumeAPI } from "@php-wasm/universal";
+
+export type PlaygroundStatus = {
+  ready: boolean;
+  mode: "laravel" | "stub";
+  installedLaravel: boolean;
+  rootfsZipAvailable: boolean;
+  boot?: { phase: string; message: string; progress: number | null };
+  scope: string;
+  baseUrl: string;
+};
+
+export type FsEntry = { name: string; path: string; type: "file" | "dir" };
+export type ArtisanResult = { exitCode: number; stdout: string; stderr: string };
+export type LogEntry = {
+  ts: string;
+  source: "preview" | "sw" | "worker";
+  level: "info" | "warn" | "error";
+  message: string;
+  data?: Record<string, unknown>;
+};
+
+export type TerminalPromptEvent = {
+  id: string;
+  type: string;
+  label: string;
+  placeholder?: string;
+  default?: string | boolean | number | null;
+  options?: string[] | Record<string, string> | null;
+  multiple?: boolean;
+  hidden?: boolean;
+  error?: string | null;
+  hint?: string | null;
+  bufferedOutput?: string | null;
+};
+
+export type SearchMatch = {
+  path: string;
+  line: number;
+  column: number;
+  lineText: string;
+};
+
+export type SnapshotMeta = {
+  name: string;
+  updatedAt: string;
+  bytes: number;
+};
+
+export type PhpPlatform = {
+  version: string;
+  extensions: string[];
+};
+
+export type SqliteQueryResult =
+  | {
+      ok: true;
+      kind: "rows";
+      columns: string[];
+      rows: Array<Record<string, unknown>>;
+      truncated: boolean;
+    }
+  | {
+      ok: true;
+      kind: "changes";
+      changes: number;
+    }
+  | {
+      ok: false;
+      error: string;
+      stdout?: string;
+      stderr?: string;
+    };
+
+export type PlaygroundApi = {
+  getStatus(): Promise<PlaygroundStatus>;
+  getPhpPlatform(): Promise<PhpPlatform>;
+  getPreviewUrl(): Promise<string>;
+  list(path: string): Promise<FsEntry[]>;
+  allFiles(): Promise<string[]>;
+  searchText(query: string): Promise<SearchMatch[]>;
+  mkdir(path: string): Promise<void>;
+  deletePath(path: string): Promise<void>;
+  renamePath(fromPath: string, toPath: string): Promise<void>;
+  readText(path: string): Promise<string>;
+  readBinary(path: string): Promise<Uint8Array | null>;
+  writeText(path: string, text: string): Promise<void>;
+  writeBinary(path: string, bytes: Uint8Array): Promise<void>;
+  runPhp(args: string[]): Promise<ArtisanResult>;
+  runArtisan(args: string[]): Promise<ArtisanResult>;
+  runComposer(args: string[]): Promise<ArtisanResult>;
+  submitTerminalInput(promptId: string, value: any): Promise<void>;
+  cancelTerminalInput(promptId?: string): Promise<void>;
+  sqliteListTables(): Promise<string[]>;
+  sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void>;
+  getChanges(options?: { includeVendor?: boolean }): Promise<{ added: string[]; modified: string[]; deleted: string[]; baselineReady: boolean }>;
+  setBaseline(options?: { includeVendor?: boolean }): Promise<void>;
+  revertPaths(paths: string[], options?: { includeVendor?: boolean }): Promise<void>;
+  getDiffTexts(path: string, options?: { includeVendor?: boolean }): Promise<{ baseline: string | null; current: string | null; note?: string }>;
+  listSnapshots(): Promise<SnapshotMeta[]>;
+  saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void>;
+  loadSnapshot(name: string): Promise<void>;
+  deleteSnapshot(name: string): Promise<void>;
+  reset(): Promise<void>;
+  exportZip(options?: { includeVendor?: boolean }): Promise<ArrayBuffer>;
+  request(req: unknown): Promise<unknown>;
+};
+
+let apiPromise: Promise<PlaygroundApi> | null = null;
+let scopeValue: string | null = null;
+let bridgeInstalled = false;
+let connectionToken: string | null = null;
+let connectedScope: string | null = null;
+let connectedControllerScriptUrl: string | null = null;
+let lastConnectAttemptAt = 0;
+let reconnectTimerId: number | null = null;
+
+function makeToken(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+}
+
+function emitLog(entry: LogEntry) {
+  try {
+    console.log(`[Worker Log] [${entry.level}] ${entry.message}`, entry.data ?? "");
+    window.dispatchEvent(new CustomEvent("lp:log", { detail: entry }));
+  } catch {
+    // ignore
+  }
+}
+
+function emitStatus(status: PlaygroundStatus) {
+  try {
+    window.dispatchEvent(new CustomEvent("lp:status", { detail: status }));
+  } catch {
+    // ignore
+  }
+}
+
+export function getPlaygroundApi(): Promise<PlaygroundApi> {
+  if (!apiPromise) apiPromise = create();
+  return apiPromise;
+}
+
+async function create(): Promise<PlaygroundApi> {
+  if (!connectionToken) connectionToken = makeToken();
+
+  const connectToServiceWorker = async (options?: { force?: boolean }) => {
+    if (!connectionToken) return;
+    if (!scopeValue) return;
+    if (!("serviceWorker" in navigator)) return;
+    if (!navigator.serviceWorker.controller) return;
+    const force = !!options?.force;
+    const currentCtrl = navigator.serviceWorker.controller as any;
+    const scriptUrl = typeof currentCtrl?.scriptURL === "string" ? currentCtrl.scriptURL : "";
+    if (!force && connectedScope === scopeValue && connectedControllerScriptUrl && connectedControllerScriptUrl === scriptUrl) return;
+
+    const now = Date.now();
+    if (!force && now - lastConnectAttemptAt < 800) return;
+    lastConnectAttemptAt = now;
+    try {
+      navigator.serviceWorker.controller.postMessage({ type: "playground/connect", scope: scopeValue, token: connectionToken });
+    } catch {
+      // ignore
+    }
+  };
+
+  const promptListeners = new Set<(prompt: TerminalPromptEvent) => void>();
+  const composerOutputListeners = new Set<(event: ComposerOutputEvent) => void>();
+  const worker = new Worker(new URL("./worker-thread.ts", import.meta.url), { type: "module" });
+  worker.addEventListener("message", (event) => {
+    const data = event.data as any;
+    if (data && data.type === "playground/log" && data.entry) {
+      emitLog(data.entry as LogEntry);
+      return;
+    }
+    if (data && data.type === "playground/status" && data.status) {
+      emitStatus(data.status as PlaygroundStatus);
+      return;
+    }
+    if (data && data.type === "playground/init-error") {
+      emitLog({
+        ts: new Date().toISOString(),
+        source: "worker",
+        level: "error",
+        message: "Worker init failed",
+        data: { error: String((data as any).error ?? "") }
+      });
+      return;
+    }
+    if (data && data.type === "playground/scope" && typeof data.scope === "string") {
+      scopeValue = data.scope;
+      connectToServiceWorker({ force: true }).catch(() => {});
+      return;
+    }
+    if (data && data.type === "playground/terminal-prompt" && data.prompt) {
+      const prompt = data.prompt as TerminalPromptEvent;
+      console.log("[Client] Terminal prompt received from worker:", prompt);
+      promptListeners.forEach((fn) => {
+        try {
+          fn(prompt);
+        } catch (e) {
+          console.error("Error in terminal prompt listener:", e);
+        }
+      });
+      try {
+        window.dispatchEvent(new CustomEvent("lp:terminal-prompt", { detail: prompt }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (data && data.type === "playground/composer-output" && data.data) {
+      const output = data.data as ComposerOutputEvent;
+      composerOutputListeners.forEach((fn) => {
+        try {
+          fn(output);
+        } catch (e) {
+          console.error("Error in composer output listener:", e);
+        }
+      });
+      try {
+        window.dispatchEvent(new CustomEvent("lp:composer-output", { detail: output }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+  });
+  const api = consumeAPI<PlaygroundApi>(worker as any);
+  (api as any).onTerminalPrompt = (listener: (prompt: TerminalPromptEvent) => void) => {
+    promptListeners.add(listener);
+    return () => {
+      promptListeners.delete(listener);
+    };
+  };
+  (api as any).onComposerOutput = (listener: (event: ComposerOutputEvent) => void) => {
+    composerOutputListeners.add(listener);
+    return () => {
+      composerOutputListeners.delete(listener);
+    };
+  };
+
+  // Service worker register (manual; no workbox-window).
+  if ("serviceWorker" in navigator) {
+    const swUrl = import.meta.env.DEV ? "/sw-dev.js" : "/sw.js";
+    try {
+      const sendPing = () => {
+        try {
+          navigator.serviceWorker.controller?.postMessage({ type: "playground/ping" });
+        } catch {
+          // ignore
+        }
+      };
+
+      const isOurDevController = () => {
+        const ctrl = navigator.serviceWorker.controller as any;
+        const scriptUrl = typeof ctrl?.scriptURL === "string" ? ctrl.scriptURL : "";
+        return scriptUrl.endsWith("/sw-dev.js");
+      };
+
+      // In dev it's common to have an old SW registered at the same scope
+      // (e.g. from VitePWA's /dev-sw.js). If we fail to register ours, we
+      // would silently keep the old SW and preview routing will 404.
+      const register = async () => {
+        const reg = await navigator.serviceWorker.register(swUrl, { type: "module", scope: "/" });
+        // Best effort update.
+        reg.update().catch(() => {});
+        return reg;
+      };
+
+      // Dev safety: unregister any old SWs controlling "/" before registering ours.
+      if (import.meta.env.DEV) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(
+          regs.map(async (r) => {
+            const scope = r.scope ?? "";
+            const script =
+              (r.active as any)?.scriptURL ??
+              (r.installing as any)?.scriptURL ??
+              (r.waiting as any)?.scriptURL ??
+              "";
+            if (scope === `${location.origin}/` && !String(script).endsWith("/sw-dev.js")) {
+              await r.unregister();
+            }
+          })
+        );
+      }
+
+      try {
+        await register();
+      } catch (e) {
+        if (import.meta.env.DEV) {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(
+            regs.map(async (r) => {
+              // Unregister anything controlling "/" that's not our dev SW.
+              const scope = r.scope ?? "";
+              const script = (r.active as any)?.scriptURL ?? (r.installing as any)?.scriptURL ?? (r.waiting as any)?.scriptURL ?? "";
+              if (scope === `${location.origin}/` && !script.endsWith("/sw-dev.js")) {
+                await r.unregister();
+              }
+            })
+          );
+          await register();
+        } else {
+          throw e;
+        }
+      }
+
+      if (import.meta.env.DEV) {
+        // If some other SW is controlling "/", preview will 404.
+        // Force reset once per tab session.
+        const key = "lp_sw_reloaded";
+        if (!isOurDevController() && !sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, "1");
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.unregister()));
+          setTimeout(() => window.location.reload(), 50);
+        } else if (!navigator.serviceWorker.controller && !sessionStorage.getItem(key)) {
+          // Auto-reload once so the SW takes control (required for preview routing).
+          sessionStorage.setItem(key, "1");
+          setTimeout(() => window.location.reload(), 50);
+        }
+      }
+
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        connectedScope = null;
+        connectedControllerScriptUrl = null;
+        setTimeout(sendPing, 0);
+        connectToServiceWorker({ force: true }).catch(() => {});
+        try {
+          window.dispatchEvent(
+            new CustomEvent("lp:sw-active", {
+              detail: { scriptURL: navigator.serviceWorker.controller?.scriptURL ?? "" }
+            })
+          );
+        } catch {
+          // ignore
+        }
+      });
+      await navigator.serviceWorker.ready;
+      sendPing();
+      connectToServiceWorker({ force: true }).catch(() => {});
+
+      // SW can be terminated/restarted by the browser. Keep the scope connection warm so
+      // preview requests don't intermittently 503 with "runtime not connected".
+      if (reconnectTimerId === null) {
+        reconnectTimerId = window.setInterval(() => {
+          connectToServiceWorker().catch(() => {});
+        }, 4_000);
+      }
+    } catch {
+      // Preview won't work without a SW, but file operations should.
+    }
+  }
+
+  // Bridge SW -> PHP Worker request messages.
+  if (!bridgeInstalled) {
+    bridgeInstalled = true;
+    navigator.serviceWorker?.addEventListener("message", async (event) => {
+      const data = event.data as any;
+      if (data && data.type === "playground/sw-active") {
+        window.dispatchEvent(new CustomEvent("lp:sw-active", { detail: data }));
+        connectToServiceWorker().catch(() => {});
+        return;
+      }
+      if (data && data.type === "playground/connected") {
+        // Best-effort; SW stores the mapping.
+        const scope = typeof data.scope === "string" ? data.scope : "";
+        if (scope) connectedScope = scope;
+        const ctrl = navigator.serviceWorker.controller as any;
+        connectedControllerScriptUrl = typeof ctrl?.scriptURL === "string" ? ctrl.scriptURL : connectedControllerScriptUrl;
+        return;
+      }
+      if (data && data.type === "playground/need-connect") {
+        const scope = typeof data.scope === "string" ? data.scope : "";
+        if (scope && scopeValue && scope === scopeValue) {
+          connectToServiceWorker({ force: true }).catch(() => {});
+        } else {
+          connectToServiceWorker().catch(() => {});
+        }
+        return;
+      }
+      if (data && data.type === "playground/log" && data.entry) {
+        emitLog(data.entry as LogEntry);
+        return;
+      }
+      if (!data || data.type !== "playground/request" || !data.requestId || !data.req) return;
+      if (!connectionToken || data.token !== connectionToken) return;
+      if (!scopeValue || data.scope !== scopeValue) return;
+
+      try {
+        const started = performance.now();
+        let result = await (api as any).request(data.req);
+        if (result && typeof (result as any).toRawData === "function") {
+          result = (result as any).toRawData();
+        }
+        const elapsed = Math.max(0, Math.round(performance.now() - started));
+        try {
+          const req = data.req;
+          const url = typeof req?.url === "string" ? new URL(req.url) : null;
+          const methodLabel = typeof req?.method === "string" ? req.method : "GET";
+          const status = typeof result?.httpStatusCode === "number" ? result.httpStatusCode : undefined;
+          const bytesLen =
+            result?.bytes && typeof result.bytes?.byteLength === "number"
+              ? result.bytes.byteLength
+              : Array.isArray(result?.bytes)
+                ? result.bytes.length
+                : undefined;
+          const errors = typeof result?.errors === "string" && result.errors.trim().length ? result.errors.trim() : "";
+          const level: LogEntry["level"] =
+            status && status >= 500 ? "error" : status && status >= 400 ? "warn" : errors ? "warn" : "info";
+
+          emitLog({
+            ts: new Date().toISOString(),
+            source: "preview",
+            level,
+            message: `${methodLabel} ${url ? url.pathname + url.search : ""} → ${status ?? "?"} (${elapsed}ms)`,
+            data: {
+              method: methodLabel,
+              url: url?.toString(),
+              status,
+              ms: elapsed,
+              bytes: bytesLen,
+              errors: errors ? errors.slice(0, 2000) : undefined
+            }
+          });
+        } catch {
+          // ignore
+        }
+        const target = (event as any).source ?? navigator.serviceWorker.controller ?? (await navigator.serviceWorker.ready).active;
+        target?.postMessage({
+          type: "playground/response",
+          requestId: String(data.requestId),
+          scope: scopeValue,
+          token: connectionToken,
+          response: result
+        });
+      } catch (e) {
+        const target = (event as any).source ?? navigator.serviceWorker.controller ?? (await navigator.serviceWorker.ready).active;
+        const msg = String(e);
+        const hint =
+          msg.includes("function signature mismatch")
+            ? [
+                msg,
+                "",
+                "[hint] This usually means your installed @php-wasm packages are out of sync.",
+                "Fix:",
+                "1) Stop dev server",
+                "2) corepack pnpm install --no-frozen-lockfile",
+                "3) Delete Vite cache: rm -rf node_modules/.vite",
+                "4) Reload the app (or click Clear Data on the error screen)"
+              ].join("\n")
+            : msg;
+        emitLog({
+          ts: new Date().toISOString(),
+          source: "preview",
+          level: "error",
+          message: `request handler crashed: ${msg}`,
+          data: { error: msg }
+        });
+        target?.postMessage({
+          type: "playground/response",
+          requestId: String(data.requestId),
+          scope: scopeValue,
+          token: connectionToken,
+          response: {
+            httpStatusCode: 500,
+            headers: { "content-type": ["text/plain; charset=utf-8"] },
+            bytes: new TextEncoder().encode(hint)
+          }
+        });
+      }
+    });
+  }
+
+  return api;
+}
+
+export function onTerminalPrompt(listener: (prompt: TerminalPromptEvent) => void): () => void {
+  const handler = (e: Event) => {
+    const detail = (e as CustomEvent).detail;
+    if (detail) listener(detail);
+  };
+  window.addEventListener("lp:terminal-prompt", handler);
+  return () => window.removeEventListener("lp:terminal-prompt", handler);
+}
+
+export interface ComposerOutputEvent {
+  stream: "stdout" | "stderr";
+  chunk: string;
+  timestamp: number;
+}
+
+export function onComposerOutput(listener: (event: ComposerOutputEvent) => void): () => void {
+  const handler = (e: Event) => {
+    const detail = (e as CustomEvent).detail;
+    if (detail) listener(detail);
+  };
+  window.addEventListener("lp:composer-output", handler);
+  return () => window.removeEventListener("lp:composer-output", handler);
+}
+

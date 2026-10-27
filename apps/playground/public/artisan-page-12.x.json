@@ -1,0 +1,27 @@
+[
+  {
+    "name": "migrate",
+    "description": "Run the database migrations",
+    "options": [
+      { "name": "--seed", "description": "Seed the database after migrating" },
+      { "name": "--force", "description": "Force the operation to run when in production" }
+    ]
+  },
+  {
+    "name": "db:seed",
+    "description": "Seed the database with records",
+    "options": [
+      { "name": "--class", "description": "The class name of the root seeder" },
+      { "name": "--force", "description": "Force the operation to run when in production" }
+    ]
+  },
+  { "name": "optimize:clear", "description": "Remove cached bootstrap files" },
+  { "name": "route:list", "description": "List all registered routes" },
+  { "name": "config:clear", "description": "Remove the configuration cache file" },
+  { "name": "cache:clear", "description": "Flush the application cache" },
+  { "name": "view:clear", "description": "Clear all compiled view files" },
+  { "name": "make:migration", "description": "Create a new migration file" },
+  { "name": "make:model", "description": "Create a new Eloquent model class" },
+  { "name": "make:controller", "description": "Create a new controller class" }
+]
+

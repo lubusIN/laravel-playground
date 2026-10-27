@@ -1,0 +1,32 @@
+export const transitiveFixture = Object.freeze({
+    name: 'is-odd',
+    version: '3.0.1',
+    dependency: Object.freeze({ name: 'is-number', version: '6.0.0' }),
+});
+
+export const transitiveLock = Object.freeze({
+    name: 'browser-transitive-install-probe',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+        '': {
+            name: 'browser-transitive-install-probe',
+            version: '1.0.0',
+            dependencies: { 'is-odd': '3.0.1' },
+        },
+        'node_modules/is-number': {
+            version: '6.0.0',
+            resolved: 'https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz',
+            integrity: 'sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==',
+            engines: { node: '>=0.10.0' },
+        },
+        'node_modules/is-odd': {
+            version: '3.0.1',
+            resolved: 'https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz',
+            integrity: 'sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==',
+            dependencies: { 'is-number': '^6.0.0' },
+            engines: { node: '>=4' },
+        },
+    },
+});
