@@ -2348,6 +2348,14 @@ function registerPhpBridge(instance: PHP) {
         }
 
         const ct = (res.headers.get("content-type") || "").toLowerCase();
+        if (targetUrl.includes(".json") && ct.includes("text/html")) {
+          return JSON.stringify({
+            statusCode: 502,
+            statusText: "Proxy returned HTML fallback instead of JSON. Ensure Cloudflare Pages Function is deployed or VITE_COMPOSER_PROXY_URL is set.",
+            headers: ["HTTP/1.1 502 Bad Gateway"],
+            body: ""
+          });
+        }
         const isJson = ct.includes("application/json") || ct.includes("text/json");
         const isText = isJson || ct.includes("text/") || ct.includes("xml");
 

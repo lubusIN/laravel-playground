@@ -1050,14 +1050,55 @@ export function App() {
     setComposerPackagesLoading(true);
     try {
       const q = encodeURIComponent(query.trim());
+      const directUrl = `https://packagist.org/search.json?q=${q}&per_page=20`;
       const composerProxyBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_COMPOSER_PROXY_URL)
         ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
-        : "/__composer_proxy__";
-      const searchUrl = `${composerProxyBase}?url=${encodeURIComponent(`https://packagist.org/search.json?q=${q}&per_page=20`)}`;
-      const response = await fetch(searchUrl);
-      if (!response.ok) throw new Error(`Packagist search failed (HTTP ${response.status})`);
-      const body = (await response.json()) as { results?: ComposerSearchResult[] };
-      setComposerSearchResults(Array.isArray(body.results) ? body.results : []);
+        : null;
+
+      let results: ComposerSearchResult[] | null = null;
+
+      // 1. Try explicit external proxy if configured
+      if (composerProxyBase) {
+        try {
+          const proxiedUrl = `${composerProxyBase}?url=${encodeURIComponent(directUrl)}`;
+          const response = await fetch(proxiedUrl);
+          const ct = (response.headers.get("content-type") || "").toLowerCase();
+          if (response.ok && ct.includes("application/json")) {
+            const body = (await response.json()) as { results?: ComposerSearchResult[] };
+            if (Array.isArray(body?.results)) results = body.results;
+          }
+        } catch {
+          // Fall through to direct
+        }
+      }
+
+      // 2. Try direct Packagist search (Packagist search API natively supports CORS)
+      if (!results) {
+        try {
+          const directRes = await fetch(directUrl);
+          const ct = (directRes.headers.get("content-type") || "").toLowerCase();
+          if (directRes.ok && ct.includes("application/json")) {
+            const body = (await directRes.json()) as { results?: ComposerSearchResult[] };
+            if (Array.isArray(body?.results)) results = body.results;
+          }
+        } catch {
+          // Fall through to local proxy
+        }
+      }
+
+      // 3. Fallback to local proxy /__composer_proxy__
+      if (!results) {
+        const proxiedUrl = `/__composer_proxy__?url=${encodeURIComponent(directUrl)}`;
+        const response = await fetch(proxiedUrl);
+        const ct = (response.headers.get("content-type") || "").toLowerCase();
+        if (!response.ok || !ct.includes("application/json")) {
+          throw new Error("Could not search Packagist. Please check your internet connection.");
+        }
+        const body = (await response.json()) as { results?: ComposerSearchResult[] };
+        if (Array.isArray(body?.results)) results = body.results;
+      }
+
+      setComposerSearchResults(results || []);
     } catch (error) {
       setComposerSearchResults([]);
       setComposerPackagesError(error instanceof Error ? error.message : String(error));
@@ -1080,7 +1121,13 @@ export function App() {
         : "/__composer_proxy__";
       const metaUrl = `${composerProxyBase}?url=${encodeURIComponent(`https://repo.packagist.org/p2/${packageName}.json`)}`;
       const response = await fetch(metaUrl);
-      if (!response.ok) throw new Error(`Could not load package metadata for ${packageName} (HTTP ${response.status})`);
+      const ct = (response.headers.get("content-type") || "").toLowerCase();
+      if (!response.ok || !ct.includes("application/json")) {
+        if (ct.includes("text/html")) {
+          throw new Error(`Composer proxy at "${composerProxyBase}" returned HTML instead of package JSON. Please ensure Cloudflare Pages Function is deployed or VITE_COMPOSER_PROXY_URL is set.`);
+        }
+        throw new Error(`Could not load package metadata for ${packageName} (HTTP ${response.status})`);
+      }
       const data = await response.json();
       const versionsList = data?.packages?.[packageName] || [];
       let targetVersionObj: any = null;
