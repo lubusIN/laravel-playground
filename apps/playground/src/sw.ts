@@ -22,6 +22,7 @@ self.__precacheManifest = self.__WB_MANIFEST;
 
 const connections = new Map<string, PlaygroundConnection>();
 const pendingReplies = new Map<string, PendingReply>();
+const previewClients = new Map<string, { scope: string; basePath: string }>();
 
 let previewOutboundAllowlist = new Set<string>();
 const lastNeedConnectAt = new Map<string, number>();
@@ -85,6 +86,21 @@ function upsertFrameAncestorsSelf(policy: string): string {
   const cleaned = removeCspDirective("frame-ancestors", policy).trim().replace(/;{2,}/g, ";");
   if (!cleaned) return "frame-ancestors 'self'";
   return `${cleaned.replace(/;+\s*$/g, "")}; frame-ancestors 'self'`;
+}
+
+function toFetchHeaders(rawHeaders: Record<string, string | string[]> | undefined): Headers {
+  const headers = new Headers();
+  if (!rawHeaders || typeof rawHeaders !== "object") return headers;
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === "string") headers.append(key, item);
+      }
+    } else if (typeof value === "string") {
+      headers.set(key, value);
+    }
+  }
+  return headers;
 }
 
 async function getConnectedClient(scope: string): Promise<{ conn: PlaygroundConnection; client: Client } | null> {
@@ -224,35 +240,90 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 
 self.addEventListener("fetch", (event: FetchEvent) => {
   const url = new URL(event.request.url);
+
+  // 1. Direct preview scope from URL pathname
   const direct = parsePreviewScopeFromPathname(url.pathname);
   let scope = direct?.scope ?? null;
   let basePath = direct?.basePath ?? null;
-  let scopeSource: "direct" | "referrer" | null = direct ? "direct" : null;
+  let scopeSource: "direct" | "referrer" | "client" | null = direct ? "direct" : null;
+
+  // Track resultingClientId on navigations to a preview URL
+  if (event.request.mode === "navigate" && direct && (event as any).resultingClientId) {
+    previewClients.set((event as any).resultingClientId, direct);
+  }
+
+  // 2. Scope from referrer
   if (!scope || !basePath) {
     try {
       const ref = new URL(event.request.referrer);
       const fromRef = parsePreviewScopeFromPathname(ref.pathname);
-      scope = fromRef?.scope ?? null;
-      basePath = fromRef?.basePath ?? null;
-      scopeSource = fromRef ? "referrer" : null;
+      if (fromRef) {
+        scope = fromRef.scope;
+        basePath = fromRef.basePath;
+        scopeSource = "referrer";
+      }
     } catch {
-      scope = null;
-      basePath = null;
-      scopeSource = null;
+      // ignore invalid referrer
     }
   }
 
-  if (!scope || !basePath) return;
+  // 3. Scope from cached preview client
+  if (!scope && event.clientId && previewClients.has(event.clientId)) {
+    const cached = previewClients.get(event.clientId)!;
+    scope = cached.scope;
+    basePath = cached.basePath;
+    scopeSource = "client";
+  }
 
-  // Sandbox: outbound networking from the preview is blocked by default.
-  if (url.origin !== self.location.origin) {
-    if (previewOutboundAllowlist.has(url.origin)) {
-      event.respondWith(fetch(event.request));
-      return;
-    }
+  // Do not intercept non-preview host traffic:
+  // If the request originates from a known main app client window, do not treat it as a preview request.
+  const isKnownMainAppClient = event.clientId
+    ? Array.from(connections.values()).some((c) => c.clientId === event.clientId)
+    : false;
 
-    event.waitUntil(
-      (async () => {
+  // Fast-path: if neither scope nor potential preview client, let Vite/host handle synchronously
+  const mightBePreviewClient = !scope && !!event.clientId && !isKnownMainAppClient && url.origin === self.location.origin;
+  if (!scope && !mightBePreviewClient) {
+    return;
+  }
+
+  event.respondWith(
+    (async () => {
+      // 4. Asynchronous client lookup if scope was not resolved synchronously
+      if (!scope && event.clientId) {
+        try {
+          const client = await self.clients.get(event.clientId);
+          if (client && client.url) {
+            const clientUrl = new URL(client.url, self.location.origin);
+            const fromClient = parsePreviewScopeFromPathname(clientUrl.pathname);
+            if (fromClient) {
+              scope = fromClient.scope;
+              basePath = fromClient.basePath;
+              scopeSource = "client";
+              previewClients.set(event.clientId, fromClient);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // If still no scope found, pass through to network
+      if (!scope || !basePath) {
+        return fetch(event.request);
+      }
+
+      // Register this client for future preview subresource requests (e.g. dynamic imports, fonts, images)
+      if (event.clientId) {
+        previewClients.set(event.clientId, { scope, basePath });
+      }
+
+      // Sandbox: outbound networking from the preview is blocked by default.
+      if (url.origin !== self.location.origin) {
+        if (previewOutboundAllowlist.has(url.origin)) {
+          return fetch(event.request);
+        }
+
         const clients = await self.clients.matchAll({ includeUncontrolled: true });
         for (const c of clients) {
           c.postMessage({
@@ -266,52 +337,43 @@ self.addEventListener("fetch", (event: FetchEvent) => {
             }
           });
         }
-      })()
-    );
-    event.respondWith(
-      new Response("Outbound networking is disabled in this playground (MVP).", {
-        status: 403,
-        headers: {
-          "content-type": "text/plain; charset=utf-8",
-          "Cross-Origin-Embedder-Policy": "require-corp",
-          "Cross-Origin-Resource-Policy": "cross-origin"
-        }
-      })
-    );
-    return;
-  }
 
-  // Keep iframe navigations scoped: if a navigation goes to an unscoped same-origin URL
-  // (e.g. clicking `<a href="/login">`), redirect it into `/preview/<scope>/...` so
-  // subsequent subresource requests keep a scoped referrer.
-  if (event.request.mode === "navigate" && scopeSource === "referrer") {
-    if (!(url.pathname === basePath || url.pathname.startsWith(basePath + "/"))) {
-      const redirectUrl = new URL(self.location.origin);
-      redirectUrl.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
-      redirectUrl.search = url.search;
-      event.respondWith(
-        new Response(null, {
-          status: 302,
+        return new Response("Outbound networking is disabled in this playground (MVP).", {
+          status: 403,
           headers: {
-            Location: redirectUrl.toString(),
+            "content-type": "text/plain; charset=utf-8",
             "Cross-Origin-Embedder-Policy": "require-corp",
             "Cross-Origin-Resource-Policy": "cross-origin"
           }
-        })
-      );
-      return;
-    }
-  }
+        });
+      }
 
-  const effectiveUrl = (() => {
-    if (url.pathname.startsWith(basePath + "/") || url.pathname === basePath) return url;
-    const next = new URL(url);
-    next.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
-    return next;
-  })();
+      // Keep iframe navigations scoped: if a navigation goes to an unscoped same-origin URL
+      // (e.g. clicking `<a href="/login">`), redirect it into `/preview/<scope>/...` so
+      // subsequent subresource requests keep a scoped referrer.
+      if (event.request.mode === "navigate" && (scopeSource === "referrer" || scopeSource === "client")) {
+        if (!(url.pathname === basePath || url.pathname.startsWith(basePath + "/"))) {
+          const redirectUrl = new URL(self.location.origin);
+          redirectUrl.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
+          redirectUrl.search = url.search;
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: redirectUrl.toString(),
+              "Cross-Origin-Embedder-Policy": "require-corp",
+              "Cross-Origin-Resource-Policy": "cross-origin"
+            }
+          });
+        }
+      }
 
-  event.respondWith(
-    (async () => {
+      const effectiveUrl = (() => {
+        if (url.pathname.startsWith(basePath + "/") || url.pathname === basePath) return url;
+        const next = new URL(url);
+        next.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");
+        return next;
+      })();
+
       let connected = await getConnectedClient(scope);
       if (!connected) {
         event.waitUntil(requestConnect(scope));
@@ -372,25 +434,26 @@ self.addEventListener("fetch", (event: FetchEvent) => {
         raw.headers["content-security-policy"] = ["frame-ancestors 'self'"];
       }
 
-      const locHeader = raw.headers.location || raw.headers.Location;
+      const locHeader = raw.headers?.location || raw.headers?.Location;
       if (raw.httpStatusCode >= 300 && raw.httpStatusCode <= 399 && locHeader) {
         const locVal = Array.isArray(locHeader) ? locHeader[0] : String(locHeader);
         const next = toScopedLocation(locVal, effectiveUrl.toString(), basePath);
+        const headers = toFetchHeaders(raw.headers);
+        headers.set("Location", next);
+        headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+        headers.set("Cross-Origin-Resource-Policy", "cross-origin");
         return new Response(null, {
           status: raw.httpStatusCode,
-          headers: {
-            Location: next,
-            "Cross-Origin-Embedder-Policy": "require-corp",
-            "Cross-Origin-Resource-Policy": "cross-origin"
-          }
+          headers
         });
       }
 
       const body = [101, 103, 204, 205, 304].includes(raw.httpStatusCode) ? null : raw.bytes;
-      const headers = new Headers(raw.headers);
+      const headers = toFetchHeaders(raw.headers);
       headers.set("x-laravel-playground-sw", "1");
       headers.set("Cross-Origin-Embedder-Policy", "require-corp");
       headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+      headers.set("Access-Control-Allow-Origin", "*");
       return new Response(body, { status: raw.httpStatusCode, headers });
     })()
   );

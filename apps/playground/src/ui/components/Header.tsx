@@ -1,0 +1,444 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
+
+export type HeaderProps = {
+  projectName: string;
+  filesOpen: boolean;
+  onToggleSidebar: () => void;
+  onOpenSearch: (mode?: "files" | "code") => void;
+  // Project management actions
+  recentProjects?: RecentProjectItem[];
+  isDuplicating?: boolean;
+  onSwitchProject?: (projectId: string) => void;
+  onOpenSnapshots: () => void;
+  onRenameProject: () => void;
+  onDuplicateProject: () => void;
+  onDeleteProject: () => void;
+  onOpenWelcome?: () => void;
+  onNewProject?: () => void;
+  // Workspace / project actions (optional/overflow)
+  onReset?: () => void;
+  onOpenImport?: () => void;
+  onOpenExport?: () => void;
+  onOpenSettings?: () => void;
+  // Save & changes
+  saveStatus: "saved" | "saving" | "unsaved" | "failed";
+  dirty: boolean;
+  onSave: () => void;
+  changesCount: number;
+  onOpenChanges: () => void;
+  // Build assets
+  buildState: "idle" | "ready" | "installing" | "building" | "completed" | "failed";
+  buildError?: string | null;
+  assetsStale?: boolean;
+  onBuildAssets: () => void;
+  // Auto refresh & build toggles
+  autoRefresh?: boolean;
+  autoBuild?: boolean;
+  onToggleAutoRefresh?: () => void;
+  onToggleAutoBuild?: () => void;
+  // Keyboard shortcuts & tooling
+  onOpenKeyboardShortcuts?: () => void;
+  onOpenRemoteTooling?: () => void;
+  onOpenHelp?: () => void;
+  // Secondary / overflow actions
+  onOpenPackages?: () => void;
+  onOpenTerminal?: () => void;
+  onOpenDatabase?: () => void;
+  onOpenLogs?: () => void;
+};
+
+export function Header({
+  projectName,
+  filesOpen,
+  onToggleSidebar,
+  onOpenSearch,
+  recentProjects = [],
+  isDuplicating = false,
+  onSwitchProject,
+  onOpenSnapshots,
+  onRenameProject,
+  onDuplicateProject,
+  onDeleteProject,
+  onOpenWelcome,
+  onNewProject,
+  onReset,
+  onOpenImport,
+  onOpenExport,
+  onOpenSettings,
+  saveStatus,
+  dirty,
+  onSave,
+  changesCount,
+  onOpenChanges,
+  buildState,
+  buildError,
+  assetsStale = false,
+  onBuildAssets,
+  autoRefresh = true,
+  autoBuild = false,
+  onToggleAutoRefresh,
+  onToggleAutoBuild,
+  onOpenKeyboardShortcuts,
+  onOpenRemoteTooling,
+  onOpenHelp,
+  onOpenPackages,
+  onOpenTerminal,
+  onOpenDatabase,
+  onOpenLogs
+}: HeaderProps) {
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Close overflow menu on outside click or Escape, and support Arrow navigation
+  useEffect(() => {
+    if (!overflowMenuOpen) return;
+
+    function handleDown(e: MouseEvent) {
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+        setOverflowMenuOpen(false);
+      }
+    }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOverflowMenuOpen(false);
+        const trigger = overflowMenuRef.current?.querySelector<HTMLButtonElement>("button");
+        trigger?.focus();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const menu = overflowMenuRef.current;
+        if (!menu) return;
+        const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>("[role='menu'] button:not([disabled])"));
+        if (buttons.length === 0) return;
+        e.preventDefault();
+        const activeIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        if (e.key === "ArrowDown") {
+          const next = activeIdx >= 0 && activeIdx < buttons.length - 1 ? activeIdx + 1 : 0;
+          buttons[next]?.focus();
+        } else {
+          const prev = activeIdx > 0 ? activeIdx - 1 : buttons.length - 1;
+          buttons[prev]?.focus();
+        }
+      }
+    }
+    window.addEventListener("mousedown", handleDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("mousedown", handleDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [overflowMenuOpen]);
+
+  const isMac = typeof navigator !== "undefined" && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+
+  return (
+    <header className="relative z-30 flex h-[60px] w-full shrink-0 select-none items-center justify-between border-b border-[#E5E7EB] bg-white px-4 text-[#171717]">
+      {/* LEFT: Sidebar Toggle & Project Dropdown */}
+      <div className="flex items-center gap-2.5 shrink-0 z-10">
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          aria-label={filesOpen ? "Collapse sidebar" : "Expand sidebar"}
+          title={filesOpen ? "Collapse sidebar" : "Expand sidebar"}
+          className={`flex h-9 w-9 items-center justify-center rounded-lg border transition ${
+            filesOpen
+              ? "border-[#E5E7EB] bg-[#F4F4F5] text-[#171717]"
+              : "border-[#E5E7EB] bg-white text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717]"
+          }`}
+        >
+          <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <rect x="3" y="3" width="18" height="18" rx="2" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M9 3v18" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+
+        {/* Project Name Dropdown (Recent, Switch, Rename, Duplicate, Delete) */}
+        <ProjectDropdown
+          projectName={projectName}
+          recentProjects={recentProjects}
+          isDuplicating={isDuplicating}
+          onSwitchProject={onSwitchProject}
+          onOpenSnapshots={onOpenSnapshots}
+          onRenameProject={onRenameProject}
+          onDuplicateProject={onDuplicateProject}
+          onDeleteProject={onDeleteProject}
+          onOpenWelcome={onOpenWelcome}
+          onNewProject={onNewProject}
+        />
+      </div>
+
+      {/* CENTER: Global Search Bar (True centered) */}
+      <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-[280px] sm:max-w-[360px] md:max-w-[420px] px-2 sm:px-4 flex justify-center">
+        <button
+          type="button"
+          onClick={() => onOpenSearch("files")}
+          className="pointer-events-auto group flex h-9 w-full items-center justify-between rounded-lg border border-[#E5E7EB] bg-[#FAFAFA] px-3 text-xs text-[#171717] shadow-2xs transition hover:border-slate-300 hover:bg-[#F4F4F5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F52B26]/20 focus-visible:border-[#F52B26]"
+          title="Search files across project (⌘K or ⌘P)"
+        >
+          <div className="flex items-center gap-2 truncate">
+            <svg
+              className="h-4 w-4 text-[#71717A] group-hover:text-[#171717] transition-colors shrink-0"
+              viewBox="0 0 20 20"
+              fill="currentColor"
+            >
+              <path
+                fillRule="evenodd"
+                d="M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM2 9a7 7 0 1 1 12.452 4.391l3.328 3.329a.75.75 0 1 1-1.06 1.06l-3.329-3.328A7 7 0 0 1 2 9Z"
+                clipRule="evenodd"
+              />
+            </svg>
+            <span className="truncate text-[#71717A] group-hover:text-[#171717] transition-colors font-normal">
+              Search files...
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0 ml-2">
+            <kbd className="rounded border border-[#E5E7EB] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#71717A] shadow-2xs group-hover:border-slate-300">
+              {isMac ? "⌘ K" : "Ctrl+K"}
+            </kbd>
+          </div>
+        </button>
+      </div>
+
+      {/* RIGHT: Save status, Changes button, Build Assets, Overflow */}
+      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 z-10">
+        {/* Save Status (Quiet status indicator) */}
+        {saveStatus === "saving" ? (
+          <div className="flex h-9 items-center gap-1.5 px-2.5 text-xs text-[#71717A]" title="Saving changes…">
+            <svg className="h-4 w-4 animate-spin text-[#71717A] shrink-0" viewBox="0 0 24 24" fill="none">
+              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
+            </svg>
+            <span className="hidden sm:inline">Saving…</span>
+          </div>
+        ) : dirty || saveStatus === "unsaved" ? (
+          <button
+            type="button"
+            onClick={onSave}
+            className="flex h-9 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-xs font-medium text-[#171717] transition hover:bg-[#F4F4F5] hover:border-[#E5E7EB]"
+            title="Unsaved changes. Click to save (⌘S)"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-[#F52B26] shrink-0" />
+            <span>Save</span>
+          </button>
+        ) : saveStatus === "failed" ? (
+          <button
+            type="button"
+            onClick={onSave}
+            className="flex h-9 items-center gap-1.5 rounded-lg border border-red-200/50 px-2.5 text-xs font-medium text-[#F52B26] transition hover:bg-red-50"
+            title="Save failed. Click to retry."
+          >
+            <svg className="h-4 w-4 text-[#F52B26] shrink-0" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd" />
+            </svg>
+            <span>Save failed</span>
+          </button>
+        ) : (
+          <div className="flex h-9 items-center gap-1.5 px-2.5 text-xs text-[#71717A]" title="All changes saved">
+            <svg className="h-4 w-4 text-[#16A36A] shrink-0" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
+            </svg>
+            <span className="hidden sm:inline">Saved</span>
+          </div>
+        )}
+
+        {/* Changes Button (Ghost / text style) */}
+        <button
+          type="button"
+          onClick={onOpenChanges}
+          title="View changes"
+          className="group flex h-9 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-xs font-medium text-[#171717] transition hover:bg-[#F4F4F5] hover:border-[#E5E7EB]"
+        >
+          <svg className="h-4 w-4 text-[#71717A] group-hover:text-[#171717] transition-colors shrink-0" viewBox="0 0 24 24" fill="currentColor">
+            <path fillRule="evenodd" d="M15.97 2.47a.75.75 0 0 1 1.06 0l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H7.5a.75.75 0 0 1 0-1.5h11.69l-3.22-3.22a.75.75 0 0 1 0-1.06Zm-7.94 9a.75.75 0 0 1 0 1.06l-3.22 3.22H16.5a.75.75 0 0 1 0 1.5H4.81l3.22 3.22a.75.75 0 1 1-1.06 1.06l-4.5-4.5a.75.75 0 0 1 0-1.06l4.5-4.5a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
+          </svg>
+          <span className="hidden sm:inline">Changes</span>
+          {changesCount > 0 ? (
+            <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-50 border border-red-200/80 px-1 text-[10px] font-semibold text-[#F52B26]">
+              {changesCount}
+            </span>
+          ) : null}
+        </button>
+
+        {/* Build Assets Button (Primary recognized action) */}
+        <button
+          type="button"
+          onClick={onBuildAssets}
+          disabled={buildState === "building" || buildState === "installing"}
+          title={
+            buildState === "failed" && buildError
+              ? `Build failed: ${buildError}. Click to retry.`
+              : assetsStale
+              ? "Frontend source changes detected — click to build assets"
+              : "Build frontend assets with Vite & Vivari"
+          }
+          className={`flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition shadow-2xs ${
+            buildState === "installing" || buildState === "building"
+              ? "border-amber-300 bg-amber-50 text-amber-800 animate-pulse"
+              : buildState === "completed"
+              ? "border-emerald-300 bg-emerald-50 text-[#16A36A]"
+              : buildState === "failed"
+              ? "border-red-300 bg-red-50 text-[#F52B26]"
+              : assetsStale
+              ? "border-amber-300 bg-amber-50/70 text-amber-900 hover:bg-amber-100/70"
+              : "border-[#E5E7EB] bg-white text-[#171717] hover:bg-[#F4F4F5] hover:border-slate-300 active:bg-slate-100"
+          }`}
+        >
+          {buildState === "building" || buildState === "installing" ? (
+            <svg className="h-4 w-4 animate-spin text-amber-600 shrink-0" viewBox="0 0 24 24" fill="none">
+              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
+            </svg>
+          ) : buildState === "completed" ? (
+            <svg className="h-4 w-4 text-[#16A36A] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="m4.5 12.75 6 6 9-13.5" />
+            </svg>
+          ) : buildState === "failed" ? (
+            <svg className="h-4 w-4 text-[#F52B26] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
+            </svg>
+          ) : (
+            <svg className="h-4 w-4 text-[#F52B26] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z" />
+            </svg>
+          )}
+          <span className="hidden sm:inline">
+            {buildState === "installing"
+              ? "Installing…"
+              : buildState === "building"
+              ? "Building…"
+              : buildState === "completed"
+              ? "Built"
+              : buildState === "failed"
+              ? "Build failed"
+              : assetsStale
+              ? "Build Needed"
+              : "Build Assets"}
+          </span>
+          {assetsStale && (buildState === "idle" || buildState === "ready") ? (
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
+          ) : null}
+        </button>
+
+        {/* Overflow Menu (···) — Compact borderless icon button */}
+        <div className="relative" ref={overflowMenuRef}>
+          <button
+            type="button"
+            onClick={() => setOverflowMenuOpen((o) => !o)}
+            aria-label="More actions"
+            title="More actions"
+            aria-haspopup="menu"
+            aria-expanded={overflowMenuOpen}
+            className={`flex h-9 w-9 items-center justify-center rounded-lg border transition ${
+              overflowMenuOpen
+                ? "border-[#E5E7EB] bg-[#F4F4F5] text-[#171717]"
+                : "border-transparent text-[#71717A] hover:border-[#E5E7EB] hover:bg-[#F4F4F5] hover:text-[#171717]"
+            }`}
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
+              <circle cx="12" cy="12" r="1.75" />
+              <circle cx="6" cy="12" r="1.75" />
+              <circle cx="18" cy="12" r="1.75" />
+            </svg>
+          </button>
+
+          {overflowMenuOpen ? (
+            <div
+              role="menu"
+              aria-label="More options"
+              className="absolute right-0 top-full mt-1.5 w-[250px] rounded-xl border border-[#E5E7EB] bg-white p-1 text-xs text-[#171717] shadow-xl ring-1 ring-black/5 z-50 animate-in fade-in slide-in-from-top-1 duration-150"
+            >
+              {/* AUTOMATION Section */}
+              <div className="px-3 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-[#71717A] uppercase">
+                Automation
+              </div>
+              <div className="space-y-0.5">
+                {onToggleAutoRefresh ? (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoRefresh}
+                    onClick={onToggleAutoRefresh}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-xs text-[#171717] hover:bg-[#F4F4F5] transition cursor-pointer"
+                  >
+                    <span className="font-medium text-[#171717]">Auto Refresh</span>
+                    <span className={`text-[11px] font-semibold ${autoRefresh ? "text-[#171717]" : "text-[#71717A]"}`}>
+                      {autoRefresh ? "On" : "Off"}
+                    </span>
+                  </button>
+                ) : null}
+
+                {onToggleAutoBuild ? (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoBuild}
+                    onClick={onToggleAutoBuild}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-xs text-[#171717] hover:bg-[#F4F4F5] transition cursor-pointer"
+                  >
+                    <span className="font-medium text-[#171717]">Auto Build</span>
+                    <span className={`text-[11px] font-semibold ${autoBuild ? "text-[#171717]" : "text-[#71717A]"}`}>
+                      {autoBuild ? "On" : "Off"}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+
+              {/* WORKSPACE Section */}
+              <div className="my-1 border-t border-[#E5E7EB]" />
+              <div className="px-3 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-[#71717A] uppercase">
+                Workspace
+              </div>
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    onOpenKeyboardShortcuts?.();
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs text-[#171717] hover:bg-[#F4F4F5] transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <svg className="h-4 w-4 text-[#71717A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <rect x="2" y="4" width="20" height="16" rx="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M6 12h.001M10 12h.001M14 12h.001M18 12h.001M8 16h8" />
+                    </svg>
+                    <span className="font-medium text-[#171717]">Keyboard Shortcuts</span>
+                  </div>
+                  <kbd className="text-[10px] text-[#71717A] font-mono border border-[#E5E7EB] rounded px-1 py-0.5 bg-[#F4F4F5]">
+                    {isMac ? "⌘/" : "Ctrl+/"}
+                  </kbd>
+                </button>
+              </div>
+
+              {/* HELP & FEEDBACK (only shown if real destination provided) */}
+              {onOpenHelp ? (
+                <>
+                  <div className="my-1 border-t border-[#E5E7EB]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOverflowMenuOpen(false);
+                      onOpenHelp();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-xs text-[#171717] hover:bg-[#F4F4F5] transition cursor-pointer"
+                  >
+                    <svg className="h-4 w-4 text-[#71717A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <circle cx="12" cy="12" r="10" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3m.08 4h.01" />
+                    </svg>
+                    <span className="font-medium text-[#171717]">Help &amp; Feedback</span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </header>
+  );
+}

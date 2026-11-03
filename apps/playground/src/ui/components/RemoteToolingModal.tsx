@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ToolingJobView } from "../remoteTooling/jobs";
 import type { RemoteToolingConfig, ToolingCacheStats } from "../remoteTooling/types";
 import { ToolingJobPanel } from "./ToolingJobPanel";
+import { ModalTitle } from "./ModalTitle";
 
 export function RemoteToolingModal({
   open,
@@ -78,7 +79,7 @@ export function RemoteToolingModal({
               </svg>
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-900 tracking-tight">Local Companion</h2>
+              <ModalTitle>Local Companion</ModalTitle>
               <p className="text-xs text-slate-500 mt-0.5">
                 Run <span className="font-mono">composer</span> and <span className="font-mono">npm</span> locally in an isolated container
               </p>

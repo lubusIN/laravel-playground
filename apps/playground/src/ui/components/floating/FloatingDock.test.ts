@@ -1,0 +1,241 @@
+import { describe, it, expect, vi } from "vitest";
+import React from "react";
+import fs from "fs";
+import path from "path";
+import { renderToStaticMarkup } from "react-dom/server";
+import { FloatingDock } from "./FloatingDock";
+
+describe("FloatingDock component", () => {
+  const baseProps = {
+    previewPath: "/",
+    setPreviewPath: vi.fn(),
+    onNavigate: vi.fn(),
+    onReload: vi.fn(),
+    autoSaveStatus: "saved" as const,
+    dirty: false,
+    onSave: vi.fn(),
+    view: "preview" as const,
+    onToggleLayout: vi.fn(),
+    activePanel: null,
+    setActivePanel: vi.fn(),
+    onReset: vi.fn(),
+    onDuplicate: vi.fn(),
+    onOpenImport: vi.fn(),
+    onNewProject: vi.fn()
+  };
+
+  it("renders the main New button with proper label and aria attributes", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    // The New button must exist with label "New" and menu attributes
+    expect(html).toContain(">New</span>");
+    expect(html).toContain('title="New project options"');
+    expect(html).toContain('aria-haspopup="menu"');
+  });
+
+  it("passes onNewProject prop to the component", () => {
+    const onNewProjectMock = vi.fn();
+    const el = React.createElement(FloatingDock, {
+      ...baseProps,
+      onNewProject: onNewProjectMock
+    });
+
+    expect(el.props.onNewProject).toBe(onNewProjectMock);
+    expect(el.props.onDuplicate).toBe(baseProps.onDuplicate);
+    expect(el.props.onOpenImport).toBe(baseProps.onOpenImport);
+  });
+
+  it("renders toolbar actions in the exact required arrangement: New → (Preview/Editor) → Database → Terminal → Logs → Tools", () => {
+    // When in preview mode, displays context-aware destination action: Editor (never Preview)
+    const previewHtml = renderToStaticMarkup(React.createElement(FloatingDock, { ...baseProps, view: "preview" }));
+    const pNewIdx = previewHtml.indexOf(">New</span>");
+    const pEditorIdx = previewHtml.indexOf(">Editor</span>");
+    const pDatabaseIdx = previewHtml.indexOf(">Database</span>");
+    const pTerminalIdx = previewHtml.indexOf(">Terminal</span>");
+    const pLogsIdx = previewHtml.indexOf(">Logs</span>");
+    const pToolsIdx = previewHtml.indexOf(">Tools</span>");
+
+    expect(previewHtml).not.toContain(">Preview</span>");
+    expect(pNewIdx).toBeGreaterThan(-1);
+    expect(pEditorIdx).toBeGreaterThan(pNewIdx);
+    expect(pDatabaseIdx).toBeGreaterThan(pEditorIdx);
+    expect(pTerminalIdx).toBeGreaterThan(pDatabaseIdx);
+    expect(pLogsIdx).toBeGreaterThan(pTerminalIdx);
+    expect(pToolsIdx).toBeGreaterThan(pLogsIdx);
+
+    // When in editor / split mode, displays context-aware destination action: Preview (never Editor)
+    for (const editorView of ["code", "split"] as const) {
+      const editorHtml = renderToStaticMarkup(React.createElement(FloatingDock, { ...baseProps, view: editorView }));
+      const eNewIdx = editorHtml.indexOf(">New</span>");
+      const ePreviewIdx = editorHtml.indexOf(">Preview</span>");
+      const eDatabaseIdx = editorHtml.indexOf(">Database</span>");
+      const eTerminalIdx = editorHtml.indexOf(">Terminal</span>");
+      const eLogsIdx = editorHtml.indexOf(">Logs</span>");
+      const eToolsIdx = editorHtml.indexOf(">Tools</span>");
+
+      expect(editorHtml).not.toContain(">Editor</span>");
+      expect(eNewIdx).toBeGreaterThan(-1);
+      expect(ePreviewIdx).toBeGreaterThan(eNewIdx);
+      expect(eDatabaseIdx).toBeGreaterThan(ePreviewIdx);
+      expect(eTerminalIdx).toBeGreaterThan(eDatabaseIdx);
+      expect(eLogsIdx).toBeGreaterThan(eTerminalIdx);
+      expect(eToolsIdx).toBeGreaterThan(eLogsIdx);
+    }
+  });
+
+  it("ensures Tools appears after Logs with a single divider, and has no separator between New and Preview/Editor toggle", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    // In preview view, toggle shows Editor; between New and Editor, there should be no divider
+    const betweenNewAndToggle = html.substring(
+      html.indexOf(">New</span>"),
+      html.indexOf(">Editor</span>")
+    );
+    expect(betweenNewAndToggle).not.toContain("h-7 w-px");
+
+    // In code view, toggle shows Preview; between New and Preview, there should be no divider
+    const codeHtml = renderToStaticMarkup(React.createElement(FloatingDock, { ...baseProps, view: "code" }));
+    const betweenNewAndPreview = codeHtml.substring(
+      codeHtml.indexOf(">New</span>"),
+      codeHtml.indexOf(">Preview</span>")
+    );
+    expect(betweenNewAndPreview).not.toContain("h-7 w-px");
+
+    // Only one divider exists in Row 2, placed between Logs and Tools
+    const dividerMatches = html.match(/h-7 w-px bg-white\/10 mx-1 shrink-0 self-center/g);
+    expect(dividerMatches?.length).toBe(1);
+
+    const dividerIdx = html.indexOf("h-7 w-px bg-white/10 mx-1 shrink-0 self-center");
+    const logsIdx = html.indexOf(">Logs</span>");
+    const toolsIdx = html.indexOf(">Tools</span>");
+
+    // Divider appears after Logs and before Tools
+    expect(dividerIdx).toBeGreaterThan(logsIdx);
+    expect(toolsIdx).toBeGreaterThan(dividerIdx);
+
+    // No separator between Tools and expanded options
+    const betweenToolsAndOptions = html.substring(
+      html.indexOf(">Tools</span>"),
+      html.indexOf(">Snapshots</span>")
+    );
+    expect(betweenToolsAndOptions).not.toContain("h-7 w-px");
+  });
+
+  it("ensures expanded options (Snapshots, Config, Packages, Export) appear immediately after Tools", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    const toolsIdx = html.indexOf(">Tools</span>");
+    const snapshotsIdx = html.indexOf(">Snapshots</span>");
+    const configIdx = html.indexOf(">Config</span>");
+    const packagesIdx = html.indexOf(">Packages</span>");
+    const exportIdx = html.indexOf(">Export</span>");
+
+    // Tools appears before its expanded options, and options appear in exact order immediately after Tools
+    expect(snapshotsIdx).toBeGreaterThan(toolsIdx);
+    expect(configIdx).toBeGreaterThan(snapshotsIdx);
+    expect(packagesIdx).toBeGreaterThan(configIdx);
+    expect(exportIdx).toBeGreaterThan(packagesIdx);
+  });
+
+  it("renders toolbar with w-max to ensure width adapts to visible content without fixed 800px gap", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    expect(html).toContain("w-max");
+    expect(html).not.toContain("w-[800px]");
+    expect(html).toContain("left-1/2 -translate-x-1/2");
+  });
+
+  it("ensures Tools button uses neutral styling and not red", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    const toolsButtonSlice = html.substring(
+      html.lastIndexOf("<button", html.indexOf(">Tools</span>")),
+      html.indexOf(">Tools</span>")
+    );
+
+    expect(toolsButtonSlice).not.toContain("bg-[#ff2d20]");
+    expect(toolsButtonSlice).not.toContain("bg-red-500");
+    expect(toolsButtonSlice).toContain("text-slate-300");
+  });
+
+  it("ensures Tools does not automatically collapse on selecting actions, switching views, or clicking outside", () => {
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+
+    // Must NOT have outside-click listener collapsing toolsExpanded
+    expect(content).not.toMatch(/contains\(e\.target\).*setToolsExpanded\(false\)/s);
+
+    // Must NOT have effect hook resetting toolsExpanded on view or activePanel changes
+    expect(content).not.toMatch(/useEffect\(\(\)\s*=>\s*\{?\s*setToolsExpanded\(false\);?\s*\}?,\s*\[view,\s*activePanel\]\)/);
+
+    // Ensure none of the individual action buttons call setToolsExpanded(false)
+    const actions = ["Snapshots", "Config", "Packages", "Export", "Preview", "Editor", "Database", "Terminal", "Logs"];
+    for (const action of actions) {
+      const actionIndex = content.indexOf(`>${action}</span>`);
+      expect(actionIndex).toBeGreaterThan(-1);
+
+      // Check within the surrounding button definition
+      const surroundingSnippet = content.substring(Math.max(0, actionIndex - 350), actionIndex + 150);
+      expect(surroundingSnippet).not.toContain("setToolsExpanded(false)");
+    }
+
+    // Only 2 setToolsExpanded occurrences exist:
+    // 1) Escape key handler when focus is within toolsGroupRef
+    // 2) The Tools button toggle setToolsExpanded((v) => !v)
+    const setToolsMatches = content.match(/setToolsExpanded\(/g);
+    expect(setToolsMatches?.length).toBe(2);
+  });
+
+  it("groups Tools button and secondary actions together with toolsGroupRef for keyboard escape containment", () => {
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+
+    expect(content).toContain("ref={toolsGroupRef}");
+    expect(content).toContain("toolsGroupRef.current.contains(activeEl)");
+  });
+
+  it("does not render Autosaved badge or status indicator in the floating toolbar", () => {
+    // Render with different save states
+    for (const status of ["saved", "saving", "unsaved"] as const) {
+      const html = renderToStaticMarkup(
+        React.createElement(FloatingDock, {
+          ...baseProps,
+          autoSaveStatus: status,
+          dirty: status === "unsaved"
+        })
+      );
+
+      // Must not contain Autosaved, Saving…, or Unsaved status badges
+      expect(html).not.toContain("Autosaved");
+      expect(html).not.toContain("Saving…");
+      expect(html).not.toContain("Unsaved changes");
+      expect(html).not.toContain("All changes autosaved");
+    }
+
+    // Check source code to ensure no badge markup exists in FloatingDock
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+    expect(content).not.toContain("Autosaved");
+    expect(content).not.toContain("All changes autosaved");
+  });
+
+  it("renders Row 1 utility controls with reload, address pill, layout toggle, and minimize toggle", () => {
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    expect(html).toContain('title="Reload preview"');
+    expect(html).toContain('placeholder="/hello-from-playground/"');
+    expect(html).toContain('title="Open Code Editor"');
+    expect(html).toContain('title="Minimize toolbar actions"');
+
+    const reloadIdx = html.indexOf('title="Reload preview"');
+    const inputIdx = html.indexOf('placeholder="/hello-from-playground/"');
+    const layoutIdx = html.indexOf('title="Open Code Editor"');
+    const minimizeIdx = html.indexOf('title="Minimize toolbar actions"');
+
+    // Controls must appear in this order: reload -> address input -> layout toggle -> minimize
+    expect(inputIdx).toBeGreaterThan(reloadIdx);
+    expect(layoutIdx).toBeGreaterThan(inputIdx);
+    expect(minimizeIdx).toBeGreaterThan(layoutIdx);
+  });
+});
+

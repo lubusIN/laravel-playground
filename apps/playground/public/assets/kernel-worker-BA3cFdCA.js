@@ -5568,6 +5568,33 @@ function inboundBodyBytes(req) {
 	return null;
 }
 const INBOX_INLINE_MAX = 1032192;
+const NATIVE_WASM_ALIASES = {
+	esbuild: "esbuild-wasm",
+	rollup: "@rollup/wasm-node",
+	lightningcss: "lightningcss-wasm"
+};
+function matchTarballAlias(url) {
+	let u;
+	try {
+		u = new URL(url);
+	} catch {
+		return null;
+	}
+	const segs = u.pathname.split("/").filter(Boolean);
+	const dashIdx = segs.indexOf("-");
+	if (dashIdx === -1 || dashIdx === 0) return null;
+	const src = decodeURIComponent(segs.slice(0, dashIdx).join("/"));
+	const dst = NATIVE_WASM_ALIASES[src];
+	if (!dst) return null;
+	const filename = segs[segs.length - 1];
+	const dstBase = dst.includes("/") ? dst.split("/")[1] : dst;
+	const targetFilename = filename.startsWith(src + "-")
+		? dstBase + filename.slice(src.length)
+		: filename;
+	const dstParts = dst.split("/").map((part) => part.startsWith("@") ? "@" + encodeURIComponent(part.slice(1)) : encodeURIComponent(part));
+	u.pathname = "/" + [...dstParts, "-", targetFilename].join("/");
+	return u.toString();
+}
 var Kernel = class {
 	constructor({ fs, spawnWorker, stdout, stderr, fetcher, signalGraceMs }) {
 		this.fs = fs;
@@ -7067,6 +7094,10 @@ var Kernel = class {
 	}
 	async _fetchIntoVfs(pid, { url, method = "GET", headers = null, bodyB64 = null }) {
 		method = String(method || "GET").toUpperCase();
+		const tarballUrl = matchTarballAlias(url);
+		if (tarballUrl) {
+			url = tarballUrl;
+		}
 		const cacheable = method === "GET" && !bodyB64;
 		const cacheKey = this._fetchCacheKey(method, url, headers);
 		const cached = cacheable ? this.fetchCache.get(cacheKey) : null;

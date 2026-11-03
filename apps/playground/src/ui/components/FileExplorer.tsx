@@ -1,5 +1,159 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { FsEntry, PlaygroundApi } from "../../php/client";
+import { fileChangeNotifier } from "../preview/autoRefreshService";
+import { ModalTitle } from "./ModalTitle";
+
+/* -------------------------------------------------------------------------
+   Heroicons v2 Outline Icons (24x24 outline with 1.75 - 2px stroke width)
+   ------------------------------------------------------------------------- */
+
+function FolderIcon({ className = "h-[18px] w-[18px]" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"
+      />
+    </svg>
+  );
+}
+
+function DocumentIcon({ className = "h-[18px] w-[18px]" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z"
+      />
+    </svg>
+  );
+}
+
+function ChevronDownIcon({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
+    </svg>
+  );
+}
+
+function ChevronRightIcon({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" />
+    </svg>
+  );
+}
+
+function DocumentPlusIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m3.75 9v6m3-3H9m1.5-12H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z"
+      />
+    </svg>
+  );
+}
+
+function FolderPlusIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M12 10.5v6m3-3H9m4.06-7.19-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"
+      />
+    </svg>
+  );
+}
+
+function CollapseAllIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M8.25 15 12 18.75 15.75 15m-7.5-6L12 5.25 15.75 9" />
+    </svg>
+  );
+}
+
+function ArrowPathIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"
+      />
+    </svg>
+  );
+}
+
+function EllipsisHorizontalIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M6.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM12.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM18.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Z"
+      />
+    </svg>
+  );
+}
+
+function PencilSquareIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10"
+      />
+    </svg>
+  );
+}
+
+function TrashIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"
+      />
+    </svg>
+  );
+}
+
+function DocumentDuplicateIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 0 1 1.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9H6.375c-.621 0-1.125.504-1.125 1.125v3.375m1.5 6.75h9.75a1.125 1.125 0 0 0 1.125-1.125V7.875a1.125 1.125 0 0 0-1.125-1.125h-9.75A1.125 1.125 0 0 0 6.375 7.875v8.25c0 .621.504 1.125 1.125 1.125Z"
+      />
+    </svg>
+  );
+}
+
+function ClipboardDocumentIcon({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M15.666 3.888A2.25 2.25 0 0 0 13.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 0 1-.75.75H9a.75.75 0 0 1-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 0 1-2.25 2.25H6.75A2.25 2.25 0 0 1 4.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 0 1 1.927-.184"
+      />
+    </svg>
+  );
+}
+
+/* -------------------------------------------------------------------------
+   Types
+   ------------------------------------------------------------------------- */
 
 type NodeState = {
   expanded: boolean;
@@ -7,19 +161,40 @@ type NodeState = {
   children: FsEntry[] | null;
 };
 
-type ContextMenuState =
-  | null
-  | {
-      x: number;
-      y: number;
-      target: FsEntry;
-    };
+type ContextMenuState = null | {
+  x: number;
+  y: number;
+  target: FsEntry;
+};
 
-type DialogState =
-  | null
-  | { type: "newFile" | "newFolder"; baseDir: string; value: string }
-  | { type: "rename"; target: FsEntry; value: string }
-  | { type: "delete"; target: FsEntry };
+type InlineAction =
+  | { type: "newFile"; parentDir: string; name: string }
+  | { type: "newFolder"; parentDir: string; name: string }
+  | { type: "rename"; target: FsEntry; name: string };
+
+type FlatTreeItem = {
+  path: string;
+  name: string;
+  type: "file" | "dir";
+  depth: number;
+  isExpanded?: boolean;
+  isLoading?: boolean;
+  isRoot?: boolean;
+};
+
+export type FileExplorerProps = {
+  api: PlaygroundApi;
+  selectedPath: string | null;
+  projectId?: string;
+  projectName?: string;
+  dirtyFiles?: Set<string> | string[];
+  onSelectFile: (path: string) => void;
+  onFsChanged?: () => void;
+  onRenamePath?: (fromPath: string, toPath: string) => Promise<void>;
+  onDeletePath?: (path: string) => Promise<void>;
+  onCollapse?: () => void;
+  onOpenChanges?: () => void;
+};
 
 function basename(p: string): string {
   if (p === "/") return "/";
@@ -33,68 +208,25 @@ function dirname(p: string): string {
   return p.slice(0, idx) || "/";
 }
 
-function FileIcon({ entry, expanded }: { entry: FsEntry; expanded?: boolean }) {
-  const isDir = entry.type === "dir";
-  const name = entry.name.toLowerCase();
-  const cls = "h-4 w-4 shrink-0";
-  const stroke = "currentColor";
-
-  if (isDir) {
-    return (
-      <svg className={`${cls} text-amber-500/90`} viewBox="0 0 24 24" fill="none" stroke={stroke} strokeWidth="1.8">
-        <path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
-        {expanded ? <path d="M7 10h10" /> : null}
-      </svg>
-    );
-  }
-
-  const ext = (() => {
-    if (name.endsWith(".blade.php")) return "blade";
-    const idx = name.lastIndexOf(".");
-    return idx === -1 ? "" : name.slice(idx + 1);
-  })();
-
-  const tint =
-    ext === "php" || ext === "blade"
-      ? "text-indigo-600"
-      : ext === "json"
-        ? "text-amber-600"
-        : ext === "css"
-          ? "text-blue-600"
-          : ext === "js" || ext === "ts" || ext === "tsx"
-            ? "text-amber-600"
-            : name === ".env"
-              ? "text-emerald-600"
-              : "text-slate-500";
-
-  return (
-    <svg className={`${cls} ${tint}`} viewBox="0 0 24 24" fill="none" stroke={stroke} strokeWidth="1.8">
-      <path d="M8 3h7l4 4v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" />
-      <path d="M15 3v5h5" />
-    </svg>
-  );
-}
+/* -------------------------------------------------------------------------
+   Component
+   ------------------------------------------------------------------------- */
 
 export function FileExplorer({
   api,
   selectedPath,
+  projectId = "default",
+  projectName = "Laravel",
+  dirtyFiles,
   onSelectFile,
   onFsChanged,
   onRenamePath,
   onDeletePath,
   onCollapse,
   onOpenChanges
-}: {
-  api: PlaygroundApi;
-  selectedPath: string | null;
-  onSelectFile: (path: string) => void;
-  onFsChanged?: () => void;
-  onRenamePath?: (fromPath: string, toPath: string) => Promise<void>;
-  onDeletePath?: (path: string) => Promise<void>;
-  onCollapse?: () => void;
-  onOpenChanges?: () => void;
-}) {
+}: FileExplorerProps) {
   const root = "/workspace";
+
   const defaultExpandedNames = useMemo(
     () => new Set(["app", "bootstrap", "config", "database", "public", "resources", "routes", "storage"]),
     []
@@ -119,12 +251,60 @@ export function FileExplorer({
   const [nodes, setNodes] = useState<Record<string, NodeState>>({
     [root]: { expanded: true, loading: true, children: placeholderRootChildren }
   });
+
+  const [selectedRowPath, setSelectedRowPath] = useState<string | null>(selectedPath);
   const [didAutoExpand, setDidAutoExpand] = useState(false);
   const [busyFs, setBusyFs] = useState(false);
   const [ctx, setCtx] = useState<ContextMenuState>(null);
-  const [dialog, setDialog] = useState<DialogState>(null);
+  const [deleteTarget, setDeleteTarget] = useState<FsEntry | null>(null);
+  const [inlineAction, setInlineAction] = useState<InlineAction | null>(null);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
-  const expandedPaths = useMemo(() => Object.entries(nodes).filter(([, s]) => s.expanded).map(([p]) => p), [nodes]);
+  const [showInternalFiles, setShowInternalFiles] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("lp:show-internal-files") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Sync selectedRowPath when active editor file changes from outside (e.g. global search)
+  useEffect(() => {
+    if (selectedPath) {
+      setSelectedRowPath(selectedPath);
+    }
+  }, [selectedPath]);
+
+  // Persist showInternalFiles
+  useEffect(() => {
+    try {
+      localStorage.setItem("lp:show-internal-files", String(showInternalFiles));
+    } catch {
+      // ignore
+    }
+  }, [showInternalFiles]);
+
+  // Close context menu & more menu on outside clicks
+  useEffect(() => {
+    function handleGlobalClick(e: MouseEvent) {
+      if (ctx) setCtx(null);
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", handleGlobalClick);
+    return () => window.removeEventListener("mousedown", handleGlobalClick);
+  }, [ctx, moreMenuOpen]);
+
+  const expandedPaths = useMemo(() => {
+    return Object.entries(nodes)
+      .filter(([, s]) => s.expanded)
+      .map(([p]) => p);
+  }, [nodes]);
 
   async function ensureLoaded(path: string) {
     setNodes((prev) => {
@@ -170,13 +350,65 @@ export function FileExplorer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Auto-expand parent folders of selectedPath so opened files are revealed in the tree
+  useEffect(() => {
+    if (!selectedPath || !selectedPath.startsWith("/workspace/")) return;
+    const parts = selectedPath.split("/").filter(Boolean);
+    if (parts.length <= 2) return;
+
+    let current = "";
+    const parentDirs: string[] = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      current += "/" + parts[i];
+      if (current !== "/workspace") {
+        parentDirs.push(current);
+      }
+    }
+
+    if (parentDirs.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const dir of parentDirs) {
+        if (cancelled) break;
+        setNodes((prev) => {
+          const existing = prev[dir];
+          if (existing?.expanded && existing.children) return prev;
+          return {
+            ...prev,
+            [dir]: {
+              expanded: true,
+              loading: !existing?.children,
+              children: existing?.children ?? null
+            }
+          };
+        });
+
+        try {
+          const children = await api.list(dir);
+          if (cancelled) break;
+          setNodes((prev) => ({
+            ...prev,
+            [dir]: { expanded: true, loading: false, children }
+          }));
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPath, api]);
+
+  // Initial expansion of default Laravel directories
   useEffect(() => {
     if (didAutoExpand) return;
     const rootState = nodes[root];
     if (!rootState || rootState.loading || !rootState.children) return;
     setDidAutoExpand(true);
 
-    // Expand common Laravel folders so the initial view matches user expectations.
     const toExpand = rootState.children
       .filter((c) => c.type === "dir" && defaultExpandedNames.has(c.name))
       .map((c) => c.path);
@@ -210,12 +442,101 @@ export function FileExplorer({
     return `/workspace/${raw}`;
   }
 
+  // Filter internal playground metadata
+  function isVisibleEntry(entry: FsEntry): boolean {
+    if (showInternalFiles) return true;
+    const name = entry.name.toLowerCase();
+    if (name === ".playground_bootstrapped") return false;
+    if (name === ".database.sqlite.bak") return false;
+    if (name.startsWith(".playground_")) return false;
+    return true;
+  }
+
+  // Sort: directories first, then alphabetical
+  function sortEntries(entries: FsEntry[]): FsEntry[] {
+    return [...entries].sort((a, b) => {
+      if (a.type !== b.type) {
+        return a.type === "dir" ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+  }
+
+  /* -------------------------------------------------------------------------
+     Flat Visible Tree Derivation for Alternating Rows & Keyboard Navigation
+     ------------------------------------------------------------------------- */
+  const visibleItems = useMemo(() => {
+    const items: FlatTreeItem[] = [];
+
+    // Root node
+    const rootState = nodes[root];
+    const rootExpanded = rootState?.expanded ?? true;
+    items.push({
+      path: root,
+      name: `/${projectName || "Laravel"}`,
+      type: "dir",
+      depth: 0,
+      isExpanded: rootExpanded,
+      isLoading: rootState?.loading,
+      isRoot: true
+    });
+
+    function walkDir(dirPath: string, depth: number) {
+      const state = nodes[dirPath];
+      if (!state || !state.expanded) return;
+
+      const rawChildren = state.children ?? [];
+      const filtered = rawChildren.filter(isVisibleEntry);
+      const sorted = sortEntries(filtered);
+
+      for (const entry of sorted) {
+        const isDir = entry.type === "dir";
+        const entryState = isDir ? nodes[entry.path] : undefined;
+        const isExpanded = entryState?.expanded ?? false;
+
+        items.push({
+          path: entry.path,
+          name: entry.name,
+          type: entry.type,
+          depth,
+          isExpanded,
+          isLoading: entryState?.loading
+        });
+
+        if (isDir && isExpanded) {
+          walkDir(entry.path, depth + 1);
+        }
+      }
+    }
+
+    if (rootExpanded) {
+      walkDir(root, 1);
+    }
+
+    return items;
+  }, [nodes, projectName, showInternalFiles]);
+
+  /* -------------------------------------------------------------------------
+     Filesystem Actions
+     ------------------------------------------------------------------------- */
+
   async function createFile(abs: string) {
     setBusyFs(true);
+    setInlineError(null);
     try {
       await api.writeText(abs, "");
+      fileChangeNotifier.notify({
+        projectId,
+        path: abs,
+        operation: "create",
+        source: "explorer",
+        timestamp: Date.now()
+      });
       await refreshExpanded();
+      setSelectedRowPath(abs);
       onSelectFile(abs);
+    } catch (err: any) {
+      setInlineError(err?.message || "Failed to create file");
     } finally {
       setBusyFs(false);
     }
@@ -223,9 +544,26 @@ export function FileExplorer({
 
   async function createFolder(abs: string) {
     setBusyFs(true);
+    setInlineError(null);
     try {
       await api.mkdir(abs);
+      fileChangeNotifier.notify({
+        projectId,
+        path: abs,
+        operation: "create",
+        source: "explorer",
+        timestamp: Date.now()
+      });
       await refreshExpanded();
+      // Ensure the parent is expanded and newly created folder is selected
+      const parent = dirname(abs);
+      setNodes((prev) => ({
+        ...prev,
+        [parent]: { ...(prev[parent] || { loading: false, children: null }), expanded: true }
+      }));
+      setSelectedRowPath(abs);
+    } catch (err: any) {
+      setInlineError(err?.message || "Failed to create folder");
     } finally {
       setBusyFs(false);
     }
@@ -236,13 +574,110 @@ export function FileExplorer({
     const next = toWorkspacePath(nextPath);
     if (!next || next === entry.path) return;
     setBusyFs(true);
+    setInlineError(null);
     try {
       if (onRenamePath) await onRenamePath(entry.path, next);
       else await api.renamePath(entry.path, next);
+
+      fileChangeNotifier.notify({
+        projectId,
+        path: next,
+        oldPath: entry.path,
+        operation: "rename",
+        source: "explorer",
+        timestamp: Date.now()
+      });
       await refreshExpanded();
-      onSelectFile(next);
+      setSelectedRowPath(next);
+      if (entry.type === "file") {
+        onSelectFile(next);
+      }
+    } catch (err: any) {
+      setInlineError(err?.message || "Failed to rename");
     } finally {
       setBusyFs(false);
+    }
+  }
+
+  async function duplicateEntry(entry: FsEntry) {
+    if (entry.path === root) return;
+    setBusyFs(true);
+    try {
+      const parent = dirname(entry.path);
+      const isDir = entry.type === "dir";
+
+      let newName = "";
+      if (isDir) {
+        newName = `${entry.name}-copy`;
+      } else {
+        const lastDot = entry.name.lastIndexOf(".");
+        if (lastDot > 0) {
+          const base = entry.name.substring(0, lastDot);
+          const ext = entry.name.substring(lastDot);
+          newName = `${base}-copy${ext}`;
+        } else {
+          newName = `${entry.name}-copy`;
+        }
+      }
+
+      // Check collision
+      const siblings = nodes[parent]?.children || [];
+      let candidate = newName;
+      let counter = 2;
+      while (siblings.some((s) => s.name === candidate)) {
+        if (isDir) {
+          candidate = `${entry.name}-copy-${counter}`;
+        } else {
+          const lastDot = entry.name.lastIndexOf(".");
+          if (lastDot > 0) {
+            const base = entry.name.substring(0, lastDot);
+            const ext = entry.name.substring(lastDot);
+            candidate = `${base}-copy-${counter}${ext}`;
+          } else {
+            candidate = `${entry.name}-copy-${counter}`;
+          }
+        }
+        counter++;
+      }
+
+      const destPath = `${parent}/${candidate}`;
+      if (isDir) {
+        await copyDirectoryRecursive(entry.path, destPath);
+      } else {
+        const data = await api.readBinary(entry.path);
+        if (data) await api.writeBinary(destPath, data);
+      }
+
+      fileChangeNotifier.notify({
+        projectId,
+        path: destPath,
+        operation: "create",
+        source: "explorer",
+        timestamp: Date.now()
+      });
+      await refreshExpanded();
+      setSelectedRowPath(destPath);
+      if (!isDir) {
+        onSelectFile(destPath);
+      }
+    } catch (err) {
+      console.error("Duplicate failed:", err);
+    } finally {
+      setBusyFs(false);
+    }
+  }
+
+  async function copyDirectoryRecursive(src: string, dest: string) {
+    await api.mkdir(dest);
+    const items = await api.list(src);
+    for (const item of items) {
+      const destChild = `${dest}/${item.name}`;
+      if (item.type === "dir") {
+        await copyDirectoryRecursive(item.path, destChild);
+      } else {
+        const data = await api.readBinary(item.path);
+        if (data) await api.writeBinary(destChild, data);
+      }
     }
   }
 
@@ -252,344 +687,735 @@ export function FileExplorer({
     try {
       if (onDeletePath) await onDeletePath(entry.path);
       else await api.deletePath(entry.path);
+
+      fileChangeNotifier.notify({
+        projectId,
+        path: entry.path,
+        operation: "delete",
+        source: "explorer",
+        timestamp: Date.now()
+      });
       await refreshExpanded();
+      if (selectedRowPath === entry.path) {
+        setSelectedRowPath(dirname(entry.path));
+      }
     } finally {
       setBusyFs(false);
     }
   }
 
-  function openNewFileDialog(baseDir: string) {
-    setDialog({ type: "newFile", baseDir, value: `${baseDir.replace("/workspace", "")}/new.php` });
+  /* -------------------------------------------------------------------------
+     Header Actions
+     ------------------------------------------------------------------------- */
+
+  function startInlineCreation(type: "newFile" | "newFolder", parentDir?: string) {
+    const targetDir = parentDir || (selectedRowPath ? (nodes[selectedRowPath] ? selectedRowPath : dirname(selectedRowPath)) : root);
+    // Expand target directory first so inline row is visible
+    setNodes((prev) => ({
+      ...prev,
+      [targetDir]: { ...(prev[targetDir] || { loading: false, children: null }), expanded: true }
+    }));
+    setInlineAction({
+      type,
+      parentDir: targetDir,
+      name: ""
+    });
+    setInlineError(null);
   }
 
-  function openNewFolderDialog(baseDir: string) {
-    setDialog({ type: "newFolder", baseDir, value: `${baseDir.replace("/workspace", "")}/NewFolder` });
+  function handleCollapseAll() {
+    setNodes((prev) => {
+      const next: Record<string, NodeState> = {};
+      for (const [p, s] of Object.entries(prev)) {
+        next[p] = { ...s, expanded: p === root };
+      }
+      return next;
+    });
+    setSelectedRowPath(root);
   }
 
-  function openRenameDialog(entry: FsEntry) {
-    setDialog({ type: "rename", target: entry, value: entry.path });
+  function handleExpandDefault() {
+    setNodes((prev) => {
+      const next: Record<string, NodeState> = {};
+      for (const [p, s] of Object.entries(prev)) {
+        const isDefault = p === root || defaultExpandedNames.has(basename(p));
+        next[p] = { ...s, expanded: isDefault };
+      }
+      return next;
+    });
   }
 
-  function openDeleteDialog(entry: FsEntry) {
-    setDialog({ type: "delete", target: entry });
-  }
+  /* -------------------------------------------------------------------------
+     Keyboard Navigation
+     ------------------------------------------------------------------------- */
 
-  async function submitDialog() {
-    if (!dialog) return;
-    if (dialog.type === "newFile") {
-      const abs = toWorkspacePath(dialog.value);
-      if (!abs) return;
-      setDialog(null);
-      await createFile(abs);
+  function handleTreeKeyDown(e: React.KeyboardEvent) {
+    if (inlineAction) {
+      if (e.key === "Escape") {
+        setInlineAction(null);
+        setInlineError(null);
+      }
       return;
     }
-    if (dialog.type === "newFolder") {
-      const abs = toWorkspacePath(dialog.value);
-      if (!abs) return;
-      setDialog(null);
-      await createFolder(abs);
-      return;
-    }
-    if (dialog.type === "rename") {
-      const abs = toWorkspacePath(dialog.value);
-      if (!abs) return;
-      const entry = dialog.target;
-      setDialog(null);
-      await renameSelected(entry, abs);
-      return;
-    }
-    if (dialog.type === "delete") {
-      const entry = dialog.target;
-      setDialog(null);
-      await deleteSelected(entry);
+
+    const currentIndex = visibleItems.findIndex((item) => item.path === selectedRowPath);
+
+    switch (e.key) {
+      case "ArrowDown": {
+        e.preventDefault();
+        const nextIndex = currentIndex < visibleItems.length - 1 ? currentIndex + 1 : 0;
+        const nextItem = visibleItems[nextIndex];
+        if (nextItem) setSelectedRowPath(nextItem.path);
+        break;
+      }
+      case "ArrowUp": {
+        e.preventDefault();
+        const prevIndex = currentIndex > 0 ? currentIndex - 1 : visibleItems.length - 1;
+        const prevItem = visibleItems[prevIndex];
+        if (prevItem) setSelectedRowPath(prevItem.path);
+        break;
+      }
+      case "ArrowRight": {
+        e.preventDefault();
+        if (currentIndex >= 0) {
+          const currentItem = visibleItems[currentIndex];
+          if (currentItem.type === "dir") {
+            if (!currentItem.isExpanded) {
+              toggleDir(currentItem.path);
+            } else if (currentIndex < visibleItems.length - 1) {
+              const childItem = visibleItems[currentIndex + 1];
+              if (childItem && childItem.depth > currentItem.depth) {
+                setSelectedRowPath(childItem.path);
+              }
+            }
+          }
+        }
+        break;
+      }
+      case "ArrowLeft": {
+        e.preventDefault();
+        if (currentIndex >= 0) {
+          const currentItem = visibleItems[currentIndex];
+          if (currentItem.type === "dir" && currentItem.isExpanded) {
+            toggleDir(currentItem.path);
+          } else {
+            // Jump to parent folder
+            const parent = dirname(currentItem.path);
+            const parentIndex = visibleItems.findIndex((item) => item.path === parent);
+            if (parentIndex >= 0) {
+              setSelectedRowPath(visibleItems[parentIndex].path);
+            }
+          }
+        }
+        break;
+      }
+      case "Enter": {
+        e.preventDefault();
+        if (currentIndex >= 0) {
+          const currentItem = visibleItems[currentIndex];
+          if (currentItem.type === "dir") {
+            toggleDir(currentItem.path);
+          } else {
+            onSelectFile(currentItem.path);
+          }
+        }
+        break;
+      }
+      case "F2": {
+        e.preventDefault();
+        if (currentIndex >= 0) {
+          const currentItem = visibleItems[currentIndex];
+          if (!currentItem.isRoot) {
+            setInlineAction({
+              type: "rename",
+              target: { name: currentItem.name, path: currentItem.path, type: currentItem.type },
+              name: currentItem.name
+            });
+            setInlineError(null);
+          }
+        }
+        break;
+      }
+      case "Delete":
+      case "Backspace": {
+        if (currentIndex >= 0 && !e.metaKey && !e.ctrlKey) {
+          const currentItem = visibleItems[currentIndex];
+          if (!currentItem.isRoot) {
+            e.preventDefault();
+            setDeleteTarget({ name: currentItem.name, path: currentItem.path, type: currentItem.type });
+          }
+        }
+        break;
+      }
+      case "Escape": {
+        setCtx(null);
+        setMoreMenuOpen(false);
+        break;
+      }
     }
   }
 
-  function renderDir(dirPath: string, depth: number) {
-    const state = nodes[dirPath];
-    const children = state?.children ?? [];
+  /* -------------------------------------------------------------------------
+     Inline Input Submission
+     ------------------------------------------------------------------------- */
 
-    return (
-      <div key={dirPath}>
-        {children.map((entry) => {
-          const isDir = entry.type === "dir";
-          const pad = depth * 12;
-          const active = selectedPath === entry.path;
-          const entryState = isDir ? nodes[entry.path] : null;
-          return (
-            <div key={entry.path}>
-              <div
-                className={`flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs hover:bg-slate-200/70 transition ${
-                  active ? "bg-red-50 text-red-600 font-semibold" : "text-slate-700"
-                }`}
-                style={{ paddingLeft: 10 + pad }}
-                onClick={() => (isDir ? toggleDir(entry.path) : onSelectFile(entry.path))}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setCtx({ x: e.clientX, y: e.clientY, target: entry });
-                }}
-                title={entry.path}
-              >
-                <span className="mono text-slate-400">
-                  {isDir ? (entryState?.expanded ? "▾" : "▸") : " "}
-                </span>
-                <FileIcon entry={entry} expanded={!!entryState?.expanded} />
-                <span className="mono truncate">{entry.name}</span>
-              </div>
-              {isDir && (entryState?.expanded ?? false) ? (
-                entryState?.loading ? (
-                  <div className="px-4 py-1 text-xs text-slate-400" style={{ paddingLeft: 34 + pad }}>
-                    loading…
-                  </div>
-                ) : (
-                  renderDir(entry.path, depth + 1)
-                )
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
-    );
+  async function handleInlineConfirm(val: string) {
+    if (!inlineAction) return;
+    const name = val.trim();
+    if (!name) {
+      setInlineAction(null);
+      setInlineError(null);
+      return;
+    }
+
+    if (name.includes("/") || name.includes("\\")) {
+      setInlineError("Name cannot contain slashes");
+      return;
+    }
+
+    if (inlineAction.type === "newFile") {
+      const fullPath = `${inlineAction.parentDir}/${name}`;
+      setInlineAction(null);
+      await createFile(fullPath);
+    } else if (inlineAction.type === "newFolder") {
+      const fullPath = `${inlineAction.parentDir}/${name}`;
+      setInlineAction(null);
+      await createFolder(fullPath);
+    } else if (inlineAction.type === "rename") {
+      const parent = dirname(inlineAction.target.path);
+      const fullPath = `${parent}/${name}`;
+      setInlineAction(null);
+      await renameSelected(inlineAction.target, fullPath);
+    }
+  }
+
+  // Is a file unsaved/dirty
+  function isPathDirty(path: string): boolean {
+    if (!dirtyFiles) return false;
+    if (dirtyFiles instanceof Set) return dirtyFiles.has(path);
+    if (Array.isArray(dirtyFiles)) return dirtyFiles.includes(path);
+    return false;
   }
 
   return (
     <div
-      className="flex h-full flex-col bg-[#f8f9fa] text-slate-800"
-      onMouseDown={() => setCtx(null)}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") setCtx(null);
-      }}
-      tabIndex={-1}
+      ref={containerRef}
+      className="flex h-full flex-col bg-white text-[#171717] select-none focus:outline-none"
+      onKeyDown={handleTreeKeyDown}
+      tabIndex={0}
+      role="tree"
+      aria-label="Files"
     >
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-slate-200 bg-[#f1f3f5] px-3">
-        <div className="text-xs font-semibold text-slate-800">Files</div>
-        <div className="flex items-center gap-1.5">
+      {/* ---------------- Header ---------------- */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-white px-3">
+        <span className="text-[12px] font-semibold tracking-wider text-[#171717] uppercase">
+          EXPLORER
+        </span>
+        <div className="flex items-center gap-0.5">
           <button
-            className="rounded border border-slate-300/80 bg-white p-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 shadow-2xs disabled:opacity-40 transition"
+            type="button"
+            className="rounded p-1 text-[#171717] hover:bg-[#EAEAEA] transition disabled:opacity-40"
             disabled={busyFs}
-            title="New file"
-            onClick={(e) => {
-              e.stopPropagation();
-              const baseDir = selectedPath ? dirname(selectedPath) : root;
-              openNewFileDialog(baseDir);
-            }}
+            title="New File"
+            onClick={() => startInlineCreation("newFile")}
           >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M8 3h7l4 4v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" />
-              <path d="M15 3v5h5" />
-              <path d="M12 12v6" />
-              <path d="M9 15h6" />
-            </svg>
+            <DocumentPlusIcon className="h-4 w-4" />
           </button>
           <button
-            className="rounded border border-slate-300/80 bg-white p-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 shadow-2xs disabled:opacity-40 transition"
+            type="button"
+            className="rounded p-1 text-[#171717] hover:bg-[#EAEAEA] transition disabled:opacity-40"
             disabled={busyFs}
-            title="New folder"
-            onClick={(e) => {
-              e.stopPropagation();
-              const baseDir = selectedPath ? dirname(selectedPath) : root;
-              openNewFolderDialog(baseDir);
-            }}
+            title="New Folder"
+            onClick={() => startInlineCreation("newFolder")}
           >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
-              <path d="M12 11v8" />
-              <path d="M8 15h8" />
-            </svg>
+            <FolderPlusIcon className="h-4 w-4" />
           </button>
           <button
-            className="rounded border border-slate-300/80 bg-white p-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 shadow-2xs transition"
-            onClick={(e) => {
-              e.stopPropagation();
-              // Reload just the expanded folders.
-              Promise.all([ensureLoaded(root), ...expandedPaths.map((p) => ensureLoaded(p))]).catch(() => {});
-            }}
-            title="Refresh"
+            type="button"
+            className="rounded p-1 text-[#171717] hover:bg-[#EAEAEA] transition disabled:opacity-40"
+            title="Collapse All Folders"
+            onClick={handleCollapseAll}
           >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <path d="M21 3v6h-6" />
-            </svg>
+            <CollapseAllIcon className="h-4 w-4" />
           </button>
-          {onOpenChanges ? (
+          <button
+            type="button"
+            className="rounded p-1 text-[#171717] hover:bg-[#EAEAEA] transition disabled:opacity-40"
+            title="Refresh Files"
+            onClick={() => refreshExpanded().catch(() => {})}
+          >
+            <ArrowPathIcon className="h-4 w-4" />
+          </button>
+
+          {/* More Actions Dropdown */}
+          <div className="relative" ref={moreMenuRef}>
             <button
-              className="rounded border border-slate-300/80 bg-white p-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 shadow-2xs transition"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenChanges();
-              }}
-              title="Tracked Changes"
+              type="button"
+              className="rounded p-1 text-[#171717] hover:bg-[#EAEAEA] transition"
+              title="More Actions"
+              onClick={() => setMoreMenuOpen((o) => !o)}
             >
-              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path fillRule="evenodd" d="M15.97 2.47a.75.75 0 0 1 1.06 0l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H7.5a.75.75 0 0 1 0-1.5h11.69l-3.22-3.22a.75.75 0 0 1 0-1.06Zm-7.94 9a.75.75 0 0 1 0 1.06l-3.22 3.22H16.5a.75.75 0 0 1 0 1.5H4.81l3.22 3.22a.75.75 0 1 1-1.06 1.06l-4.5-4.5a.75.75 0 0 1 0-1.06l4.5-4.5a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
-              </svg>
+              <EllipsisHorizontalIcon className="h-4 w-4" />
             </button>
-          ) : null}
+
+            {moreMenuOpen ? (
+              <div className="absolute right-0 top-full mt-1 z-50 min-w-[210px] rounded-xl border border-slate-200 bg-white p-1 text-xs text-[#171717] shadow-xl animate-in fade-in zoom-in-95 duration-100">
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+                  onClick={() => {
+                    setShowInternalFiles((s) => !s);
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  <span>Show internal files</span>
+                  {showInternalFiles ? <span className="text-[#EF3028] font-bold">✓</span> : null}
+                </button>
+                <button
+                  type="button"
+                  className="flex w-full items-center px-2.5 py-1.5 text-left hover:bg-[#EAEAEA] transition rounded-lg"
+                  onClick={() => {
+                    handleCollapseAll();
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  Collapse all folders
+                </button>
+                <button
+                  type="button"
+                  className="flex w-full items-center px-2.5 py-1.5 text-left hover:bg-[#EAEAEA] transition rounded-lg"
+                  onClick={() => {
+                    handleExpandDefault();
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  Expand default folders
+                </button>
+                {onOpenChanges ? (
+                  <button
+                    type="button"
+                    className="flex w-full items-center px-2.5 py-1.5 text-left hover:bg-[#EAEAEA] transition rounded-lg border-t border-slate-100 mt-1 pt-1.5"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onOpenChanges();
+                    }}
+                  >
+                    Changes
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
-      </div>
-      <div className="flex-1 overflow-auto px-2 py-2">
-        <div
-          className={`flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs hover:bg-slate-200/70 transition ${
-            selectedPath === root ? "bg-red-50 text-red-600 font-semibold" : "text-slate-700"
-          }`}
-          onClick={() => toggleDir(root)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setCtx({ x: e.clientX, y: e.clientY, target: { name: "workspace", path: root, type: "dir" } });
-          }}
-        >
-          <span className="mono text-slate-400">{nodes[root]?.expanded ? "▾" : "▸"}</span>
-          <FileIcon entry={{ name: "workspace", path: root, type: "dir" }} expanded={!!nodes[root]?.expanded} />
-          <span className="mono truncate">{basename(root)}</span>
-        </div>
-        {nodes[root]?.expanded ? (
-          nodes[root]?.loading ? (
-            <div className="px-4 py-1 text-xs text-slate-400">loading…</div>
-          ) : (
-            renderDir(root, 1)
-          )
-        ) : null}
       </div>
 
+      {/* Inline validation error notice */}
+      {inlineError ? (
+        <div className="px-3 py-1 bg-red-50 text-red-600 text-xs border-b border-red-100 flex items-center justify-between">
+          <span>{inlineError}</span>
+          <button className="text-red-400 hover:text-red-700" onClick={() => setInlineError(null)}>
+            ✕
+          </button>
+        </div>
+      ) : null}
+
+      {/* ---------------- File Tree (Flattened for Alternating Rows) ---------------- */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden focus:outline-none">
+        {visibleItems.map((item, index) => {
+          const isSelected = selectedRowPath === item.path;
+          // Odd visible rows (1st, 3rd... index 0, 2): #FFFFFF. Even visible rows (2nd, 4th... index 1, 3): #F6F6F6.
+          const isEven = index % 2 === 1;
+          const isDirty = isPathDirty(item.path);
+
+          // Is an inline rename happening on this item?
+          const isInlineRenaming = inlineAction?.type === "rename" && inlineAction.target.path === item.path;
+
+          return (
+            <React.Fragment key={item.path}>
+              <div
+                className={`w-full flex items-center h-[34px] min-h-[34px] px-2 text-[13px] select-none cursor-pointer transition-colors ${
+                  isSelected
+                    ? "bg-[#171717] text-white"
+                    : (isEven ? "bg-[#F6F6F6]" : "bg-white") + " text-[#171717] hover:bg-[#EAEAEA]"
+                }`}
+                style={{ paddingLeft: `${8 + item.depth * 16}px` }}
+                onClick={() => {
+                  setSelectedRowPath(item.path);
+                  if (item.type === "dir") {
+                    toggleDir(item.path);
+                  } else {
+                    onSelectFile(item.path);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedRowPath(item.path);
+                  setCtx({
+                    x: e.clientX,
+                    y: e.clientY,
+                    target: { name: item.name, path: item.path, type: item.type }
+                  });
+                }}
+                title={item.path}
+                role="treeitem"
+                aria-selected={isSelected}
+                aria-expanded={item.type === "dir" ? item.isExpanded : undefined}
+              >
+                {/* Chevron for directories, or identical spacer for files */}
+                {item.type === "dir" ? (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    className="h-4 w-4 shrink-0 mr-1.5 flex items-center justify-center focus:outline-none text-inherit opacity-90 hover:opacity-100"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleDir(item.path);
+                    }}
+                  >
+                    {item.isExpanded ? (
+                      <ChevronDownIcon className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRightIcon className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                ) : (
+                  <div className="h-4 w-4 shrink-0 mr-1.5" />
+                )}
+
+                {/* Heroicon Outline */}
+                <span className="shrink-0 mr-2 text-inherit">
+                  {item.type === "dir" ? (
+                    <FolderIcon className="h-[18px] w-[18px]" />
+                  ) : (
+                    <DocumentIcon className="h-[18px] w-[18px]" />
+                  )}
+                </span>
+
+                {/* Filename or Inline Rename Input */}
+                {isInlineRenaming ? (
+                  <InlineInput
+                    initialValue={inlineAction.name}
+                    selectBaseOnly={item.type === "file"}
+                    onSubmit={handleInlineConfirm}
+                    onCancel={() => {
+                      setInlineAction(null);
+                      setInlineError(null);
+                    }}
+                  />
+                ) : (
+                  <span
+                    title={item.name}
+                    className={`truncate flex-1 leading-normal ${
+                      isSelected
+                        ? "font-medium text-white"
+                        : item.isRoot
+                          ? "font-semibold text-[13px] text-[#171717]"
+                          : "font-normal text-[#171717]"
+                    }`}
+                  >
+                    {item.name}
+                  </span>
+                )}
+
+                {/* Unsaved Edits Indicator Dot */}
+                {isDirty && !isInlineRenaming ? (
+                  <span
+                    className={`ml-auto h-2 w-2 rounded-full shrink-0 ${
+                      isSelected ? "bg-white ring-1 ring-white/40" : "bg-[#EF3028]"
+                    }`}
+                    title="Unsaved changes"
+                  />
+                ) : null}
+
+                {/* Loading spinner for lazy-loaded directories */}
+                {item.isLoading ? (
+                  <span
+                    className={`ml-2 h-3 w-3 animate-spin rounded-full border-2 shrink-0 ${
+                      isSelected ? "border-white/30 border-t-white" : "border-slate-300 border-t-slate-600"
+                    }`}
+                  />
+                ) : null}
+              </div>
+
+              {/* Inline New File or New Folder Insertion right under active parent folder */}
+              {inlineAction &&
+                (inlineAction.type === "newFile" || inlineAction.type === "newFolder") &&
+                inlineAction.parentDir === item.path && (
+                  <div
+                    className="w-full flex items-center h-[34px] min-h-[34px] px-2 text-[13px] bg-[#FFFFFF] text-[#171717]"
+                    style={{ paddingLeft: `${8 + (item.depth + 1) * 16}px` }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="h-4 w-4 shrink-0 mr-1.5" />
+                    <span className="shrink-0 mr-2 text-[#171717]">
+                      {inlineAction.type === "newFolder" ? (
+                        <FolderIcon className="h-[18px] w-[18px]" />
+                      ) : (
+                        <DocumentIcon className="h-[18px] w-[18px]" />
+                      )}
+                    </span>
+                    <InlineInput
+                      initialValue={inlineAction.name}
+                      placeholder={inlineAction.type === "newFolder" ? "folder-name" : "filename.php"}
+                      onSubmit={handleInlineConfirm}
+                      onCancel={() => {
+                        setInlineAction(null);
+                        setInlineError(null);
+                      }}
+                    />
+                  </div>
+                )}
+            </React.Fragment>
+          );
+        })}
+      </div>
+
+      {/* ---------------- Context Menu ---------------- */}
       {ctx ? (
         <div
-          className="fixed z-50 min-w-[220px] overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-800 shadow-xl"
-          style={{ left: Math.min(ctx.x, window.innerWidth - 240), top: Math.min(ctx.y, window.innerHeight - 220) }}
+          className="fixed z-50 min-w-[210px] overflow-hidden rounded-xl border border-slate-200 bg-white text-[#171717] shadow-2xl py-1 text-xs"
+          style={{
+            left: Math.min(ctx.x, window.innerWidth - 230),
+            top: Math.min(ctx.y, window.innerHeight - 260)
+          }}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500 font-mono">
-            {ctx.target.path.replace("/workspace/", "") || "workspace"}
+          {/* Header summary */}
+          <div className="border-b border-slate-100 bg-slate-50/70 px-3 py-1.5 text-[11px] text-slate-500 font-mono truncate">
+            {ctx.target.path.replace("/workspace/", "") || ctx.target.name}
           </div>
-          <div className="py-1">
+
+          <div className="py-0.5">
+            {/* If folder: New File / New Folder */}
+            {ctx.target.type === "dir" ? (
+              <>
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+                  onClick={() => {
+                    const dir = ctx.target.path;
+                    setCtx(null);
+                    startInlineCreation("newFile", dir);
+                  }}
+                >
+                  <DocumentPlusIcon className="h-4 w-4 text-[#171717]" />
+                  <span>New File…</span>
+                </button>
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+                  onClick={() => {
+                    const dir = ctx.target.path;
+                    setCtx(null);
+                    startInlineCreation("newFolder", dir);
+                  }}
+                >
+                  <FolderPlusIcon className="h-4 w-4 text-[#171717]" />
+                  <span>New Folder…</span>
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+              </>
+            ) : (
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition font-medium"
+                onClick={() => {
+                  const p = ctx.target.path;
+                  setCtx(null);
+                  setSelectedRowPath(p);
+                  onSelectFile(p);
+                }}
+              >
+                <DocumentIcon className="h-4 w-4 text-[#171717]" />
+                <span>Open File</span>
+              </button>
+            )}
+
+            {/* Rename */}
+            {ctx.target.path !== root ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+                onClick={() => {
+                  const entry = ctx.target;
+                  setCtx(null);
+                  setInlineAction({ type: "rename", target: entry, name: entry.name });
+                  setInlineError(null);
+                }}
+              >
+                <PencilSquareIcon className="h-4 w-4 text-[#171717]" />
+                <span>Rename…</span>
+              </button>
+            ) : null}
+
+            {/* Duplicate */}
+            {ctx.target.path !== root ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+                onClick={() => {
+                  const entry = ctx.target;
+                  setCtx(null);
+                  duplicateEntry(entry).catch(() => {});
+                }}
+              >
+                <DocumentDuplicateIcon className="h-4 w-4 text-[#171717]" />
+                <span>Duplicate</span>
+              </button>
+            ) : null}
+
+            {/* Copy Relative Path */}
             <button
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              disabled={busyFs}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const baseDir = ctx.target.type === "dir" ? ctx.target.path : dirname(ctx.target.path);
+              type="button"
+              className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-[#EAEAEA] transition"
+              onClick={() => {
+                const rel = ctx.target.path.replace(/^\/workspace\/?/, "");
+                navigator.clipboard.writeText(rel || "/").catch(() => {});
                 setCtx(null);
-                openNewFileDialog(baseDir);
               }}
             >
-              New File…
+              <ClipboardDocumentIcon className="h-4 w-4 text-[#171717]" />
+              <span>Copy Relative Path</span>
             </button>
-            <button
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              disabled={busyFs}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const baseDir = ctx.target.type === "dir" ? ctx.target.path : dirname(ctx.target.path);
-                setCtx(null);
-                openNewFolderDialog(baseDir);
-              }}
-            >
-              New Folder…
-            </button>
-            <div className="my-1 border-t border-slate-200" />
-            <button
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              disabled={busyFs || ctx.target.path === root}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const entry = ctx.target;
-                setCtx(null);
-                openRenameDialog(entry);
-              }}
-            >
-              Rename…
-            </button>
-            <button
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-red-600 hover:bg-red-50 disabled:opacity-40"
-              disabled={busyFs || ctx.target.path === root}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const entry = ctx.target;
-                setCtx(null);
-                openDeleteDialog(entry);
-              }}
-            >
-              Delete
-            </button>
+
+            {/* Delete (Red) */}
+            {ctx.target.path !== root ? (
+              <>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#EF3028] hover:bg-red-50 transition"
+                  onClick={() => {
+                    const entry = ctx.target;
+                    setCtx(null);
+                    setDeleteTarget(entry);
+                  }}
+                >
+                  <TrashIcon className="h-4 w-4 text-[#EF3028]" />
+                  <span>Delete</span>
+                </button>
+              </>
+            ) : null}
           </div>
         </div>
       ) : null}
 
-      {dialog ? (
+      {/* ---------------- Delete Confirmation Modal ---------------- */}
+      {deleteTarget ? (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 backdrop-blur-[2px] p-4"
-          onMouseDown={() => setDialog(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[1.5px] p-4 animate-in fade-in duration-100"
+          onMouseDown={() => setDeleteTarget(null)}
         >
           <div
-            className="mt-16 w-full max-w-[560px] overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-2xl"
+            className="w-full max-w-[380px] rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl animate-in zoom-in-95 duration-150 text-slate-900"
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <div className="border-b border-slate-200 px-4 py-3 bg-white">
-              <div className="text-sm font-semibold text-slate-900">
-                {dialog.type === "newFile"
-                  ? "New File"
-                  : dialog.type === "newFolder"
-                    ? "New Folder"
-                    : dialog.type === "rename"
-                      ? "Rename"
-                      : "Delete"}
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600">
+                <TrashIcon className="h-5 w-5" />
               </div>
-              <div className="mt-1 text-xs text-slate-500">
-                {dialog.type === "delete"
-                  ? `Delete ${dialog.target.path.replace("/workspace/", "")}?`
-                  : "Path is relative to /workspace (you can also paste /workspace/...)."}
+              <div>
+                <ModalTitle as="h3">
+                  Delete {deleteTarget.type === "dir" ? "Folder" : "File"}?
+                </ModalTitle>
+                <p className="mt-1 text-xs text-slate-500 leading-relaxed">
+                  Are you sure you want to delete{" "}
+                  <span className="font-semibold text-slate-800 font-mono">{deleteTarget.name}</span>? This action
+                  cannot be undone.
+                </p>
               </div>
             </div>
-
-            {dialog.type !== "delete" ? (
-              <div className="px-4 py-4 bg-white">
-                <input
-                  className="mono w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs"
-                  value={dialog.value}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setDialog((prev) => (prev && "value" in prev ? { ...prev, value: v } : prev));
-                  }}
-                  autoFocus
-                  placeholder="/routes/web.php"
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setDialog(null);
-                    } else if (e.key === "Enter") {
-                      e.preventDefault();
-                      submitDialog().catch(() => {});
-                    }
-                  }}
-                />
-              </div>
-            ) : (
-              <div className="px-4 py-4 text-sm text-slate-600 bg-white">This cannot be undone.</div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3">
+            <div className="mt-5 flex items-center justify-end gap-2.5">
               <button
-                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 shadow-2xs transition"
-                onClick={() => setDialog(null)}
+                type="button"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
+                onClick={() => setDeleteTarget(null)}
               >
                 Cancel
               </button>
               <button
-                className="rounded-lg bg-[#ff2d20] px-3 py-1.5 text-xs text-white hover:bg-[#e02619] disabled:opacity-50 font-medium transition shadow-sm"
+                type="button"
                 disabled={busyFs}
-                onClick={() => submitDialog().catch(() => {})}
+                className="rounded-lg bg-[#EF3028] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#d9261f] transition disabled:opacity-50"
+                onClick={async () => {
+                  const t = deleteTarget;
+                  setDeleteTarget(null);
+                  await deleteSelected(t);
+                }}
               >
-                {dialog.type === "delete"
-                  ? "Delete"
-                  : dialog.type === "rename"
-                    ? "Rename"
-                    : dialog.type === "newFolder"
-                      ? "Create Folder"
-                      : "Create File"}
+                Delete
               </button>
             </div>
           </div>
         </div>
       ) : null}
     </div>
+  );
+}
+
+/* -------------------------------------------------------------------------
+   Inline Input Component
+   ------------------------------------------------------------------------- */
+
+function InlineInput({
+  initialValue,
+  placeholder,
+  selectBaseOnly = false,
+  onSubmit,
+  onCancel
+}: {
+  initialValue: string;
+  placeholder?: string;
+  selectBaseOnly?: boolean;
+  onSubmit: (val: string) => void;
+  onCancel: () => void;
+}) {
+  const [val, setVal] = useState(initialValue);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    input.focus();
+
+    if (selectBaseOnly && initialValue) {
+      const lastDot = initialValue.lastIndexOf(".");
+      if (lastDot > 0) {
+        input.setSelectionRange(0, lastDot);
+        return;
+      }
+    }
+    input.select();
+  }, [selectBaseOnly, initialValue]);
+
+  return (
+    <input
+      ref={inputRef}
+      type="text"
+      className="h-[26px] flex-1 min-w-0 rounded border border-[#EF3028] bg-white px-1.5 text-[13px] text-[#171717] outline-none ring-1 ring-[#EF3028]/25 font-normal shadow-2xs"
+      value={val}
+      placeholder={placeholder}
+      onChange={(e) => setVal(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          onSubmit(val);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onCancel();
+        }
+      }}
+      onBlur={() => {
+        if (val.trim() && val !== initialValue) {
+          onSubmit(val);
+        } else {
+          onCancel();
+        }
+      }}
+    />
   );
 }

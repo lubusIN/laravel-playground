@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ToolingJobView } from "../remoteTooling/jobs";
 import { ToolingJobPanel } from "./ToolingJobPanel";
 import type { ComposerOperationState } from "../composer/composer-output-parser";
+import { ModalTitle } from "./ModalTitle";
 
 export type ComposerPackage = {
   name: string;
@@ -38,6 +39,37 @@ export function formatCount(value: number): string {
   return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(value || 0);
 }
 
+/**
+ * Format a standard Composer constraint placeholder from a package version,
+ * removing unnecessary 'v' prefixes only when followed by digits (e.g. 'v1.4' -> '^1.4').
+ */
+export function formatComposerConstraint(version: string | null | undefined): string {
+  if (!version) return "e.g. ^11.0";
+  const trimmed = version.trim();
+  if (!trimmed) return "e.g. ^11.0";
+  const cleanVersion = trimmed.replace(/^v(?=\d)/i, "");
+  if (/^[\^~><=!*]/.test(cleanVersion)) {
+    return cleanVersion.replace(/^([\^~><=!]+)v(?=\d)/i, "$1");
+  }
+  return `^${cleanVersion}`;
+}
+
+/**
+ * Clean up unnecessary 'v' prefixes from generated or typed constraints
+ * only when semantically safe (e.g. '^v1.4' -> '^1.4', 'v1.4' -> '1.4').
+ */
+export function sanitizeComposerConstraint(constraint: string): string {
+  const trimmed = constraint.trim();
+  if (!trimmed) return "";
+  if (/^v\d/i.test(trimmed)) {
+    return trimmed.replace(/^v(?=\d)/i, "");
+  }
+  if (/^([\^~><=!]+)v\d/i.test(trimmed)) {
+    return trimmed.replace(/^([\^~><=!]+)v(?=\d)/i, "$1");
+  }
+  return trimmed;
+}
+
 export function ComposerPackagesModal({
   open,
   connected,
@@ -51,6 +83,7 @@ export function ComposerPackagesModal({
   job,
   activeOperation,
   initialTab,
+  initialSelectedPackage,
   onClose,
   onRefresh,
   onConnect: _onConnect,
@@ -76,6 +109,7 @@ export function ComposerPackagesModal({
   job: ToolingJobView | null;
   activeOperation?: ComposerOperationState | null;
   initialTab?: "installed" | "search";
+  initialSelectedPackage?: string;
   onClose: () => void;
   onRefresh: () => void;
   onConnect: () => void;
@@ -93,10 +127,46 @@ export function ComposerPackagesModal({
   const [filter, setFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | "required" | "dev" | "transitive">("all");
   const [query, setQuery] = useState("");
-  const [constraint, setConstraint] = useState("");
-  const [installAsDev, setInstallAsDev] = useState(false);
+  const [itemConstraints, setItemConstraints] = useState<Record<string, string>>({});
+  const [itemDevs, setItemDevs] = useState<Record<string, boolean>>({});
   const [pendingRemoval, setPendingRemoval] = useState<string | null>(null);
+  const [selectedPackageName, setSelectedPackageName] = useState<string | null>(
+    initialSelectedPackage ?? null
+  );
+  const [pendingInstallPackage, setPendingInstallPackage] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (initialSelectedPackage) {
+      setSelectedPackageName(initialSelectedPackage);
+    }
+  }, [initialSelectedPackage]);
+
+  // Clear selection if selected package is no longer present after search results change
+  useEffect(() => {
+    if (selectedPackageName && !searchResults.some((p) => p.name === selectedPackageName)) {
+      setSelectedPackageName(null);
+      setPendingInstallPackage(null);
+    }
+  }, [searchResults, selectedPackageName]);
+
+  // Listen for preflight completion if an installation was requested
+  useEffect(() => {
+    if (
+      pendingInstallPackage &&
+      preflight &&
+      preflight.packageName === pendingInstallPackage &&
+      selectedPackageName === pendingInstallPackage
+    ) {
+      setPendingInstallPackage(null);
+      if (preflight.compatible) {
+        const rawConstraint = itemConstraints[pendingInstallPackage] ?? "";
+        const constraint = sanitizeComposerConstraint(rawConstraint);
+        const dev = itemDevs[pendingInstallPackage] ?? false;
+        onRequire(pendingInstallPackage, constraint, dev);
+      }
+    }
+  }, [preflight, pendingInstallPackage, selectedPackageName, itemConstraints, itemDevs, onRequire]);
 
   const prevOpenRef = useRef(false);
   const prevInitialTabRef = useRef(initialTab);
@@ -155,30 +225,69 @@ export function ComposerPackagesModal({
     });
   }, [filter, installed, typeFilter]);
 
+  // Active selected package in search results
+  const selectedPackage = useMemo(() => {
+    if (!selectedPackageName) return null;
+    return searchResults.find((pkg) => pkg.name === selectedPackageName) || null;
+  }, [searchResults, selectedPackageName]);
+
+  const handleSelectPackage = (item: ComposerSearchResult) => {
+    if (pendingInstallPackage && pendingInstallPackage !== item.name) {
+      setPendingInstallPackage(null);
+    }
+    setSelectedPackageName(item.name);
+    const constraint = itemConstraints[item.name] ?? "";
+    const dev = itemDevs[item.name] ?? false;
+    if (!preflight || preflight.packageName !== item.name) {
+      onPreflight(item.name, constraint, dev);
+    }
+  };
+
+  const handleCheckAndInstall = () => {
+    if (!selectedPackage || busy) return;
+    const rawConstraint = itemConstraints[selectedPackage.name] ?? "";
+    const constraint = sanitizeComposerConstraint(rawConstraint);
+    const dev = itemDevs[selectedPackage.name] ?? false;
+
+    if (
+      preflight &&
+      preflight.packageName === selectedPackage.name &&
+      preflight.compatible
+    ) {
+      onRequire(selectedPackage.name, constraint, dev);
+      return;
+    }
+
+    setPendingInstallPackage(selectedPackage.name);
+    onPreflight(selectedPackage.name, constraint, dev);
+  };
+
   if (!open) return null;
+
+  const isContentAwareHeight = tab === "search" && !searchResults.length && !loading;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5 backdrop-blur-sm animate-in fade-in duration-150 select-none font-sans"
       onMouseDown={onClose}
     >
       <div
-        className="flex max-h-[85vh] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 animate-in zoom-in-95 duration-150"
+        className={`flex w-[1160px] max-w-[calc(100vw-40px)] max-h-[calc(100dvh-48px)] flex-col overflow-hidden rounded-[16px] bg-white text-[#171717] border border-[#E5E7EB] shadow-[0_20px_60px_rgba(0,0,0,0.18)] animate-in zoom-in-95 duration-150 ${
+          isContentAwareHeight ? "h-auto max-h-[min(75vh,720px)]" : "h-[min(75vh,720px)]"
+        }`}
         onMouseDown={(event) => event.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4 bg-white">
+        <div className="flex items-start justify-between border-b border-[#E5E7EB] px-6 py-5 bg-white shrink-0">
           <div>
-            <h2 className="text-base font-bold tracking-tight text-slate-900">
-              Composer Packages
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <ModalTitle>Composer Packages</ModalTitle>
+            <p className="text-[13px] font-normal text-[#71717A] mt-1">
               Manage dependencies in your playground workspace
             </p>
           </div>
           <button
             type="button"
-            className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition"
+            className="rounded-lg p-1.5 text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717] transition"
             onClick={onClose}
             disabled={busy}
             aria-label="Close"
@@ -191,7 +300,7 @@ export function ComposerPackagesModal({
 
         {/* Active Composer Operation Live Banner */}
         {activeOperation && activeOperation.status === "running" ? (
-          <div className="flex items-center justify-between border-b border-amber-200/80 bg-amber-50 px-6 py-2 text-xs text-amber-900 animate-in fade-in">
+          <div className="flex items-center justify-between border-b border-amber-200/80 bg-amber-50 px-6 py-2.5 text-xs text-amber-900 animate-in fade-in shrink-0">
             <div className="flex items-center gap-2 min-w-0 truncate">
               <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
               <span className="truncate">
@@ -203,7 +312,7 @@ export function ComposerPackagesModal({
               <button
                 type="button"
                 onClick={onOpenActiveOperation}
-                className="shrink-0 rounded-xl border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 transition ml-3"
+                className="shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 transition ml-3 shadow-2xs"
               >
                 View Output
               </button>
@@ -211,50 +320,50 @@ export function ComposerPackagesModal({
           </div>
         ) : null}
 
-        {/* Tab Navigation */}
-        <div className="flex items-center gap-6 border-b border-slate-100 px-6 pt-1 bg-white">
+        {/* Tab Navigation: Height 44px, Gap 28px, 2px red bottom accent */}
+        <div className="flex items-center gap-7 border-b border-[#E5E7EB] px-6 bg-white h-11 shrink-0">
           <button
             type="button"
-            className={`border-b-2 pb-3 pt-2 text-xs font-semibold transition flex items-center gap-2 ${
+            className={`relative h-full flex items-center gap-2 text-[13px] transition ${
               tab === "installed"
-                ? "border-[#ff2d20] text-[#ff2d20]"
-                : "border-transparent text-slate-500 hover:text-slate-900"
+                ? "text-[#171717] font-semibold"
+                : "text-[#71717A] font-medium hover:text-[#171717]"
             }`}
             onClick={() => setTab("installed")}
           >
             <span>Installed</span>
-            <span
-              className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                tab === "installed"
-                  ? "bg-red-50 text-[#ff2d20]"
-                  : "bg-slate-100 text-slate-500"
-              }`}
-            >
+            <span className="rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]">
               {installed.length}
             </span>
+            {tab === "installed" ? (
+              <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#FF2D20]" />
+            ) : null}
           </button>
           <button
             type="button"
-            className={`border-b-2 pb-3 pt-2 text-xs font-semibold transition ${
+            className={`relative h-full flex items-center text-[13px] transition ${
               tab === "search"
-                ? "border-[#ff2d20] text-[#ff2d20]"
-                : "border-transparent text-slate-500 hover:text-slate-900"
+                ? "text-[#171717] font-semibold"
+                : "text-[#71717A] font-medium hover:text-[#171717]"
             }`}
             onClick={() => setTab("search")}
           >
-            Add Package
+            <span>Add Package</span>
+            {tab === "search" ? (
+              <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#FF2D20]" />
+            ) : null}
           </button>
         </div>
 
         {/* Content: Installed Tab */}
         {tab === "installed" ? (
           <>
-            {/* Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-3 bg-white">
-              {/* Search with magnifying glass icon */}
-              <div className="relative flex-1 min-w-[220px] max-w-sm">
+            {/* Installed packages toolbar: Search left -> Category filters center -> Refresh / Update All right */}
+            <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 border-b border-[#E5E7EB] px-6 py-3.5 bg-white shrink-0">
+              {/* Search left */}
+              <div className="relative flex-1 min-w-[240px] max-w-[400px]">
                 <svg
-                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#71717A]"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -263,7 +372,7 @@ export function ComposerPackagesModal({
                   <path strokeLinecap="round" strokeLinejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
                 </svg>
                 <input
-                  className="w-full rounded-xl border border-slate-200 bg-white pl-9 pr-8 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-slate-300 shadow-2xs transition"
+                  className="h-[38px] w-full rounded-lg border border-[#E5E7EB] bg-[#FAFAFA] pl-9 pr-8 text-xs text-[#171717] placeholder-slate-400 outline-none focus:border-slate-400 focus:bg-white shadow-2xs transition"
                   placeholder="Search installed packages…"
                   value={filter}
                   onChange={(event) => setFilter(event.target.value)}
@@ -271,7 +380,7 @@ export function ComposerPackagesModal({
                 {filter ? (
                   <button
                     type="button"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 text-xs"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[#71717A] hover:text-[#171717] text-xs"
                     onClick={() => setFilter("")}
                     aria-label="Clear filter"
                   >
@@ -280,8 +389,8 @@ export function ComposerPackagesModal({
                 ) : null}
               </div>
 
-              {/* Segmented Filter Pills */}
-              <div className="inline-flex items-center gap-1 rounded-2xl border border-slate-200/80 bg-slate-100/70 p-1 text-xs">
+              {/* Segmented Filter Pills center */}
+              <div className="inline-flex items-center gap-0.5 rounded-lg border border-[#E5E7EB] bg-[#F4F4F5] p-1 text-xs">
                 {(
                   [
                     { id: "all", label: "All" },
@@ -293,10 +402,10 @@ export function ComposerPackagesModal({
                   <button
                     key={opt.id}
                     type="button"
-                    className={`rounded-xl px-3 py-1 text-xs font-medium transition ${
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
                       typeFilter === opt.id
-                        ? "bg-white text-slate-900 shadow-xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-white text-[#171717] shadow-xs font-semibold"
+                        : "text-[#71717A] hover:text-[#171717]"
                     }`}
                     onClick={() => setTypeFilter(opt.id)}
                   >
@@ -305,15 +414,15 @@ export function ComposerPackagesModal({
                 ))}
               </div>
 
-              {/* Toolbar Buttons: Refresh & Update All */}
+              {/* Toolbar Buttons right: Refresh & Update All */}
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-2xs flex items-center gap-1.5 disabled:opacity-50"
+                  className="h-[38px] rounded-lg border border-[#E5E7EB] bg-white px-3.5 text-xs font-medium text-[#171717] hover:bg-[#F4F4F5] hover:border-slate-300 transition shadow-2xs flex items-center gap-1.5 disabled:opacity-50"
                   onClick={onRefresh}
                   disabled={loading || busy}
                 >
-                  <svg className="h-3.5 w-3.5 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <svg className="h-3.5 w-3.5 text-[#71717A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
                   </svg>
                   <span>Refresh</span>
@@ -321,7 +430,7 @@ export function ComposerPackagesModal({
                 {onUpdateAll ? (
                   <button
                     type="button"
-                    className="rounded-xl bg-[#2e3440] hover:bg-[#232731] text-white px-4 py-2 text-xs font-semibold flex items-center gap-1.5 shadow-xs transition disabled:opacity-50"
+                    className="h-[38px] rounded-lg bg-[#171717] hover:bg-[#262626] text-white px-4 text-xs font-medium flex items-center gap-1.5 shadow-2xs transition disabled:opacity-50"
                     onClick={onUpdateAll}
                     disabled={loading || busy || !connected}
                     title="Run composer update to update all installed packages"
@@ -336,17 +445,17 @@ export function ComposerPackagesModal({
             </div>
 
             {/* Three-Column Grid */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-6 bg-slate-50">
+            <div className="min-h-0 flex-1 overflow-y-auto p-6 bg-[#FAFAFA]">
               {loading ? (
-                <div className="py-12 text-center text-xs text-slate-500">
+                <div className="py-16 text-center text-xs text-[#71717A]">
                   Reading composer packages…
                 </div>
               ) : null}
 
               {!loading && !visibleInstalled.length ? (
-                <div className="py-12 text-center text-xs text-slate-500">
-                  <div className="font-medium text-slate-700 mb-1">No packages found</div>
-                  <p className="text-slate-400">
+                <div className="py-16 text-center text-xs text-[#71717A]">
+                  <div className="font-semibold text-[#171717] mb-1">No packages found</div>
+                  <p className="text-[#71717A]">
                     Try adjusting your filter or search Packagist to install new packages.
                   </p>
                 </div>
@@ -368,47 +477,57 @@ export function ComposerPackagesModal({
                     return (
                       <div
                         key={item.name}
-                        className="flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-5 transition hover:border-slate-300 shadow-2xs"
+                        className="flex flex-col justify-between rounded-[12px] border border-[#E5E7EB] bg-white p-5 transition hover:border-slate-300 shadow-[0_1px_2px_rgba(0,0,0,0.03)] min-h-[180px] h-full"
                       >
                         <div>
-                          {/* Package name */}
-                          <div
-                            className="font-mono text-sm font-bold text-slate-900 truncate leading-snug"
-                            title={item.name}
-                          >
-                            {item.name}
+                          {/* Top Row: Package name left-aligned, category badge right-aligned */}
+                          <div className="flex items-start justify-between gap-3">
+                            <span
+                              className="font-mono text-sm font-semibold text-[#171717] truncate leading-snug flex-1"
+                              title={item.name}
+                            >
+                              {item.name}
+                            </span>
+
+                            {/* Restrained neutral category badge (top-right corner) */}
+                            <span
+                              className={`shrink-0 inline-flex items-center justify-center h-[22px] px-2.5 rounded-[6px] text-[11px] font-medium border ${
+                                item.dev
+                                  ? "bg-[#F4F4F5] text-[#52525B] border-[#E4E4E7]"
+                                  : item.direct
+                                  ? "bg-[#F4F4F5] text-[#3F3F46] border-[#E4E4E7]"
+                                  : "bg-[#FAFAFA] text-[#71717A] border-[#E4E4E7]"
+                              }`}
+                            >
+                              {packageType}
+                            </span>
                           </div>
 
-                          {/* Installed version */}
-                          <div className="font-mono text-xs text-slate-500 mt-1">
+                          {/* Installed version (6px below name) */}
+                          <div className="font-mono text-xs font-normal text-[#71717A] mt-1.5">
                             {item.version.startsWith("v") ? item.version : `v${item.version}`}
                           </div>
 
-                          {/* Description: max 2 lines with consistent min-height */}
+                          {/* Description: 12px below version, line height 20px, 2-3 lines */}
                           <p
-                            className="mt-2.5 text-xs text-slate-600 line-clamp-2 leading-relaxed min-h-[2.5rem]"
+                            className="mt-3 text-[13px] font-normal text-[#52525B] line-clamp-3 leading-[20px]"
                             title={item.description || undefined}
                           >
                             {item.description || (
-                              <span className="italic text-slate-400">
+                              <span className="text-[13px] font-normal text-[#6B6B6B]">
                                 No description provided.
                               </span>
                             )}
                           </p>
-
-                          {/* Package type: subtle text label */}
-                          <div className="mt-3 text-xs font-medium text-slate-400">
-                            {packageType}
-                          </div>
                         </div>
 
-                        {/* Actions */}
-                        <div className="mt-4 flex items-center gap-3">
+                        {/* Actions: at least 18px below content, equal-width buttons pinned to bottom */}
+                        <div className="mt-5 pt-1 flex items-center gap-3">
                           {isConfirming ? (
                             <>
                               <button
                                 type="button"
-                                className="flex-1 rounded-xl border border-slate-200 bg-white py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition text-center shadow-2xs"
+                                className="flex-1 h-9 rounded-lg border border-[#E5E7EB] bg-white text-[13px] font-medium text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717] transition text-center shadow-2xs"
                                 disabled={busy}
                                 onClick={() => setPendingRemoval(null)}
                               >
@@ -416,7 +535,7 @@ export function ComposerPackagesModal({
                               </button>
                               <button
                                 type="button"
-                                className="flex-1 rounded-xl border border-red-200 bg-red-50 py-2 text-xs font-semibold text-red-600 hover:bg-red-100 transition text-center shadow-2xs"
+                                className="flex-1 h-9 rounded-lg border border-red-200 bg-red-50 text-[13px] font-medium text-[#DC2626] hover:bg-red-100/70 transition text-center shadow-2xs"
                                 disabled={busy || !connected}
                                 onClick={() => {
                                   setPendingRemoval(null);
@@ -430,10 +549,10 @@ export function ComposerPackagesModal({
                             <>
                               <button
                                 type="button"
-                                className={`flex-1 rounded-xl py-2 text-xs font-semibold transition text-center ${
+                                className={`flex-1 h-9 rounded-lg text-[13px] font-medium transition text-center shadow-2xs ${
                                   canUpdate
-                                    ? "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300 shadow-2xs"
-                                    : "border border-slate-200/60 bg-slate-50/50 text-slate-400 cursor-not-allowed"
+                                    ? "border border-[#E5E7EB] bg-white text-[#171717] hover:bg-[#F4F4F5] hover:border-slate-300"
+                                    : "border border-[#E5E7EB]/60 bg-[#FAFAFA] text-[#A1A1AA] cursor-not-allowed"
                                 }`}
                                 disabled={!canUpdate}
                                 onClick={() => onUpdate?.(item.name, item.dev)}
@@ -449,10 +568,10 @@ export function ComposerPackagesModal({
                               </button>
                               <button
                                 type="button"
-                                className={`flex-1 rounded-xl py-2 text-xs font-semibold transition text-center ${
+                                className={`flex-1 h-9 rounded-lg text-[13px] font-medium transition text-center shadow-2xs ${
                                   canRemove
-                                    ? "border border-red-200 bg-white text-red-500 hover:bg-red-50 hover:text-red-600 hover:border-red-300 shadow-2xs"
-                                    : "border border-slate-200/60 bg-slate-50/50 text-slate-400 cursor-not-allowed"
+                                    ? "border border-red-200 bg-white text-[#DC2626] hover:bg-red-50 hover:border-red-300"
+                                    : "border border-[#E5E7EB]/60 bg-[#FAFAFA] text-[#A1A1AA] cursor-not-allowed"
                                 }`}
                                 disabled={!canRemove}
                                 onClick={() => setPendingRemoval(item.name)}
@@ -479,18 +598,22 @@ export function ComposerPackagesModal({
         ) : (
           /* Content: Add Package Tab */
           <>
-            {/* Search Toolbar */}
+            {/* Search row: single-purpose search toolbar without version/dev clutter (Height: 40px, Gap: 12px, Horizontal padding: 24px) */}
             <form
-              className="border-b border-slate-100 px-6 py-3 bg-white"
+              className="border-b border-[#E5E7EB] px-6 py-4 bg-white shrink-0"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (query.trim() && !busy) onSearch(query);
+                if (query.trim() && !busy) {
+                  setSelectedPackageName(null);
+                  setPendingInstallPackage(null);
+                  onSearch(query);
+                }
               }}
             >
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="relative flex-1 min-w-[260px] max-w-lg">
+              <div className="flex items-center gap-3">
+                <div className="relative flex-1">
                   <svg
-                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+                    className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#71717A]"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
@@ -500,7 +623,7 @@ export function ComposerPackagesModal({
                   </svg>
                   <input
                     ref={searchRef}
-                    className="w-full rounded-xl border border-slate-200 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 placeholder-slate-400 outline-none focus:border-slate-300 shadow-2xs transition"
+                    className="h-10 w-full rounded-lg border border-[#E5E7EB] bg-[#FAFAFA] pl-10 pr-3 text-xs text-[#171717] placeholder-slate-400 outline-none focus:border-slate-400 focus:bg-white shadow-2xs transition"
                     placeholder="Search Packagist (e.g. spatie/laravel-permission, nesbot/carbon)..."
                     value={query}
                     onChange={(event) => {
@@ -512,48 +635,18 @@ export function ComposerPackagesModal({
 
                 <button
                   type="submit"
-                  className="rounded-xl bg-[#ff2d20] hover:bg-[#e02619] px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-50 shrink-0 shadow-xs active:scale-[0.98]"
+                  className="h-10 px-5 rounded-lg bg-[#FF2D20] hover:bg-[#E02619] text-xs font-semibold text-white transition disabled:opacity-50 shrink-0 shadow-2xs active:scale-[0.98]"
                   disabled={busy || query.trim().length < 2}
                 >
                   {loading ? "Searching…" : "Search"}
                 </button>
-
-                <div className="flex items-center gap-4 text-xs text-slate-600">
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="rounded border-slate-300 text-[#ff2d20] focus:ring-[#ff2d20] accent-[#ff2d20]"
-                      checked={installAsDev}
-                      onChange={(event) => {
-                        setInstallAsDev(event.target.checked);
-                        onClearPreflight();
-                      }}
-                      disabled={busy}
-                    />
-                    <span className="font-medium text-slate-700">Development (--dev)</span>
-                  </label>
-
-                  <label className="flex items-center gap-1.5">
-                    <span className="text-slate-400 text-xs">Version:</span>
-                    <input
-                      className="w-28 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 outline-none focus:border-slate-300 shadow-2xs transition"
-                      placeholder="e.g. ^11.0"
-                      value={constraint}
-                      onChange={(event) => {
-                        setConstraint(event.target.value);
-                        onClearPreflight();
-                      }}
-                      disabled={busy}
-                    />
-                  </label>
-                </div>
               </div>
             </form>
 
-            {/* Preflight Inspection Banner */}
-            {preflight && tab === "search" ? (
+            {/* Standalone Preflight Fallback Banner (only when no package is selected) */}
+            {preflight && !selectedPackage && tab === "search" ? (
               <div
-                className={`border-b px-6 py-3 text-xs ${
+                className={`border-b px-6 py-3 text-xs shrink-0 ${
                   preflight.compatible
                     ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
                     : "border-red-200 bg-red-50/70 text-red-900"
@@ -573,10 +666,10 @@ export function ComposerPackagesModal({
                       </span>
                       <span className="font-semibold">
                         {preflight.compatible
-                          ? "Compatible with PHP 8.3 runtime"
+                          ? "PHP requirement satisfied"
                           : "Compatibility check failed"}
                       </span>
-                      <span className="font-mono text-xs text-slate-500">
+                      <span className="font-mono text-xs text-[#71717A]">
                         {preflight.packageName}
                         {preflight.selectedVersion ? ` (${preflight.selectedVersion})` : ""}
                       </span>
@@ -604,122 +697,271 @@ export function ComposerPackagesModal({
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
-                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
+                      className="rounded-lg border border-[#E5E7EB] bg-white px-3 py-1 text-xs font-medium text-[#171717] hover:bg-[#F4F4F5] transition shadow-2xs"
                       onClick={onClearPreflight}
                     >
                       Dismiss
                     </button>
-                    {preflight.compatible ? (
-                      <button
-                        type="button"
-                        className="rounded-xl bg-[#ff2d20] hover:bg-[#e02619] px-3 py-1 text-xs font-semibold text-white transition shadow-2xs"
-                        disabled={busy}
-                        onClick={() => onRequire(preflight.packageName, preflight.constraint, preflight.dev)}
-                      >
-                        Install Now
-                      </button>
-                    ) : null}
                   </div>
                 </div>
               </div>
             ) : null}
 
-            {/* Three-Column Search Results Grid */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-6 bg-slate-50">
+            {/* Search Results Area */}
+            <div className="min-h-0 flex-1 overflow-y-auto p-6 bg-[#FAFAFA]">
+              {/* Selected Package Detail Panel: shown when user selects a package */}
+              {selectedPackage ? (
+                <div className="mb-6 rounded-[12px] border border-[#E5E7EB] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition">
+                  {/* Top: Package info on left, close icon on right */}
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="font-mono text-sm font-semibold text-[#171717] leading-snug truncate"
+                          title={selectedPackage.name}
+                        >
+                          {selectedPackage.name}
+                        </span>
+                        {installedMap.has(selectedPackage.name) ? (
+                          <span className="shrink-0 inline-flex items-center h-[20px] px-2 rounded-[4px] text-[11px] font-medium bg-[#ECFDF5] text-[#065F46] border border-[#A7F3D0]">
+                            Installed
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <p
+                        className="mt-1.5 text-[13px] font-normal text-[#52525B] leading-[20px]"
+                        title={selectedPackage.description || undefined}
+                      >
+                        {selectedPackage.description || (
+                          <span className="text-[13px] font-normal text-[#6B6B6B]">No description provided.</span>
+                        )}
+                      </p>
+
+                      {/* Latest version & requirements row */}
+                      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#71717A]">
+                        <span>
+                          Latest:{" "}
+                          <span className="font-mono text-[#171717]">
+                            {preflight?.packageName === selectedPackage.name && preflight.selectedVersion
+                              ? preflight.selectedVersion.startsWith("v")
+                                ? preflight.selectedVersion
+                                : `v${preflight.selectedVersion}`
+                              : "latest stable"}
+                          </span>
+                        </span>
+                        <span>·</span>
+                        {preflight?.packageName === selectedPackage.name ? (
+                          preflight.compatible ? (
+                            <span className="text-[#16A36A] font-medium flex items-center gap-1">
+                              <span>✓</span> PHP requirement satisfied
+                            </span>
+                          ) : (
+                            <span className="text-red-600 font-medium flex items-center gap-1">
+                              <span>✕</span> Incompatible ({preflight.errors[0] || preflight.missingExtensions.join(", ") || "Requirements failed"})
+                            </span>
+                          )
+                        ) : busy ? (
+                          <span>Checking compatibility…</span>
+                        ) : (
+                          <span>PHP/Laravel requirements verified before install</span>
+                        )}
+                        {preflight?.packageName === selectedPackage.name && preflight.requiredExtensions.length > 0 ? (
+                          <>
+                            <span>·</span>
+                            <span>Extensions: {preflight.requiredExtensions.map((e) => e.name).join(", ")}</span>
+                          </>
+                        ) : null}
+                      </div>
+
+                      {/* Incompatibility warnings if preflight failed */}
+                      {preflight?.packageName === selectedPackage.name && (!preflight.compatible || preflight.errors.length > 0 || preflight.missingExtensions.length > 0) ? (
+                        <div className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700 space-y-1">
+                          {preflight.errors.map((msg) => (
+                            <div key={msg} className="font-medium">• {msg}</div>
+                          ))}
+                          {preflight.missingExtensions.length > 0 ? (
+                            <div>• Missing PHP extension(s): {preflight.missingExtensions.join(", ")}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {/* Close / Deselect button */}
+                    <button
+                      type="button"
+                      className="rounded-lg p-1.5 text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717] transition shrink-0"
+                      onClick={() => {
+                        setSelectedPackageName(null);
+                        onClearPreflight();
+                      }}
+                      aria-label="Close details"
+                      title="Deselect package"
+                    >
+                      <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                      </svg>
+                    </button>
+                  </div>
+
+                  {/* Installation controls: Version, Development, Check & Install */}
+                  <div className="mt-4 pt-4 border-t border-[#F4F4F5] flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex flex-wrap items-center gap-4">
+                      {/* Version constraint */}
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-[#71717A] font-medium">Version:</span>
+                        <input
+                          className="h-8 w-28 rounded-lg border border-[#E5E7EB] bg-white px-2.5 text-xs text-[#171717] placeholder-slate-400 outline-none focus:border-slate-400 shadow-2xs transition"
+                          placeholder={
+                            preflight?.packageName === selectedPackage.name && preflight.selectedVersion
+                              ? formatComposerConstraint(preflight.selectedVersion)
+                              : "e.g. ^11.0"
+                          }
+                          value={itemConstraints[selectedPackage.name] ?? ""}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setItemConstraints((prev) => ({ ...prev, [selectedPackage.name]: val }));
+                            onClearPreflight();
+                          }}
+                          disabled={busy}
+                        />
+                      </div>
+
+                      {/* Development checkbox */}
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none text-xs text-[#171717]">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 rounded border-[#D4D4D8] text-[#FF2D20] focus:ring-[#FF2D20] accent-[#FF2D20]"
+                          checked={itemDevs[selectedPackage.name] ?? false}
+                          onChange={(e) => {
+                            const val = e.target.checked;
+                            setItemDevs((prev) => ({ ...prev, [selectedPackage.name]: val }));
+                            onClearPreflight();
+                          }}
+                          disabled={busy}
+                        />
+                        <span className="text-[#52525B]">Development</span>
+                      </label>
+                    </div>
+
+                    {/* Primary Action Button: Check & Install (Black primary button, 38px, 13px/600, rounded 8px) */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        className="h-[38px] px-4 rounded-[8px] bg-[#171717] hover:bg-[#303030] text-[13px] font-semibold text-white font-sans transition shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#171717]/30 flex items-center gap-1.5"
+                        disabled={busy}
+                        onClick={handleCheckAndInstall}
+                        title="Inspect compatibility and install package"
+                      >
+                        {busy && pendingInstallPackage === selectedPackage.name
+                          ? "Installing…"
+                          : installedMap.has(selectedPackage.name)
+                          ? "Reinstall"
+                          : "Check & Install"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               {loading ? (
-                <div className="py-12 text-center text-xs text-slate-500">
+                <div className="py-16 text-center text-xs text-[#71717A]">
                   Searching Packagist…
                 </div>
               ) : null}
 
               {!loading && !searchResults.length ? (
-                <div className="py-12 text-center text-xs text-slate-500">
-                  <div className="font-medium text-slate-700 mb-1">Search Packagist</div>
-                  <p className="text-slate-400">
+                <div className="py-16 text-center text-xs text-[#71717A]">
+                  <div className="font-semibold text-[#171717] mb-1">Search Packagist</div>
+                  <p className="text-[#71717A]">
                     Enter a package name above to search and install Composer packages.
                   </p>
                 </div>
               ) : null}
 
               {!loading && searchResults.length ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {searchResults.map((item) => {
-                    const isInstalled = installedMap.has(item.name);
-                    const installedPkg = installedMap.get(item.name);
+                <div>
+                  {/* Short instruction above the search-result grid */}
+                  <p className="text-[13px] font-normal text-[#6B6B6B] mb-3.5 text-left">
+                    Select a package to configure installation.
+                  </p>
 
-                    return (
-                      <div
-                        key={item.name}
-                        className="flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-5 transition hover:border-slate-300 shadow-2xs"
-                      >
-                        <div>
-                          {/* Package name */}
-                          <div
-                            className="font-mono text-sm font-bold text-slate-900 truncate leading-snug"
-                            title={item.name}
-                          >
-                            {item.name}
+                  {/* Three-column grid for package browsing matching Installed tab */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {searchResults.map((item) => {
+                      const isSelected = selectedPackageName === item.name;
+                      const isInstalled = installedMap.has(item.name);
+
+                      return (
+                        <div
+                          key={item.name}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isSelected}
+                          onClick={() => handleSelectPackage(item)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleSelectPackage(item);
+                            }
+                          }}
+                          className={`rounded-[12px] p-5 h-full flex flex-col justify-between min-h-[160px] transition duration-150 text-left cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#171717]/20 ${
+                            isSelected
+                              ? "border border-[#C8CDD3] bg-[#F8F9FA]"
+                              : "border border-[#E5E7EB] bg-white hover:bg-[#F8F8F8] hover:border-[#C8CDD3] shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                          }`}
+                        >
+                          <div>
+                            {/* Package name: 14px / 600 */}
+                            <div
+                              className="font-mono text-sm font-semibold text-[#171717] leading-snug truncate"
+                              title={item.name}
+                            >
+                              {item.name}
+                            </div>
+
+                            {/* Description: 13px / 400, max 3 lines, name-to-desc 10px */}
+                            <p
+                              className="mt-2.5 text-[13px] font-normal text-[#52525B] leading-[20px] line-clamp-3"
+                              title={item.description || undefined}
+                            >
+                              {item.description || (
+                                <span className="text-[13px] font-normal text-[#6B6B6B]">No description provided.</span>
+                              )}
+                            </p>
                           </div>
 
-                          {/* Stats or installed version */}
-                          <div className="font-mono text-xs text-slate-500 mt-1">
-                            {isInstalled && installedPkg
-                              ? `Installed (${
-                                  installedPkg.version.startsWith("v")
-                                    ? installedPkg.version
-                                    : `v${installedPkg.version}`
-                                })`
-                              : `${formatCount(item.downloads)} downloads · ${formatCount(item.favers)} stars`}
-                          </div>
+                          {/* Bottom Row: Metadata left, Select / Selected right */}
+                          <div className="mt-auto pt-4 flex items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-[#71717A] min-w-0">
+                              <span>{formatCount(item.downloads)} downloads</span>
+                              <span>·</span>
+                              <span>{formatCount(item.favers)} stars</span>
+                              {isInstalled ? (
+                                <span className="font-medium text-[#16A36A]">· Installed</span>
+                              ) : null}
+                            </div>
 
-                          {/* Description */}
-                          <p
-                            className="mt-2.5 text-xs text-slate-600 line-clamp-2 leading-relaxed min-h-[2.5rem]"
-                            title={item.description || undefined}
-                          >
-                            {item.description || (
-                              <span className="italic text-slate-400">
-                                No description provided.
-                              </span>
+                            {isSelected ? (
+                              <div className="inline-flex items-center gap-1 text-[13px] font-medium text-[#171717] shrink-0 select-none">
+                                <svg className="h-3.5 w-3.5 text-[#171717]" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                  <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
+                                </svg>
+                                <span>Selected</span>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1 text-[13px] font-medium text-[#171717] shrink-0 select-none">
+                                <span>Select</span>
+                                <svg className="h-3.5 w-3.5 text-[#171717]" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                  <path fillRule="evenodd" d="M3 10a.75.75 0 0 1 .75-.75h10.638L10.23 5.29a.75.75 0 1 1 1.04-1.08l5.5 5.25a.75.75 0 0 1 0 1.08l-5.5 5.25a.75.75 0 1 1-1.04-1.08l4.158-3.96H3.75A.75.75 0 0 1 3 10Z" clipRule="evenodd" />
+                                </svg>
+                              </div>
                             )}
-                          </p>
-
-                          {/* Subtle text label if already installed */}
-                          {isInstalled ? (
-                            <div className="mt-3 text-xs font-medium text-slate-400">
-                              Already Installed
-                            </div>
-                          ) : (
-                            <div className="mt-3 text-xs font-medium text-transparent select-none">
-                              Available
-                            </div>
-                          )}
+                          </div>
                         </div>
-
-                        {/* Actions */}
-                        <div className="mt-4 flex items-center gap-3">
-                          <button
-                            type="button"
-                            className="flex-1 rounded-xl border border-slate-200 bg-white py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:border-slate-300 disabled:opacity-40 transition shadow-2xs text-center"
-                            disabled={busy}
-                            onClick={() => onPreflight(item.name, constraint, installAsDev)}
-                            title="Inspect package requirements and compatibility"
-                          >
-                            Check
-                          </button>
-                          <button
-                            type="button"
-                            className="flex-1 rounded-xl border border-red-200 bg-white py-2 text-xs font-semibold text-red-500 hover:bg-red-50 hover:text-red-600 hover:border-red-300 disabled:opacity-40 disabled:cursor-not-allowed transition shadow-2xs text-center"
-                            disabled={busy}
-                            onClick={() => onRequire(item.name, constraint, installAsDev)}
-                            title="Install package via Composer"
-                          >
-                            {isInstalled ? "Reinstall" : "Install"}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -727,35 +969,31 @@ export function ComposerPackagesModal({
         )}
 
         {/* Tooling job panel if present */}
-        {job ? <ToolingJobPanel job={job} onCancel={onCancelJob} /> : null}
+        {job ? (
+          <div className="shrink-0">
+            <ToolingJobPanel job={job} onCancel={onCancelJob} />
+          </div>
+        ) : null}
 
         {/* Error / Notice feedback */}
         {error ? (
-          <div className="border-t border-red-200 bg-red-50 px-6 py-2.5 text-xs text-red-700">
+          <div className="border-t border-red-200 bg-red-50 px-6 py-2.5 text-xs text-red-700 shrink-0">
             {error}
           </div>
         ) : null}
         {notice ? (
-          <div className="border-t border-emerald-200 bg-emerald-50 px-6 py-2.5 text-xs text-emerald-800">
+          <div className="border-t border-emerald-200 bg-emerald-50 px-6 py-2.5 text-xs text-emerald-800 shrink-0">
             {notice}
           </div>
         ) : null}
 
-        {/* Footer */}
-        <div className="flex items-center justify-between border-t border-slate-100 bg-white px-6 py-3.5">
-          <div className="text-xs text-slate-500 font-medium">
+        {/* Footer: Compact, subtle installed package count; redundant Close button removed */}
+        <div className="flex items-center justify-between border-t border-[#E5E7EB] bg-white px-6 py-3 shrink-0">
+          <div className="text-xs text-[#71717A] font-normal">
             {tab === "installed"
               ? `${installed.length} packages installed`
-              : `${searchResults.length} search results`}
+              : `${searchResults.length} search results found`}
           </div>
-          <button
-            type="button"
-            className="rounded-xl border border-slate-200 bg-white px-5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-2xs"
-            onClick={onClose}
-            disabled={busy}
-          >
-            Close
-          </button>
         </div>
       </div>
     </div>

@@ -1,5 +1,6 @@
 import { DiffEditor } from "@monaco-editor/react";
 import React, { useEffect, useRef } from "react";
+import { ModalTitle } from "./ModalTitle";
 
 export function DiffModal({
   open,
@@ -47,7 +48,9 @@ export function DiffModal({
       >
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <div className="min-w-0">
-            <div className="mono truncate text-sm font-semibold">{title}</div>
+            <ModalTitle as="div" className="mono truncate">
+              {title}
+            </ModalTitle>
             <div className="mt-1 text-xs text-muted">Baseline (left) vs Current (right)</div>
           </div>
           <div className="flex items-center gap-2">
@@ -73,11 +76,25 @@ export function DiffModal({
               language={language}
               original={baseline ?? ""}
               modified={current ?? ""}
+              onMount={(editor, monaco) => {
+                if (typeof document !== "undefined" && (document as any).fonts?.ready) {
+                  (document as any).fonts.ready.then(() => {
+                    try {
+                      monaco.editor?.remeasureFonts?.();
+                      editor?.layout?.();
+                    } catch {}
+                  });
+                }
+              }}
               options={{
                 readOnly: true,
                 renderSideBySide: true,
                 minimap: { enabled: false },
-                fontSize: 13,
+                fontFamily: "'JetBrains Mono', 'SFMono-Regular', Consolas, monospace",
+                fontSize: 14,
+                fontWeight: "400",
+                lineHeight: 22.4,
+                fontLigatures: false,
                 wordWrap: "on",
                 scrollBeyondLastLine: false
               }}

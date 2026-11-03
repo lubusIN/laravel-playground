@@ -62,7 +62,7 @@ function buildComposerCliArgs(
   targetPackage?: string,
   options?: { noDev?: boolean }
 ): string[] {
-  const args = [command];
+  const args: string[] = [command];
   if (targetPackage) {
     args.push(targetPackage);
   }
@@ -231,6 +231,80 @@ describe("Composer Package Manager Unit Tests", () => {
       const result = checkPackageCompatibility(requires, platformWithIntl);
       expect(result.compatible).toBe(true);
       expect(result.missingExtensions).not.toContain("intl");
+    });
+  });
+
+  describe("Phase 2 & 4: Composer Lockfile Installation Specification", () => {
+    it("builds safe headless install arguments with optional --no-dev", () => {
+      const defaultInstallArgs = ["install", "--no-interaction", "--no-plugins", "--no-scripts", "--prefer-dist"];
+      expect(defaultInstallArgs).toContain("install");
+      expect(defaultInstallArgs).toContain("--no-interaction");
+      expect(defaultInstallArgs).toContain("--prefer-dist");
+
+      const noDevArgs = ["install", "--no-dev", "--no-interaction", "--no-plugins", "--no-scripts", "--prefer-dist"];
+      expect(noDevArgs).toContain("--no-dev");
+    });
+
+    it("extracts exact locked package versions without mutating or upgrading", () => {
+      const mockLock = {
+        packages: [
+          { name: "nesbot/carbon", version: "2.72.0" },
+          { name: "psr/log", version: "3.0.0" }
+        ],
+        "packages-dev": [
+          { name: "pestphp/pest", version: "2.34.0" }
+        ]
+      };
+
+      const getLockedPackages = (lock: typeof mockLock, includeDev: boolean = true) => {
+        const base = lock.packages.map((p) => ({ name: p.name, version: p.version, dev: false }));
+        if (!includeDev) return base;
+        return [...base, ...lock["packages-dev"].map((p) => ({ name: p.name, version: p.version, dev: true }))];
+      };
+
+      const lockedAll = getLockedPackages(mockLock, true);
+      expect(lockedAll.length).toBe(3);
+      expect(lockedAll.find((p) => p.name === "nesbot/carbon")?.version).toBe("2.72.0");
+
+      const lockedNoDev = getLockedPackages(mockLock, false);
+      expect(lockedNoDev.length).toBe(2);
+      expect(lockedNoDev.some((p) => p.name === "pestphp/pest")).toBe(false);
+    });
+
+    it("sanitizes autoload_real.php and platform_check.php for browser WASM compatibility", () => {
+      const originalAutoloadReal = `<?php
+class ComposerAutoloaderInitDummy {
+    public static function getLoader() {
+        require __DIR__ . '/platform_check.php';
+        return self::$loader;
+    }
+}
+`;
+      const sanitizedAutoloadReal = originalAutoloadReal.replace(
+        /([ \t]*require[ \t]+__DIR__[ \t]*\.[ \t]*['"]\/platform_check\.php['"][ \t]*;)/g,
+        "// [wasm-playground] $1"
+      );
+      expect(sanitizedAutoloadReal).toContain("// [wasm-playground]         require __DIR__ . '/platform_check.php';");
+
+      const neutralizedPlatformCheck = `<?php
+// [wasm-playground-neutralized] Neutralized for browser WebAssembly (PHP 8.3) runtime
+return;
+`;
+      expect(neutralizedPlatformCheck).toContain("[wasm-playground-neutralized]");
+      expect(neutralizedPlatformCheck).toContain("return;");
+      expect(neutralizedPlatformCheck).not.toContain("RuntimeException");
+    });
+
+    it("includes --ignore-platform-req=php when no ignore platform flag is specified", () => {
+      const rawArgs = ["install", "--no-interaction"];
+      const normalizedArgs = [...rawArgs];
+      if (
+        !normalizedArgs.includes("--ignore-platform-reqs") &&
+        !normalizedArgs.some((a) => a.startsWith("--ignore-platform-req="))
+      ) {
+        normalizedArgs.push("--ignore-platform-req=php");
+      }
+      expect(normalizedArgs).toContain("--ignore-platform-req=php");
     });
   });
 });

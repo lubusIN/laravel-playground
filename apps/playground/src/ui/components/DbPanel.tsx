@@ -63,16 +63,26 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
       .then((u) => setPreviewUrl(String(u ?? "")))
       .catch(() => setPreviewUrl(""));
 
-    // Detect Adminer presence in the current workspace.
-    api
-      .list("/workspace/public/__tools__")
-      .then((entries) => {
-        const names = new Set((entries ?? []).map((e) => e.name));
-        const hasWrapper = names.has("adminer.php");
-        const hasCore = names.has("adminer-core.php");
+    // Detect Adminer presence in the current workspace, auto-installing if missing.
+    const checkAdminer = async () => {
+      try {
+        let entries = await api.list("/workspace/public/__tools__").catch(() => []);
+        let names = new Set((entries ?? []).map((e) => e.name));
+        let hasWrapper = names.has("adminer.php");
+        let hasCore = names.has("adminer-core.php");
+        if ((!hasWrapper || !hasCore) && typeof (api as any).ensureAdminerTools === "function") {
+          await (api as any).ensureAdminerTools().catch(() => {});
+          entries = await api.list("/workspace/public/__tools__").catch(() => []);
+          names = new Set((entries ?? []).map((e) => e.name));
+          hasWrapper = names.has("adminer.php");
+          hasCore = names.has("adminer-core.php");
+        }
         setAdminerState(hasWrapper && hasCore ? "ready" : hasWrapper ? "incomplete" : "missing");
-      })
-      .catch(() => setAdminerState("missing"));
+      } catch {
+        setAdminerState("missing");
+      }
+    };
+    checkAdminer();
 
     const onArtisanRan = (ev: Event) => {
       const detail = (ev as CustomEvent).detail as any;
@@ -103,6 +113,9 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
             className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
             disabled={!previewUrl || adminerState !== "ready"}
             onClick={() => {
+              if (api && typeof (api as any).ensureAdminerTools === "function") {
+                (api as any).ensureAdminerTools().catch(() => {});
+              }
               const base = previewUrl.replace(/\/+$/, "");
               const db = "/workspace/database/database.sqlite";
               // Adminer selects SQLite driver via the `sqlite` param, but opens the file via the `db` param.
@@ -185,7 +198,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
             </div>
             <textarea
               ref={sqlRef}
-              className="mono mt-2 h-[88px] w-full resize-none rounded-md border border-border bg-black/5 px-2 py-2 text-xs outline-none focus:border-brand/60"
+              className="mono mt-2 h-[88px] w-full resize-none rounded-md border border-border bg-black/5 px-2 py-2 text-[13px] outline-none focus:border-brand/60"
               value={sql}
               onChange={(e) => setSql(e.target.value)}
               spellCheck={false}
@@ -217,7 +230,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
               result.rows.length ? (
                 <div className="overflow-hidden rounded-md border border-border bg-panel">
                   <div className="overflow-auto">
-                    <table className="w-full text-xs">
+                    <table className="w-full text-[13px]">
                       <thead className="bg-slate-50 text-muted">
                         <tr>
                           {result.columns.map((c) => (
@@ -231,8 +244,8 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
                         {result.rows.map((row, idx) => (
                           <tr key={idx} className="odd:bg-white even:bg-slate-50/60">
                             {result.columns.map((c) => (
-                              <td key={`${idx}_${c}`} className="whitespace-nowrap border-b border-border px-2 py-1">
-                                <span className="mono">{asString((row as any)[c])}</span>
+                              <td key={`${idx}_${c}`} className="whitespace-nowrap border-b border-border px-2 py-1 font-normal">
+                                {asString((row as any)[c])}
                               </td>
                             ))}
                           </tr>

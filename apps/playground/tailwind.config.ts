@@ -13,7 +13,8 @@ export default {
         brand: "#ff2d20"
       },
       fontFamily: {
-        sans: ['"Instrument Sans"', ...defaultTheme.fontFamily.sans]
+        sans: ["var(--font-ui)", ...defaultTheme.fontFamily.sans],
+        mono: ["var(--font-code)", ...defaultTheme.fontFamily.mono]
       }
     }
   },

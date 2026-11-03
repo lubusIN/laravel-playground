@@ -178,6 +178,28 @@ function rewritePackument(json, src) {
 	}
 	return json;
 }
+function matchTarballAlias(url) {
+	let u;
+	try {
+		u = new URL(url);
+	} catch {
+		return null;
+	}
+	const segs = u.pathname.split("/").filter(Boolean);
+	const dashIdx = segs.indexOf("-");
+	if (dashIdx === -1 || dashIdx === 0) return null;
+	const src = decodeURIComponent(segs.slice(0, dashIdx).join("/"));
+	const dst = NATIVE_WASM_ALIASES[src];
+	if (!dst) return null;
+	const filename = segs[segs.length - 1];
+	const dstBase = dst.includes("/") ? dst.split("/")[1] : dst;
+	const targetFilename = filename.startsWith(src + "-")
+		? dstBase + filename.slice(src.length)
+		: filename;
+	const dstParts = dst.split("/").map((part) => part.startsWith("@") ? "@" + encodeURIComponent(part.slice(1)) : encodeURIComponent(part));
+	u.pathname = "/" + [...dstParts, "-", targetFilename].join("/");
+	return u.toString();
+}
 async function doFetch(url, init) {
 	const opts = { redirect: "follow" };
 	if (init) {
@@ -186,48 +208,57 @@ async function doFetch(url, init) {
 		if (init.body) opts.body = init.body;
 	}
 	if ((opts.method || "GET").toUpperCase() === "GET") {
-		const alias = matchPackumentAlias(url);
-		if (alias) try {
-			if (alias.remap) {
-				const [srcRes, dstRes] = await Promise.all([fetch(rewrite(url), opts), fetch(rewrite(alias.targetUrl), opts)]);
-				if (srcRes.ok && dstRes.ok) {
-					const json = synthesizeRemappedPackument(await srcRes.json(), await dstRes.json(), alias.src);
-					if (json) {
-						const body = new TextEncoder().encode(JSON.stringify(json)).buffer;
-						const headers = {};
-						for (const [k, v] of dstRes.headers) headers[k] = v;
-						headers["content-type"] = "application/json";
-						delete headers["content-length"];
-						delete headers["content-encoding"];
-						return {
-							ok: true,
-							status: 200,
-							statusText: "OK",
-							headers,
-							body
-						};
+		const tarballUrl = matchTarballAlias(url);
+		if (tarballUrl) {
+			url = tarballUrl;
+		} else {
+			const alias = matchPackumentAlias(url);
+			if (alias) {
+				try {
+					if (alias.remap) {
+						const [srcRes, dstRes] = await Promise.all([fetch(rewrite(url), opts), fetch(rewrite(alias.targetUrl), opts)]);
+						if (srcRes.ok && dstRes.ok) {
+							const json = synthesizeRemappedPackument(await srcRes.json(), await dstRes.json(), alias.src);
+							if (json) {
+								const body = new TextEncoder().encode(JSON.stringify(json)).buffer;
+								const headers = {};
+								for (const [k, v] of dstRes.headers) headers[k] = v;
+								headers["content-type"] = "application/json";
+								delete headers["content-length"];
+								delete headers["content-encoding"];
+								return {
+									ok: true,
+									status: 200,
+									statusText: "OK",
+									headers,
+									body
+								};
+							}
+						}
+					} else {
+						const res = await fetch(rewrite(alias.targetUrl), opts);
+						if (res.ok) {
+							const json = rewritePackument(await res.json(), alias.src);
+							const body = new TextEncoder().encode(JSON.stringify(json)).buffer;
+							const headers = {};
+							for (const [k, v] of res.headers) headers[k] = v;
+							headers["content-type"] = "application/json";
+							delete headers["content-length"];
+							delete headers["content-encoding"];
+							return {
+								ok: true,
+								status: res.status,
+								statusText: res.statusText,
+								headers,
+								body
+							};
+						}
 					}
-				}
-			} else {
-				const res = await fetch(rewrite(alias.targetUrl), opts);
-				if (res.ok) {
-					const json = rewritePackument(await res.json(), alias.src);
-					const body = new TextEncoder().encode(JSON.stringify(json)).buffer;
-					const headers = {};
-					for (const [k, v] of res.headers) headers[k] = v;
-					headers["content-type"] = "application/json";
-					delete headers["content-length"];
-					delete headers["content-encoding"];
-					return {
-						ok: true,
-						status: res.status,
-						statusText: res.statusText,
-						headers,
-						body
-					};
+				} catch (err) {
+					console.error("[fetcher-worker] alias exception:", err);
 				}
 			}
-		} catch {}
+		}
 	}
 	const res = await fetch(rewrite(url), opts);
 	const buf = await res.arrayBuffer();

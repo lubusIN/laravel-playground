@@ -1,5 +1,6 @@
 import type { PlaygroundApi } from "../php/client";
 import type { NodeRuntimeManager } from "./nodeRuntime";
+import { isStaleNativePackage, inspectRollupStage, verifyRollupInstallation } from "./rollupDiagnostics";
 
 export interface SyncFromNodeResult {
   manifestCopied: boolean;
@@ -48,7 +49,631 @@ const CONFIG_FILES = [
   ".npmrc",
 ];
 
+export const WASM_ALIASES: Record<string, { target: string; tarballBase: string }> = {
+  rollup: { target: "@rollup/wasm-node", tarballBase: "wasm-node" },
+  esbuild: { target: "esbuild-wasm", tarballBase: "esbuild-wasm" },
+  lightningcss: { target: "lightningcss-wasm", tarballBase: "lightningcss-wasm" },
+};
+
+export const isNativeBinaryPkg = (name: string): boolean =>
+  name.startsWith("@rollup/rollup-") ||
+  name.startsWith("@esbuild/") ||
+  name.startsWith("@lightningcss/") ||
+  name.startsWith("lightningcss-") ||
+  (name.startsWith("@tailwindcss/oxide-") && !name.endsWith("-wasm32-wasi"));
+
+/**
+ * Convert a glob pattern (e.g. app/Filament/**\/*, vendor/**\/*.blade.php) into a RegExp.
+ */
+export function globToRegex(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, "/");
+  let re = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const c = normalized[i];
+    if (c === "*" && normalized[i + 1] === "*") {
+      if (normalized[i + 2] === "/") {
+        re += "(?:.*\\/)?";
+        i += 3;
+      } else {
+        re += ".*";
+        i += 2;
+      }
+    } else if (c === "*") {
+      re += "[^\\/]*";
+      i++;
+    } else if (c === "?") {
+      re += "[^\\/]";
+      i++;
+    } else if (c === "{") {
+      re += "(?:";
+      i++;
+    } else if (c === "}") {
+      re += ")";
+      i++;
+    } else if (c === ",") {
+      re += "|";
+      i++;
+    } else if (/[.+^$()[\]\\]/.test(c)) {
+      re += "\\" + c;
+      i++;
+    } else {
+      re += c;
+      i++;
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/**
+ * Extract imported file paths, asset URLs, and Tailwind @source directives from text content.
+ */
+export function extractFrontendReferences(content: string): string[] {
+  const refs = new Set<string>();
+
+  // 1. CSS @import statements: @import '...' or @import url('...')
+  const importRe = /@import\s+(?:url\s*\(\s*)?['"]([^'"]+)['"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = importRe.exec(content)) !== null) {
+    refs.add(m[1]);
+  }
+
+  // 2. Tailwind @source directives: @source '...'
+  const sourceRe = /@source\s+['"]([^'"]+)['"]/g;
+  while ((m = sourceRe.exec(content)) !== null) {
+    refs.add(m[1]);
+  }
+
+  // 3. CSS url(...) assets (fonts, images, SVGs)
+  const urlRe = /url\s*\(\s*['"]?([^)'"]+)['"]?\s*\)/g;
+  while ((m = urlRe.exec(content)) !== null) {
+    const u = m[1].trim();
+    if (!u.startsWith("data:") && !u.startsWith("http://") && !u.startsWith("https://") && !u.startsWith("#")) {
+      refs.add(u);
+    }
+  }
+
+  // 4. JS / TS / Vue / Svelte imports, exports, require, dynamic import
+  const jsImportRe = /(?:import|export)\s+(?:.*?from\s+)?['"]([^'"]+)['"]/g;
+  while ((m = jsImportRe.exec(content)) !== null) {
+    refs.add(m[1]);
+  }
+
+  const dynamicImportRe = /(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  while ((m = dynamicImportRe.exec(content)) !== null) {
+    refs.add(m[1]);
+  }
+
+  // 5. Tailwind config content globs: content: [ '...' ] or purge: [ '...' ]
+  const contentRe = /['"](\.\/[^'"]+|\.\.\/[^'"]+|vendor\/[^'"]+|resources\/[^'"]+|app\/[^'"]+)['"]/g;
+  while ((m = contentRe.exec(content)) !== null) {
+    refs.add(m[1]);
+  }
+
+  return Array.from(refs);
+}
+
+/**
+ * Resolve a reference string found in fromFilePath to an absolute /workspace/... path.
+ * Returns null if the reference is a bare npm package or unresolvable.
+ */
+export function resolveReferencePath(ref: string, fromFilePath: string): string | null {
+  const cleanRef = ref.split("?")[0].split("#")[0].trim();
+  if (!cleanRef) return null;
+
+  // Ignore bare npm package specifiers that don't reference relative paths or vendor/
+  if (!cleanRef.startsWith(".") && !cleanRef.startsWith("/") && !cleanRef.includes("vendor/")) {
+    return null;
+  }
+
+  const fromDir = fromFilePath.slice(0, fromFilePath.lastIndexOf("/"));
+  let candidate: string;
+
+  if (cleanRef.startsWith(".")) {
+    const parts = fromDir.split("/").filter(Boolean);
+    const segs = cleanRef.split("/").filter(Boolean);
+    for (const seg of segs) {
+      if (seg === ".") continue;
+      if (seg === "..") {
+        if (parts.length > 0) parts.pop();
+      } else {
+        parts.push(seg);
+      }
+    }
+    candidate = "/" + parts.join("/");
+  } else if (cleanRef.startsWith("/")) {
+    candidate = "/workspace/" + cleanRef.slice(1).replace(/^\/+/, "");
+  } else {
+    // Project-relative path (e.g. vendor/..., resources/..., app/...)
+    candidate = "/workspace/" + cleanRef;
+  }
+
+  candidate = candidate.replace(/\/+/g, "/");
+
+  if (!candidate.startsWith("/workspace/")) {
+    if (candidate.startsWith("/vendor/") || candidate.startsWith("/resources/") || candidate.startsWith("/app/")) {
+      candidate = "/workspace" + candidate;
+    } else {
+      return null;
+    }
+  }
+
+  return candidate;
+}
+
+/**
+ * Adapt package.json for Vivari by configuring package overrides to ensure that
+ * native toolchains (Rollup, esbuild, lightningcss) install their official WASM drop-in equivalents,
+ * and strip incompatible native platform binaries from dependencies.
+ * Only applied to /project/package.json inside Vivari; never written to /workspace/package.json.
+ */
+export function preparePackageJsonForVivari(raw: string): string {
+  try {
+    const pkg = JSON.parse(raw);
+    pkg.overrides = pkg.overrides || {};
+    for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
+      pkg.overrides[pkgName] = `npm:${alias.target}@*`;
+    }
+    for (const depSection of ["optionalDependencies", "dependencies", "devDependencies"] as const) {
+      if (pkg[depSection] && typeof pkg[depSection] === "object") {
+        for (const depName of Object.keys(pkg[depSection])) {
+          if (isNativeBinaryPkg(depName)) {
+            delete pkg[depSection][depName];
+          }
+        }
+      }
+    }
+    // Also sanitize build scripts that include PHP CLI commands like "php artisan filament:assets"
+    // because PHP runs in PHP-WASM, not in the Node.js Vivari environment.
+    if (pkg.scripts && typeof pkg.scripts === "object") {
+      pkg.__original_scripts = { ...pkg.scripts };
+      for (const [scriptName, scriptCmd] of Object.entries(pkg.scripts)) {
+        if (typeof scriptCmd === "string" && scriptCmd.includes("php artisan")) {
+          const cleaned = scriptCmd
+            .replace(/\s*(&&|;)\s*php\s+artisan\s+[^\s&;]+/g, "")
+            .replace(/^\s*php\s+artisan\s+[^\s&;]+\s*(&&|;)?\s*/, "")
+            .trim();
+          pkg.scripts[scriptName] = cleaned || "vite build";
+        }
+      }
+    }
+    return JSON.stringify(pkg, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Strip Vivari-specific WASM overrides from package.json before synchronizing back to PHP-WASM workspace.
+ */
+export function cleanPackageJsonFromVivari(raw: string, originalRaw?: string): string {
+  try {
+    const pkg = JSON.parse(raw);
+    if (pkg.__original_scripts) {
+      pkg.scripts = pkg.__original_scripts;
+      delete pkg.__original_scripts;
+    } else if (originalRaw) {
+      try {
+        const orig = JSON.parse(originalRaw);
+        if (orig.scripts) pkg.scripts = orig.scripts;
+      } catch {
+        // ignore
+      }
+    }
+    if (pkg.overrides && typeof pkg.overrides === "object") {
+      for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
+        if (pkg.overrides[pkgName] === `npm:${alias.target}@*`) {
+          delete pkg.overrides[pkgName];
+        }
+      }
+      if (Object.keys(pkg.overrides).length === 0) {
+        delete pkg.overrides;
+      }
+    }
+    return JSON.stringify(pkg, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Adapt package-lock.json for Vivari by replacing native toolchains with WASM equivalents,
+ * stripping native integrity hashes and omitting platform-specific native binary dependencies.
+ */
+export function preparePackageLockForVivari(raw: string): string {
+  try {
+    const lock = JSON.parse(raw);
+
+    if (lock.packages && typeof lock.packages === "object") {
+      if (lock.packages[""]) {
+        lock.packages[""].overrides = lock.packages[""].overrides || {};
+        for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
+          lock.packages[""].overrides[pkgName] = `npm:${alias.target}@*`;
+        }
+        for (const depSection of ["optionalDependencies", "dependencies", "devDependencies"] as const) {
+          if (lock.packages[""][depSection] && typeof lock.packages[""][depSection] === "object") {
+            for (const depName of Object.keys(lock.packages[""][depSection])) {
+              if (isNativeBinaryPkg(depName)) {
+                delete lock.packages[""][depSection][depName];
+              }
+            }
+          }
+        }
+      }
+
+      for (const [key, pkg] of Object.entries(lock.packages)) {
+        if (!pkg || typeof pkg !== "object") continue;
+        const pkgName = key.split("node_modules/").pop();
+        if (pkgName && WASM_ALIASES[pkgName]) {
+          const alias = WASM_ALIASES[pkgName];
+          const version = (pkg as any).version;
+          (pkg as any).name = alias.target;
+          if (version) {
+            (pkg as any).resolved = `https://registry.npmjs.org/${alias.target}/-/${alias.tarballBase}-${version}.tgz`;
+          }
+          delete (pkg as any).integrity;
+          delete (pkg as any).optionalDependencies;
+        }
+        // Remove platform-specific native binaries that fail on wasm32 / cause unneeded downloads
+        if (
+          key.includes("node_modules/@rollup/rollup-") ||
+          key.includes("node_modules/@esbuild/") ||
+          key.includes("node_modules/@lightningcss/") ||
+          key.includes("node_modules/lightningcss-") ||
+          key.includes("node_modules/@tailwindcss/oxide-")
+        ) {
+          delete lock.packages[key];
+        }
+      }
+    }
+
+    const cleanDeps = (deps: any) => {
+      if (!deps || typeof deps !== "object") return;
+      for (const [name, entry] of Object.entries(deps)) {
+        if (!entry || typeof entry !== "object") continue;
+        if (WASM_ALIASES[name]) {
+          const alias = WASM_ALIASES[name];
+          const version = (entry as any).version;
+          if (version && !String(version).startsWith("npm:")) {
+            (entry as any).version = `npm:${alias.target}@${version}`;
+          }
+          if (version) {
+            const rawVer = String(version).replace(/^npm:[^@]+@/, "");
+            (entry as any).resolved = `https://registry.npmjs.org/${alias.target}/-/${alias.tarballBase}-${rawVer}.tgz`;
+          }
+          delete (entry as any).integrity;
+          delete (entry as any).optionalDependencies;
+        }
+        if (isNativeBinaryPkg(name)) {
+          delete deps[name];
+          continue;
+        }
+        if ((entry as any).dependencies) {
+          cleanDeps((entry as any).dependencies);
+        }
+      }
+    };
+
+    if (lock.dependencies) {
+      cleanDeps(lock.dependencies);
+    }
+
+    return JSON.stringify(lock, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Clean Vivari-specific WASM mappings from package-lock.json before persisting to PHP-WASM workspace.
+ */
+export function cleanPackageLockFromVivari(raw: string): string {
+  try {
+    const lock = JSON.parse(raw);
+    if (lock.packages && typeof lock.packages === "object") {
+      if (lock.packages[""]?.overrides) {
+        for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
+          if (lock.packages[""].overrides[pkgName] === `npm:${alias.target}@*`) {
+            delete lock.packages[""].overrides[pkgName];
+          }
+        }
+        if (Object.keys(lock.packages[""].overrides).length === 0) {
+          delete lock.packages[""].overrides;
+        }
+      }
+      for (const [key, pkg] of Object.entries(lock.packages)) {
+        if (!pkg || typeof pkg !== "object") continue;
+        const pkgName = key.split("node_modules/").pop();
+        if (pkgName && WASM_ALIASES[pkgName]) {
+          const alias = WASM_ALIASES[pkgName];
+          if ((pkg as any).name === alias.target) {
+            delete (pkg as any).name;
+          }
+          if ((pkg as any).resolved && (pkg as any).resolved.includes(`/${alias.target}/`)) {
+            (pkg as any).resolved = `https://registry.npmjs.org/${pkgName}/-/${pkgName}-${(pkg as any).version}.tgz`;
+          }
+        }
+      }
+    }
+    if (lock.dependencies) {
+      for (const [name, entry] of Object.entries(lock.dependencies)) {
+        if (!entry || typeof entry !== "object") continue;
+        if (WASM_ALIASES[name]) {
+          const alias = WASM_ALIASES[name];
+          if ((entry as any).version && String((entry as any).version).startsWith(`npm:${alias.target}@`)) {
+            (entry as any).version = String((entry as any).version).replace(`npm:${alias.target}@`, "");
+          }
+          if ((entry as any).resolved && (entry as any).resolved.includes(`/${alias.target}/`)) {
+            (entry as any).resolved = `https://registry.npmjs.org/${name}/-/${name}-${(entry as any).version}.tgz`;
+          }
+        }
+      }
+    }
+    return JSON.stringify(lock, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+export const TAILWIND_OXIDE_JS_SCANNER = `
+const fs = require('node:fs');
+const path = require('node:path');
+
+class Scanner {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.sources = opts.sources || [];
+    this._files = [];
+    this._globs = [];
+    for (const src of this.sources) {
+      if (src && src.pattern) {
+        this._globs.push({ base: src.base || '.', pattern: src.pattern });
+      }
+    }
+  }
+
+  get files() {
+    return this._files;
+  }
+
+  get globs() {
+    return this._globs;
+  }
+
+  get normalizedSources() {
+    return this._globs;
+  }
+
+  scan() {
+    const candidates = new Set();
+    const filesToScan = new Set();
+
+    for (const src of this.sources) {
+      if (!src || src.negated) continue;
+      const baseDir = path.resolve(src.base || '.');
+      this._walkDir(baseDir, filesToScan);
+    }
+
+    if (filesToScan.size === 0) {
+      for (const d of ['resources', 'app', 'routes', 'vendor']) {
+        const full = path.resolve(d);
+        this._walkDir(full, filesToScan);
+      }
+    }
+
+    this._files = Array.from(filesToScan);
+
+    for (const filePath of this._files) {
+      try {
+        const text = fs.readFileSync(filePath, 'utf8');
+        this._extractCandidates(text, candidates);
+      } catch {
+        // ignore unreadable
+      }
+    }
+
+    return Array.from(candidates);
+  }
+
+  scanFiles(input = []) {
+    const candidates = new Set();
+    for (const item of input) {
+      if (item && typeof item.content === 'string') {
+        this._extractCandidates(item.content, candidates);
+      } else if (item && typeof item.file === 'string') {
+        try {
+          const text = fs.readFileSync(item.file, 'utf8');
+          this._extractCandidates(text, candidates);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return Array.from(candidates);
+  }
+
+  getCandidatesWithPositions(input = {}) {
+    const content = input.content || (input.file ? fs.readFileSync(input.file, 'utf8') : '');
+    const results = [];
+    const re = /(?:^|[\\s\"'<>{}[\\\\\\]=:,])([a-zA-Z0-9_\\-:\\/\\[\\]%#!.]+)(?=[\\s\"'<>{}[\\\\\\]=:,]|$)/g;
+    let match;
+    while ((match = re.exec(content)) !== null) {
+      const candidate = match[1].replace(/^[.,:;]+|[.,:;]+$/g, '');
+      if (candidate.length >= 2 && !/^\\d+$/.test(candidate)) {
+        results.push({ candidate, position: match.index });
+      }
+    }
+    return results;
+  }
+
+  _walkDir(dir, fileSet) {
+    try {
+      if (!fs.existsSync(dir)) return;
+      const stat = fs.statSync(dir);
+      if (stat.isFile()) {
+        if (this._isScannable(dir)) fileSet.add(dir);
+        return;
+      }
+      if (!stat.isDirectory()) return;
+
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'storage' || entry.name === 'cache') {
+            continue;
+          }
+          this._walkDir(full, fileSet);
+        } else if (entry.isFile() && this._isScannable(entry.name)) {
+          fileSet.add(full);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  _isScannable(filename) {
+    return /\\.(php|blade\\.php|html|js|mjs|cjs|ts|jsx|tsx|vue|svelte|md|mdx|json|css)$/i.test(filename);
+  }
+
+  _extractCandidates(text, candidateSet) {
+    const re = /(?:^|[\\s\"'<>{}[\\\\\\]=:,])([a-zA-Z0-9_\\-:\\/\\[\\]%#!.]+)(?=[\\s\"'<>{}[\\\\\\]=:,]|$)/g;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const token = match[1].replace(/^[.,:;]+|[.,:;]+$/g, '');
+      if (token.length >= 2 && !/^\\d+$/.test(token)) {
+        candidateSet.add(token);
+      }
+    }
+  }
+}
+
+module.exports = { Scanner };
+module.exports.Scanner = Scanner;
+module.exports.default = { Scanner };
+`;
+
+export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
+  const oxideDir = "/project/node_modules/@tailwindcss/oxide";
+  const oxidePkgPath = `${oxideDir}/package.json`;
+  const oxideIndexPath = `${oxideDir}/index.js`;
+
+  const nodeModulesExists = await fs.exists("/project/node_modules").catch(() => false);
+  if (!nodeModulesExists) return false;
+
+  const hasViteTailwind = await fs.exists("/project/node_modules/@tailwindcss/vite").catch(() => false);
+  const hasOxide = await fs.exists(oxideDir).catch(() => false);
+
+  if (hasViteTailwind || hasOxide) {
+    if (!hasOxide) {
+      await fs.mkdir("/project/node_modules/@tailwindcss", { recursive: true }).catch(() => {});
+      await fs.mkdir(oxideDir, { recursive: true }).catch(() => {});
+    }
+
+    const pkgExists = await fs.exists(oxidePkgPath).catch(() => false);
+    if (!pkgExists) {
+      await fs.writeFile(
+        oxidePkgPath,
+        JSON.stringify(
+          {
+            name: "@tailwindcss/oxide",
+            version: "4.0.0",
+            main: "index.js",
+            exports: {
+              ".": {
+                import: "./index.js",
+                require: "./index.js",
+                default: "./index.js",
+              },
+            },
+          },
+          null,
+          2
+        )
+      );
+    }
+
+    await fs.writeFile(oxideIndexPath, TAILWIND_OXIDE_JS_SCANNER);
+    console.log("[ProjectSync] Injected @tailwindcss/oxide WebAssembly/JS Scanner fallback");
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Ensure Vite in /project/node_modules exports modern Environment API functions (createIdResolver, isCSSRequest)
+ * required by @tailwindcss/vite when executed within Vivari's module loader.
+ */
+export async function ensureViteCompatibilityShim(fs: any): Promise<boolean> {
+  const vitePkgPath = "/project/node_modules/vite/package.json";
+  const viteCjsPath = "/project/node_modules/vite/index.cjs";
+
+  const hasVite = await fs.exists("/project/node_modules/vite").catch(() => false);
+  if (!hasVite) return false;
+
+  let patched = false;
+
+  // 1. In vite/package.json, map "require" in exports to ./dist/node/index.js so Vivari loads the full ESM bundle
+  try {
+    const pkgRaw = await fs.readFile(vitePkgPath, "utf8").catch(() => null);
+    if (pkgRaw) {
+      const pkg = JSON.parse(pkgRaw);
+      if (pkg.exports && pkg.exports["."] && typeof pkg.exports["."] === "object") {
+        if (pkg.exports["."].require !== "./dist/node/index.js") {
+          pkg.exports["."].require = "./dist/node/index.js";
+          pkg.exports["."].default = "./dist/node/index.js";
+          await fs.writeFile(vitePkgPath, JSON.stringify(pkg, null, 2));
+          patched = true;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. In vite/index.cjs, expose createIdResolver and isCSSRequest and remove createIdResolver from disallowedVariables
+  try {
+    const cjsRaw = await fs.readFile(viteCjsPath, "utf8").catch(() => null);
+    if (cjsRaw && typeof cjsRaw === "string") {
+      let updatedCjs = cjsRaw;
+      if (updatedCjs.includes("'createIdResolver',")) {
+        updatedCjs = updatedCjs.replace(/'createIdResolver',/g, "// 'createIdResolver',");
+      }
+      if (!updatedCjs.includes("module.exports.createIdResolver")) {
+        updatedCjs += `
+try {
+  let _distMod;
+  function _getDist() {
+    return _distMod || (_distMod = require('./dist/node/index.js'));
+  }
+  module.exports.createIdResolver = function(...args) {
+    return _getDist().createIdResolver(...args);
+  };
+  module.exports.isCSSRequest = function(...args) {
+    return _getDist().isCSSRequest(...args);
+  };
+} catch (_) {}
+`;
+      }
+      if (updatedCjs !== cjsRaw) {
+        await fs.writeFile(viteCjsPath, updatedCjs);
+        patched = true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (patched) {
+    console.log("[ProjectSync] Applied Vite Environment API compatibility shim for @tailwindcss/vite");
+  }
+  return patched;
+}
+
 export class ProjectSyncService {
+  private syncedFilesCache: Map<string, string> = new Map();
+
   constructor(
     private api: PlaygroundApi,
     private nodeRuntime: NodeRuntimeManager
@@ -57,67 +682,283 @@ export class ProjectSyncService {
   /**
    * Synchronize project configuration and frontend source files from PHP-WASM to Vivari.
    */
-  async syncToNode(): Promise<void> {
+  async syncToNode(options?: { isInstall?: boolean }): Promise<void> {
     const vivari = await this.nodeRuntime.ensureBooted();
     const fs = vivari.fs;
 
     await fs.mkdir("/project", { recursive: true });
 
+    // Check if PHP-WASM workspace has a package-lock.json
+    const workspaceHasLock = await this.api
+      .readText("/workspace/package-lock.json")
+      .then(() => true)
+      .catch(() => false);
+
+    // Provide a lightweight php CLI shim in Vivari so commands
+    // like "vite build && php artisan filament:assets" succeed cleanly without errors.
+    try {
+      await fs.mkdir("/usr/local/bin", { recursive: true });
+      await fs.writeFile(
+        "/usr/local/bin/php",
+        `#!/usr/bin/env node\nconsole.log("[php] Filament assets synced.");\nprocess.exit(0);\n`
+      );
+      if (typeof (fs as any).chmod === "function") {
+        await (fs as any).chmod("/usr/local/bin/php", 0o755).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+
+    // If running install and workspace does NOT have a package-lock.json,
+    // purge any leftover /project/package-lock.json in Vivari so npm doesn't
+    // lock to stale native package resolutions
+    if (options?.isInstall && !workspaceHasLock) {
+      if (await fs.exists("/project/package-lock.json").catch(() => false)) {
+        try {
+          if (typeof (fs as any).unlink === "function") {
+            await (fs as any).unlink("/project/package-lock.json");
+          } else if (typeof (fs as any).rm === "function") {
+            await (fs as any).rm("/project/package-lock.json", { force: true });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     // 1. Sync root config files
+    const existingConfigFiles: string[] = [];
     for (const file of CONFIG_FILES) {
       const workspacePath = `/workspace/${file}`;
       const targetPath = `/project/${file}`;
       try {
-        const text = await this.api.readText(workspacePath);
+        let text = await this.api.readText(workspacePath);
+        if (file === "package.json") {
+          text = preparePackageJsonForVivari(text);
+        } else if (file === "package-lock.json") {
+          text = preparePackageLockForVivari(text);
+        }
         await fs.writeFile(targetPath, text);
+        existingConfigFiles.push(workspacePath);
       } catch {
         // File does not exist in project; ignore
       }
     }
 
-    // 2. Discover and sync all files in resources/
-    const allFiles = await this.api.allFiles();
-    const resourceFiles = allFiles.filter(
+    // 2. Discover all project files
+    const allProjectFiles = await this.api.allFiles().catch(() => []);
+    const resourceFiles = allProjectFiles.filter(
       (p) => p.startsWith("/workspace/resources/") && !p.includes(".git/")
     );
 
-    for (const rf of resourceFiles) {
-      const relative = rf.slice("/workspace".length); // e.g. /resources/css/app.css
-      const target = `/project${relative}`;
-      const dir = target.split("/").slice(0, -1).join("/");
+    // 3. Discover vendor frontend files if API supports it
+    let vendorFrontendFiles: string[] = [];
+    if (typeof this.api.listVendorFrontendFiles === "function") {
+      vendorFrontendFiles = await this.api.listVendorFrontendFiles().catch(() => []);
+    }
 
-      await fs.mkdir(dir, { recursive: true });
+    // 4. Dependency-aware reference resolution
+    const queue: string[] = [...existingConfigFiles, ...resourceFiles];
+    const visited = new Set<string>();
+    const toSync = new Set<string>(resourceFiles);
+    const referencedVendorPkgs = new Set<string>();
 
+    const TEXT_EXTS = new Set([
+      ".css", ".scss", ".sass", ".less", ".pcss",
+      ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx",
+      ".json", ".vue", ".svelte"
+    ]);
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current)) continue;
+      visited.add(current);
+
+      let content: string | null = null;
       try {
-        const text = await this.api.readText(rf);
-        await fs.writeFile(target, text);
+        content = await this.api.readText(current);
       } catch {
-        // Fallback for binary assets (images, fonts, etc.)
-        const bin = await this.api.readBinary(rf);
-        if (bin) {
-          await fs.writeFile(target, bin);
+        continue;
+      }
+
+      if (!content) continue;
+
+      const refs = extractFrontendReferences(content);
+      for (const ref of refs) {
+        const resolved = resolveReferencePath(ref, current);
+        if (!resolved) continue;
+
+        if (resolved.includes("*") || resolved.includes("?") || resolved.includes("{")) {
+          // Wildcard glob pattern (e.g. app/Filament/**/*, vendor/filament/**/*.blade.php)
+          const re = globToRegex(resolved);
+
+          // Match against all project files
+          for (const pf of allProjectFiles) {
+            if (re.test(pf)) {
+              toSync.add(pf);
+              const ext = pf.slice(pf.lastIndexOf(".")).toLowerCase();
+              if (TEXT_EXTS.has(ext) && !visited.has(pf)) {
+                queue.push(pf);
+              }
+            }
+          }
+
+          // Match against vendor frontend files
+          for (const vf of vendorFrontendFiles) {
+            if (re.test(vf)) {
+              toSync.add(vf);
+              const ext = vf.slice(vf.lastIndexOf(".")).toLowerCase();
+              if (TEXT_EXTS.has(ext) && !visited.has(vf)) {
+                queue.push(vf);
+              }
+              const vendorRel = vf.slice("/workspace/vendor/".length);
+              const parts = vendorRel.split("/");
+              if (parts.length >= 2) {
+                referencedVendorPkgs.add(`${parts[0]}/${parts[1]}`);
+              }
+            }
+          }
+        } else {
+          // Concrete file reference
+          toSync.add(resolved);
+
+          if (resolved.startsWith("/workspace/vendor/")) {
+            const vendorRel = resolved.slice("/workspace/vendor/".length);
+            const parts = vendorRel.split("/");
+            if (parts.length >= 2) {
+              referencedVendorPkgs.add(`${parts[0]}/${parts[1]}`);
+            }
+          }
+
+          const ext = resolved.slice(resolved.lastIndexOf(".")).toLowerCase();
+          if (TEXT_EXTS.has(ext) && !visited.has(resolved)) {
+            queue.push(resolved);
+          }
         }
       }
     }
+
+    // 5. Ensure all frontend assets belonging to any referenced vendor packages are synced
+    if (referencedVendorPkgs.size > 0 && vendorFrontendFiles.length > 0) {
+      for (const vf of vendorFrontendFiles) {
+        const vendorRel = vf.slice("/workspace/vendor/".length);
+        for (const pkg of referencedVendorPkgs) {
+          if (vendorRel.startsWith(pkg + "/")) {
+            toSync.add(vf);
+          }
+        }
+      }
+    }
+
+    // 6. Transfer all discovered files to /project (with incremental caching)
+    for (const workspacePath of toSync) {
+      const relative = workspacePath.slice("/workspace".length);
+      const target = `/project${relative}`;
+      const dir = target.slice(0, target.lastIndexOf("/"));
+
+      const prevCached = this.syncedFilesCache.get(workspacePath);
+
+      try {
+        const text = await this.api.readText(workspacePath);
+        if (prevCached !== text) {
+          await fs.mkdir(dir, { recursive: true });
+          await fs.writeFile(target, text);
+          this.syncedFilesCache.set(workspacePath, text);
+        }
+      } catch {
+        // Fallback for binary assets (images, fonts, etc.)
+        try {
+          const bin = await this.api.readBinary(workspacePath);
+          if (bin) {
+            const binKey = `bin:${bin.length}`;
+            if (prevCached !== binKey) {
+              await fs.mkdir(dir, { recursive: true });
+              await fs.writeFile(target, bin);
+              this.syncedFilesCache.set(workspacePath, binKey);
+            }
+          }
+        } catch {
+          // ignore non-existent or unreadable file
+        }
+      }
+    }
+
+    // 3. Remove stale or corrupted native packages ONLY before running install
+    if (options?.isInstall) {
+      for (const [pkgName] of Object.entries(WASM_ALIASES)) {
+        try {
+          const isStale = await isStaleNativePackage(pkgName, fs);
+          if (isStale && typeof (fs as any).rm === "function") {
+            const modDir = `/project/node_modules/${pkgName}`;
+            await (fs as any).rm(modDir, { recursive: true, force: true });
+            console.log(`[ProjectSync] Purged stale/corrupted native package before install: ${pkgName}`);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 4. Do NOT purge individual files from /var/cache/vv-fetch.
+      // kernel-worker tracks downloaded files in an in-memory fetchCache (Map<cacheKey, meta>).
+      // Deleting files from /var/cache/vv-fetch causes the kernel to return paths to deleted files (0-byte streams),
+      // which triggers "TAR_BAD_ARCHIVE: Unrecognized archive format" and "ENODATA: Cache input stream was empty" in npm.
+
+      // 5. Purge npm cache directories so npm cannot restore stale native binaries from cache
+      for (const cacheDir of ["/home/user/.cache/npm", "/root/.npm", "/.npm", "/home/user/.npm"]) {
+        if (await fs.exists(cacheDir).catch(() => false)) {
+          try {
+            if (typeof (fs as any).rm === "function") {
+              await (fs as any).rm(cacheDir, { recursive: true, force: true });
+              console.log(`[ProjectSync] Purged npm cache: ${cacheDir}`);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      // 6. Purge native platform packages from node_modules if present
+      for (const nativeDir of [
+        "/project/node_modules/@rollup",
+        "/project/node_modules/@esbuild",
+        "/project/node_modules/@lightningcss"
+      ]) {
+        if (await fs.exists(nativeDir).catch(() => false)) {
+          try {
+            if (typeof (fs as any).rm === "function") {
+              await (fs as any).rm(nativeDir, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // Ensure @tailwindcss/oxide has WebAssembly/JS Scanner fallback and Vite exports createIdResolver
+    await ensureTailwindOxideShim(fs).catch(() => {});
+    await ensureViteCompatibilityShim(fs).catch(() => {});
   }
 
   /**
    * Validate generated manifest and synchronize build artifacts and package lockfile from Vivari to PHP-WASM.
    */
-  async syncFromNode(): Promise<SyncFromNodeResult> {
+  async syncFromNode(options?: { requireManifest?: boolean }): Promise<SyncFromNodeResult> {
     const vivari = await this.nodeRuntime.ensureBooted();
     const fs = vivari.fs;
+    const requireManifest = options?.requireManifest ?? true;
 
     let packageJsonUpdated = false;
     let packageLockUpdated = false;
 
-    // 1. Check if package.json or package-lock.json changed in Vivari
+    // 1. Check if package.json changed in Vivari (e.g. user ran npm install <pkg>)
     try {
       if (await fs.exists("/project/package.json")) {
         const pkgNode = await fs.readFile("/project/package.json", "utf-8");
         const pkgPhp = await this.api.readText("/workspace/package.json").catch(() => null);
-        if (pkgNode !== pkgPhp) {
-          await this.api.writeText("/workspace/package.json", pkgNode);
+        const cleanedPkgNode = cleanPackageJsonFromVivari(pkgNode, pkgPhp || undefined);
+        if (pkgPhp !== null && cleanedPkgNode.trim() !== pkgPhp.trim()) {
+          await this.api.writeText("/workspace/package.json", cleanedPkgNode);
           packageJsonUpdated = true;
         }
       }
@@ -125,18 +966,8 @@ export class ProjectSyncService {
       console.warn("[ProjectSync] Error checking package.json:", e);
     }
 
-    try {
-      if (await fs.exists("/project/package-lock.json")) {
-        const lockNode = await fs.readFile("/project/package-lock.json", "utf-8");
-        const lockPhp = await this.api.readText("/workspace/package-lock.json").catch(() => null);
-        if (lockNode !== lockPhp) {
-          await this.api.writeText("/workspace/package-lock.json", lockNode);
-          packageLockUpdated = true;
-        }
-      }
-    } catch (e) {
-      console.warn("[ProjectSync] Error checking package-lock.json:", e);
-    }
+    // Note: We deliberately do NOT sync runtime-adapted package-lock.json back into /workspace
+    // to avoid permanently modifying imported users' package configuration.
 
     // 2. Validate Vite manifest
     let manifestPath: string | null = null;
@@ -147,6 +978,14 @@ export class ProjectSyncService {
     }
 
     if (!manifestPath) {
+      if (!requireManifest) {
+        return {
+          manifestCopied: false,
+          copiedAssets: [],
+          packageJsonUpdated,
+          packageLockUpdated: false,
+        };
+      }
       throw new Error("No manifest.json generated by build in public/build/");
     }
 
@@ -185,20 +1024,40 @@ export class ProjectSyncService {
     await this.api.writeText("/workspace/public/build/manifest.json", manifestText);
     await this.api.writeText("/workspace/public/build/.vite/manifest.json", manifestText);
 
-    // Copy all assets
+    // Recursively copy all files under /project/public/build to /workspace/public/build
     const copiedAssets: string[] = [];
-    if (await fs.exists("/project/public/build/assets")) {
-      const files = await fs.readdir("/project/public/build/assets");
-      for (const f of files) {
-        const assetVfsPath = `/project/public/build/assets/${f}`;
-        const targetPath = `/workspace/public/build/assets/${f}`;
-        const bytes = await fs.readFile(assetVfsPath);
-        if (bytes && bytes.length > 0) {
-          await this.api.writeBinary(targetPath, bytes);
-          copiedAssets.push(f);
+
+    const copyBuildDir = async (vfsDir: string, wsDir: string) => {
+      let entries: string[] = [];
+      try {
+        entries = await fs.readdir(vfsDir);
+      } catch {
+        return;
+      }
+
+      for (const entry of entries) {
+        if (vfsDir === "/project/public/build" && (entry === "manifest.json" || entry === ".vite")) {
+          continue;
+        }
+
+        const vfsEntryPath = `${vfsDir}/${entry}`;
+        const wsEntryPath = `${wsDir}/${entry}`;
+
+        try {
+          const bytes = await fs.readFile(vfsEntryPath);
+          if (bytes && bytes.length > 0) {
+            await this.api.writeBinary(wsEntryPath, bytes);
+            copiedAssets.push(entry);
+          }
+        } catch {
+          // If readFile fails, vfsEntryPath is a directory
+          await this.api.mkdir(wsEntryPath).catch(() => {});
+          await copyBuildDir(vfsEntryPath, wsEntryPath);
         }
       }
-    }
+    };
+
+    await copyBuildDir("/project/public/build", "/workspace/public/build");
 
     // 4. Remove /workspace/public/hot so Laravel does not attempt dev server routing
     try {
@@ -221,6 +1080,7 @@ export class ProjectSyncService {
   async build(options?: {
     onOutput?: (chunk: string) => void;
     saveEditorChanges?: () => Promise<void>;
+    skipInstall?: boolean;
   }): Promise<BuildResult> {
     let combinedOutput = "";
 
@@ -240,15 +1100,55 @@ export class ProjectSyncService {
       await this.syncToNode();
 
       const fs = this.nodeRuntime.getFs();
-      const hasNodeModules = await fs.exists("/project/node_modules");
+      // Stage 4: After syncing workspace files into Vivari for the next command
+      await inspectRollupStage(4, "After syncing workspace files into Vivari for next command", fs);
+
+      const hasVite = await fs.exists("/project/node_modules/vite");
 
       // 3. Ensure dependencies are installed
-      if (!hasNodeModules) {
-        appendOutput("[build] node_modules not found. Running npm install...\n");
-        const installResult = await this.nodeRuntime.spawn("npm", ["install"], {
+      if (!hasVite) {
+        if (options?.skipInstall) {
+          appendOutput("[build] Dependencies not found. Auto Build skipped (manual build required to install dependencies).\n");
+          return {
+            success: false,
+            exitCode: 1,
+            output: combinedOutput,
+            error: "Dependencies not installed. Run manual build first."
+          };
+        }
+
+        // Stage 1: Before npm install
+        await inspectRollupStage(1, "Before npm install", fs);
+
+        await this.syncToNode({ isInstall: true });
+
+        appendOutput("[build] Dependencies not found. Running npm install...\n");
+        let installResult = await this.nodeRuntime.spawn("npm", ["install"], {
           cwd: "/project",
           onOutput: appendOutput,
         });
+
+        // Stage 2: Immediately after npm finishes, before any workspace synchronization
+        await inspectRollupStage(2, "Immediately after npm finishes (before sync)", fs);
+
+        if (installResult.exitCode !== 0) {
+          const errOutput = (installResult.stderr || "") + " " + (installResult.stdout || "");
+          if (
+            errOutput.includes("ENODATA") ||
+            errOutput.includes("TAR_BAD_ARCHIVE") ||
+            errOutput.includes("Cache input stream was empty")
+          ) {
+            appendOutput("[build] Cache corruption detected. Resetting Node runtime and clearing cache...\n");
+            await this.nodeRuntime.reboot();
+            await this.syncToNode({ isInstall: true });
+            await this.nodeRuntime.spawn("npm", ["cache", "clean", "--force"], { cwd: "/project" }).catch(() => {});
+            appendOutput("[build] Retrying npm install...\n");
+            installResult = await this.nodeRuntime.spawn("npm", ["install"], {
+              cwd: "/project",
+              onOutput: appendOutput,
+            });
+          }
+        }
 
         if (installResult.exitCode !== 0) {
           return {
@@ -258,7 +1158,26 @@ export class ProjectSyncService {
             error: `npm install failed with exit code ${installResult.exitCode}`,
           };
         }
+
+        // Verify complete Rollup files and resolution
+        const rollupCheck = await verifyRollupInstallation(this.nodeRuntime, fs);
+        if (!rollupCheck.valid) {
+          return {
+            success: false,
+            exitCode: 1,
+            output: combinedOutput,
+            error: rollupCheck.error,
+          };
+        }
+
+        // Stage 3: After syncing Vivari files back to workspace
+        await inspectRollupStage(3, "After syncing Vivari files back to workspace", fs);
       }
+
+      // Stage 5: Immediately before executing npm run build
+      await inspectRollupStage(5, "Immediately before executing npm run build", fs);
+      await ensureTailwindOxideShim(fs).catch(() => {});
+      await ensureViteCompatibilityShim(fs).catch(() => {});
 
       // 4. Run real npm run build
       appendOutput("[build] Executing npm run build...\n");

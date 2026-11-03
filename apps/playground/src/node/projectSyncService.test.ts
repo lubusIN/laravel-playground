@@ -1,5 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { ProjectSyncService } from "./projectSyncService";
+import {
+  ProjectSyncService,
+  preparePackageLockForVivari,
+  cleanPackageLockFromVivari,
+  preparePackageJsonForVivari,
+  cleanPackageJsonFromVivari,
+  ensureTailwindOxideShim,
+  ensureViteCompatibilityShim,
+  globToRegex,
+  extractFrontendReferences,
+  resolveReferencePath,
+} from "./projectSyncService";
+import { inspectRollupStage, verifyRollupInstallation, isStaleNativePackage } from "./rollupDiagnostics";
 import type { PlaygroundApi } from "../php/client";
 import type { NodeRuntimeManager } from "./nodeRuntime";
 
@@ -33,13 +45,9 @@ describe("ProjectSyncService", () => {
       writeBinary: vi.fn(async (path: string, bytes: Uint8Array) => {
         mockPhpFs.set(path, new TextDecoder().decode(bytes));
       }),
-      allFiles: vi.fn(async () => [
-        "/workspace/package.json",
-        "/workspace/vite.config.js",
-        "/workspace/resources/css/app.css",
-        "/workspace/resources/js/app.js",
-        "/workspace/resources/.git/HEAD",
-      ]),
+      allFiles: vi.fn(async () =>
+        Array.from(mockPhpFs.keys()).filter((k) => !k.startsWith("/workspace/vendor"))
+      ),
       mkdir: vi.fn(async () => {}),
       deletePath: vi.fn(async (path: string) => {
         mockPhpFs.delete(path);
@@ -67,7 +75,18 @@ describe("ProjectSyncService", () => {
           .map((k) => k.slice(prefix.length).split("/")[0]);
         return Array.from(new Set(keys));
       }),
-      rm: vi.fn(async (path: string) => {
+      rm: vi.fn(async (path: string, options?: any) => {
+        mockVfs.delete(path);
+        if (options?.recursive !== false) {
+          const prefix = path.endsWith("/") ? path : path + "/";
+          for (const key of Array.from(mockVfs.keys())) {
+            if (key.startsWith(prefix)) {
+              mockVfs.delete(key);
+            }
+          }
+        }
+      }),
+      unlink: vi.fn(async (path: string) => {
         mockVfs.delete(path);
       }),
     };
@@ -76,6 +95,7 @@ describe("ProjectSyncService", () => {
       ensureBooted: vi.fn(async () => ({ fs } as any)),
       getFs: vi.fn(() => fs as any),
       spawn: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", output: "" })),
+      reboot: vi.fn(async () => ({ fs } as any)),
     };
   });
 
@@ -144,7 +164,13 @@ describe("ProjectSyncService", () => {
     (mockRuntime.spawn as any).mockImplementation(async (cmd: string, args: string[]) => {
       if (cmd === "npm" && args[0] === "install") {
         mockVfs.set("/project/node_modules", true);
+        mockVfs.set("/project/node_modules/rollup", true);
+        mockVfs.set("/project/node_modules/rollup/package.json", JSON.stringify({ name: "@rollup/wasm-node" }));
+        mockVfs.set("/project/node_modules/rollup/dist/parseAst.js", "export function parseAst() {}");
         return { exitCode: 0, stdout: "", stderr: "", output: "added 1 package" };
+      }
+      if (cmd === "node" && args[1]?.includes("require.resolve")) {
+        return { exitCode: 0, stdout: "/project/node_modules/rollup/dist/parseAst.js\n", stderr: "", output: "" };
       }
       if (cmd === "npm" && args[0] === "run" && args[1] === "build") {
         mockVfs.set("/project/public/build/manifest.json", JSON.stringify(manifest));
@@ -163,6 +189,7 @@ describe("ProjectSyncService", () => {
 
   it("build returns failure if npm run build exits with non-zero code", async () => {
     mockVfs.set("/project/node_modules", true); // Already installed
+    mockVfs.set("/project/node_modules/vite", true);
     (mockRuntime.spawn as any).mockImplementation(async () => {
       return { exitCode: 1, stdout: "", stderr: "Rollup error", output: "Build failed" };
     });
@@ -174,4 +201,672 @@ describe("ProjectSyncService", () => {
     expect(result.exitCode).toBe(1);
     expect(result.error).toContain("Build failed with exit code 1");
   });
+
+  it("preparePackageLockForVivari transforms native toolchains to WASM and strips integrity/optionalDependencies", () => {
+    const rawLock = JSON.stringify({
+      name: "laravel-app",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "laravel-app" },
+        "node_modules/rollup": {
+          version: "4.58.0",
+          resolved: "https://registry.npmjs.org/rollup/-/rollup-4.58.0.tgz",
+          integrity: "sha512-native-sha",
+          optionalDependencies: {
+            "@rollup/rollup-darwin-arm64": "4.58.0",
+          },
+        },
+        "node_modules/@rollup/rollup-darwin-arm64": {
+          version: "4.58.0",
+          resolved: "https://registry.npmjs.org/@rollup/rollup-darwin-arm64/-/rollup-darwin-arm64-4.58.0.tgz",
+        },
+        "node_modules/esbuild": {
+          version: "0.25.0",
+          resolved: "https://registry.npmjs.org/esbuild/-/esbuild-0.25.0.tgz",
+          integrity: "sha512-esbuild-sha",
+        },
+      },
+      dependencies: {
+        rollup: {
+          version: "4.58.0",
+          resolved: "https://registry.npmjs.org/rollup/-/rollup-4.58.0.tgz",
+          integrity: "sha512-native-sha",
+        },
+      },
+    });
+
+    const adapted = preparePackageLockForVivari(rawLock);
+    const parsed = JSON.parse(adapted);
+
+    expect(parsed.packages["node_modules/rollup"].resolved).toBe(
+      "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.58.0.tgz"
+    );
+    expect(parsed.packages["node_modules/rollup"].integrity).toBeUndefined();
+    expect(parsed.packages["node_modules/rollup"].optionalDependencies).toBeUndefined();
+    expect(parsed.packages["node_modules/@rollup/rollup-darwin-arm64"]).toBeUndefined();
+
+    expect(parsed.packages["node_modules/esbuild"].resolved).toBe(
+      "https://registry.npmjs.org/esbuild-wasm/-/esbuild-wasm-0.25.0.tgz"
+    );
+    expect(parsed.packages["node_modules/esbuild"].integrity).toBeUndefined();
+
+    expect(parsed.dependencies.rollup.resolved).toBe(
+      "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.58.0.tgz"
+    );
+    expect(parsed.dependencies.rollup.integrity).toBeUndefined();
+  });
+
+  it("preparePackageJsonForVivari adds WASM overrides and cleanPackageJsonFromVivari strips them cleanly", () => {
+    const originalPkg = JSON.stringify({
+      name: "laravel-app",
+      devDependencies: {
+        vite: "^7.0.7",
+      },
+    }, null, 2);
+
+    const adapted = preparePackageJsonForVivari(originalPkg);
+    const parsedAdapted = JSON.parse(adapted);
+    expect(parsedAdapted.overrides.rollup).toBe("npm:@rollup/wasm-node@*");
+    expect(parsedAdapted.overrides.esbuild).toBe("npm:esbuild-wasm@*");
+    expect(parsedAdapted.overrides.lightningcss).toBe("npm:lightningcss-wasm@*");
+
+    const cleaned = cleanPackageJsonFromVivari(adapted);
+    const parsedCleaned = JSON.parse(cleaned);
+    expect(parsedCleaned.overrides).toBeUndefined();
+    expect(parsedCleaned.name).toBe("laravel-app");
+    expect(parsedCleaned.devDependencies.vite).toBe("^7.0.7");
+  });
+
+  it("syncToNode adapts package.json with WASM overrides in VFS without altering workspace package.json", async () => {
+    const originalPkg = JSON.stringify({
+      name: "fresh-laravel",
+      devDependencies: { vite: "^7.0.7" },
+    });
+    mockPhpFs.set("/workspace/package.json", originalPkg);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    // Check Vivari VFS received adapted package.json
+    const vivariPkg = JSON.parse(mockVfs.get("/project/package.json"));
+    expect(vivariPkg.overrides?.rollup).toBe("npm:@rollup/wasm-node@*");
+
+    // Check PHP-WASM workspace package.json remains clean
+    expect(mockPhpFs.get("/workspace/package.json")).toBe(originalPkg);
+  });
+
+  it("syncToNode adapts package-lock.json for Vivari without modifying workspace lockfile", async () => {
+    const originalLock = JSON.stringify({
+      packages: {
+        "node_modules/rollup": {
+          version: "4.58.0",
+          resolved: "https://registry.npmjs.org/rollup/-/rollup-4.58.0.tgz",
+          integrity: "sha512-native-sha",
+        },
+      },
+    });
+    mockPhpFs.set("/workspace/package-lock.json", originalLock);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    // Check Vivari VFS received adapted lockfile
+    const vivariLock = JSON.parse(mockVfs.get("/project/package-lock.json"));
+    expect(vivariLock.packages["node_modules/rollup"].resolved).toBe(
+      "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.58.0.tgz"
+    );
+    expect(vivariLock.packages["node_modules/rollup"].integrity).toBeUndefined();
+
+    // Check PHP-WASM workspace lockfile remains untouched
+    expect(mockPhpFs.get("/workspace/package-lock.json")).toBe(originalLock);
+  });
+
+  it("syncToNode removes stale native rollup from /project/node_modules if isInstall is true", async () => {
+    mockVfs.set("/project/node_modules/rollup", true);
+    mockVfs.set("/project/node_modules/rollup/dist/native.js", "native binary loader");
+    mockVfs.set(
+      "/project/node_modules/rollup/package.json",
+      JSON.stringify({ name: "rollup" })
+    );
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode({ isInstall: true });
+
+    // Stale native rollup must have been deleted before install
+    expect(mockVfs.has("/project/node_modules/rollup")).toBe(false);
+  });
+
+  it("syncToNode removes stale /project/package-lock.json if workspace has no lockfile and isInstall is true", async () => {
+    mockVfs.set("/project/package-lock.json", JSON.stringify({ name: "stale-lock" }));
+    // /workspace/package-lock.json is absent in mockPhpFs
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode({ isInstall: true });
+
+    expect(mockVfs.has("/project/package-lock.json")).toBe(false);
+  });
+
+  it("syncToNode preserves /var/cache/vv-fetch to prevent corrupting kernel fetchCache, while purging stale npm cache", async () => {
+    mockVfs.set("/var/cache/vv-fetch/1-rollup-tarball", true);
+    mockVfs.set("/var/cache/vv-fetch/2-axios-tarball", true);
+    mockVfs.set("/home/user/.cache/npm/content-v2/native-pkg", true);
+    mockVfs.set("/project/node_modules/@rollup/rollup-linux-x64-gnu/bin", true);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode({ isInstall: true });
+
+    // /var/cache/vv-fetch entries MUST be preserved so kernel.fetchCache does not dangle
+    expect(mockVfs.has("/var/cache/vv-fetch/1-rollup-tarball")).toBe(true);
+    expect(mockVfs.has("/var/cache/vv-fetch/2-axios-tarball")).toBe(true);
+    expect(mockVfs.has("/home/user/.cache/npm/content-v2/native-pkg")).toBe(false);
+    expect(mockVfs.has("/project/node_modules/@rollup/rollup-linux-x64-gnu/bin")).toBe(false);
+  });
+
+  it("preparePackageJsonForVivari strips platform-specific native binaries", () => {
+    const raw = JSON.stringify({
+      dependencies: {
+        vite: "^7.0.7",
+      },
+      optionalDependencies: {
+        "@rollup/rollup-linux-x64-gnu": "4.9.5",
+        "@tailwindcss/oxide-linux-x64-gnu": "^4.0.1",
+        "lightningcss-linux-x64-gnu": "^1.29.1",
+        fsevents: "~2.3.2",
+      },
+    });
+
+    const adapted = JSON.parse(preparePackageJsonForVivari(raw));
+    expect(adapted.overrides.rollup).toBe("npm:@rollup/wasm-node@*");
+    expect(adapted.optionalDependencies["@rollup/rollup-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.optionalDependencies["@tailwindcss/oxide-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.optionalDependencies["lightningcss-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.optionalDependencies.fsevents).toBe("~2.3.2");
+  });
+
+  it("preparePackageLockForVivari strips platform-specific native binaries from packages and deps", () => {
+    const raw = JSON.stringify({
+      packages: {
+        "": {
+          optionalDependencies: {
+            "@rollup/rollup-linux-x64-gnu": "4.9.5",
+            fsevents: "~2.3.2",
+          },
+        },
+        "node_modules/rollup": {
+          version: "4.34.8",
+          resolved: "https://registry.npmjs.org/rollup/-/rollup-4.34.8.tgz",
+          optionalDependencies: {
+            "@rollup/rollup-linux-x64-gnu": "4.34.8",
+          },
+        },
+        "node_modules/@rollup/rollup-linux-x64-gnu": {
+          version: "4.34.8",
+        },
+      },
+      dependencies: {
+        rollup: {
+          version: "4.34.8",
+        },
+        "@rollup/rollup-linux-x64-gnu": {
+          version: "4.34.8",
+        },
+      },
+    });
+
+    const adapted = JSON.parse(preparePackageLockForVivari(raw));
+    expect(adapted.packages[""].optionalDependencies["@rollup/rollup-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.packages[""].optionalDependencies.fsevents).toBe("~2.3.2");
+    expect(adapted.packages["node_modules/rollup"].name).toBe("@rollup/wasm-node");
+    expect(adapted.packages["node_modules/rollup"].resolved).toBe(
+      "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.34.8.tgz"
+    );
+    expect(adapted.packages["node_modules/@rollup/rollup-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.dependencies["@rollup/rollup-linux-x64-gnu"]).toBeUndefined();
+    expect(adapted.dependencies.rollup.version).toBe("npm:@rollup/wasm-node@4.34.8");
+  });
+
+  it("cleanPackageLockFromVivari restores native lockfile structure without WASM overrides", () => {
+    const adaptedLock = JSON.stringify({
+      packages: {
+        "": {
+          overrides: {
+            rollup: "npm:@rollup/wasm-node@*",
+          },
+        },
+        "node_modules/rollup": {
+          name: "@rollup/wasm-node",
+          version: "4.58.0",
+          resolved: "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.58.0.tgz",
+        },
+      },
+      dependencies: {
+        rollup: {
+          version: "npm:@rollup/wasm-node@4.58.0",
+          resolved: "https://registry.npmjs.org/@rollup/wasm-node/-/wasm-node-4.58.0.tgz",
+        },
+      },
+    });
+
+    const cleaned = cleanPackageLockFromVivari(adaptedLock);
+    const parsed = JSON.parse(cleaned);
+
+    expect(parsed.packages[""].overrides).toBeUndefined();
+    expect(parsed.packages["node_modules/rollup"].name).toBeUndefined();
+    expect(parsed.packages["node_modules/rollup"].resolved).toBe(
+      "https://registry.npmjs.org/rollup/-/rollup-4.58.0.tgz"
+    );
+    expect(parsed.dependencies.rollup.version).toBe("4.58.0");
+    expect(parsed.dependencies.rollup.resolved).toBe(
+      "https://registry.npmjs.org/rollup/-/rollup-4.58.0.tgz"
+    );
+  });
+
+  it("syncToNode without isInstall does NOT delete packages from /project/node_modules", async () => {
+    mockVfs.set("/project/node_modules/rollup", true);
+    mockVfs.set("/project/node_modules/rollup/dist/native.js", "native binary loader");
+    mockVfs.set(
+      "/project/node_modules/rollup/package.json",
+      JSON.stringify({ name: "rollup" })
+    );
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode(); // default / build call
+
+    // Must NOT be deleted right before build
+    expect(mockVfs.has("/project/node_modules/rollup")).toBe(true);
+  });
+
+  it("syncFromNode with requireManifest: false returns cleanly without error when manifest is missing", async () => {
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    const result = await service.syncFromNode({ requireManifest: false });
+
+    expect(result.manifestCopied).toBe(false);
+    expect(result.copiedAssets).toEqual([]);
+  });
+
+  it("syncFromNode does not overwrite workspace package-lock.json with runtime-adapted lockfile", async () => {
+    const originalWorkspaceLock = JSON.stringify({ name: "clean-host-lock" });
+    mockPhpFs.set("/workspace/package-lock.json", originalWorkspaceLock);
+    mockVfs.set(
+      "/project/package-lock.json",
+      JSON.stringify({ name: "vivari-adapted-lock" })
+    );
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    const result = await service.syncFromNode({ requireManifest: false });
+
+    expect(result.packageLockUpdated).toBe(false);
+    expect(mockPhpFs.get("/workspace/package-lock.json")).toBe(originalWorkspaceLock);
+  });
+
+  it("syncToNode preserves valid @rollup/wasm-node installation and does NOT delete it", async () => {
+    mockVfs.set("/project/node_modules/rollup", true);
+    mockVfs.set("/project/node_modules/rollup/package.json", JSON.stringify({ name: "@rollup/wasm-node", version: "4.58.0" }));
+    mockVfs.set("/project/node_modules/rollup/dist/parseAst.js", "export function parseAst() {}");
+    mockVfs.set("/project/node_modules/rollup/dist/wasm-node/bindings_wasm_bg.wasm", new Uint8Array([0, 97, 115, 109]));
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    // Valid WASM rollup must NOT be deleted
+    expect(mockVfs.has("/project/node_modules/rollup")).toBe(true);
+    expect(mockVfs.has("/project/node_modules/rollup/package.json")).toBe(true);
+    expect(mockVfs.has("/project/node_modules/rollup/dist/parseAst.js")).toBe(true);
+  });
+
+  it("inspectRollupStage accurately inspects Rollup existence, package identity, and directory entries", async () => {
+    const fs = mockRuntime.getFs!();
+    mockVfs.set("/project/node_modules/rollup", true);
+    mockVfs.set("/project/node_modules/rollup/package.json", JSON.stringify({ name: "@rollup/wasm-node", version: "4.58.0" }));
+    mockVfs.set("/project/node_modules/rollup/dist/parseAst.js", "parseAst code");
+    mockVfs.set("/project/node_modules/vite/package.json", JSON.stringify({ name: "vite", version: "7.0.7" }));
+
+    const logs: string[] = [];
+    const report = await inspectRollupStage(2, "Immediately after npm finishes", fs, (line) => logs.push(line));
+
+    expect(report.stage).toBe(2);
+    expect(report.rollupDirExists).toBe(true);
+    expect(report.rollupPackageJsonExists).toBe(true);
+    expect(report.rollupParseAstExists).toBe(true);
+    expect(report.vitePackageJsonExists).toBe(true);
+    expect(report.rollupPackageName).toBe("@rollup/wasm-node");
+    expect(report.rollupPackageVersion).toBe("4.58.0");
+    expect(logs.length).toBe(1);
+    expect(logs[0]).toContain("@rollup/wasm-node@4.58.0");
+  });
+
+  it("verifyRollupInstallation validates complete files and node require.resolve", async () => {
+    const fs = mockRuntime.getFs!();
+    mockVfs.set("/project/node_modules/rollup/package.json", JSON.stringify({ name: "@rollup/wasm-node" }));
+    mockVfs.set("/project/node_modules/rollup/dist/parseAst.js", "content");
+
+    (mockRuntime.spawn as any).mockImplementation(async (cmd: string, args: string[]) => {
+      if (cmd === "node" && args[1]?.includes("require.resolve")) {
+        return { exitCode: 0, stdout: "/project/node_modules/rollup/dist/parseAst.js\n", stderr: "", output: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "", output: "" };
+    });
+
+    const check = await verifyRollupInstallation(mockRuntime as NodeRuntimeManager, fs);
+    expect(check.valid).toBe(true);
+  });
+
+  it("verifyRollupInstallation reports error if package.json or parseAst.js is missing", async () => {
+    const fs = mockRuntime.getFs!();
+    // No package.json
+    const check1 = await verifyRollupInstallation(mockRuntime as NodeRuntimeManager, fs);
+    expect(check1.valid).toBe(false);
+    expect(check1.error).toContain("package.json is missing");
+
+    // Has package.json but missing parseAst.js
+    mockVfs.set("/project/node_modules/rollup/package.json", JSON.stringify({ name: "@rollup/wasm-node" }));
+    const check2 = await verifyRollupInstallation(mockRuntime as NodeRuntimeManager, fs);
+    expect(check2.valid).toBe(false);
+    expect(check2.error).toContain("parseAst.js is missing");
+  });
+
+  it("extractFrontendReferences extracts @import, @source, url, and import references", () => {
+    const css = `
+      @import "tailwindcss";
+      @import "../../../../vendor/filament/filament/resources/css/theme.css";
+      @source '../../../../app/Filament/**/*';
+      @source '../../../../resources/views/filament/**/*';
+      .icon { background: url('../images/icon.svg'); }
+      @import './local.css' layer(base);
+    `;
+    const refs = extractFrontendReferences(css);
+    expect(refs).toContain("tailwindcss");
+    expect(refs).toContain("../../../../vendor/filament/filament/resources/css/theme.css");
+    expect(refs).toContain("../../../../app/Filament/**/*");
+    expect(refs).toContain("../../../../resources/views/filament/**/*");
+    expect(refs).toContain("../images/icon.svg");
+    expect(refs).toContain("./local.css");
+  });
+
+  it("resolveReferencePath resolves relative and vendor paths correctly", () => {
+    const from = "/workspace/resources/css/filament/admin/theme.css";
+
+    expect(
+      resolveReferencePath("../../../../vendor/filament/filament/resources/css/theme.css", from)
+    ).toBe("/workspace/vendor/filament/filament/resources/css/theme.css");
+
+    expect(
+      resolveReferencePath("./sub.css", from)
+    ).toBe("/workspace/resources/css/filament/admin/sub.css");
+
+    expect(
+      resolveReferencePath("../../../../app/Filament/**/*", from)
+    ).toBe("/workspace/app/Filament/**/*");
+
+    expect(
+      resolveReferencePath("vendor/filament/support/dist/index.css", from)
+    ).toBe("/workspace/vendor/filament/support/dist/index.css");
+
+    // Bare npm package should return null
+    expect(resolveReferencePath("tailwindcss", from)).toBeNull();
+  });
+
+  it("syncToNode synchronizes vendor CSS referenced via nested @import in resources CSS", async () => {
+    // 1. Setup Filament theme and its full nested import tree
+    mockPhpFs.set(
+      "/workspace/resources/css/filament/admin/theme.css",
+      `@import "tailwindcss";\n@import "../../../../vendor/filament/filament/resources/css/theme.css";`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/css/theme.css",
+      `@import 'tailwindcss' source(none);\n@import './index.css';`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/css/index.css",
+      `@import '../../../support/resources/css/index.css';\n@import './components/header.css';`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/css/components/header.css",
+      `.header { display: flex; }`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/support/resources/css/index.css",
+      `@import './components/avatar.css';\n@import '../../dist/index.css';`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/support/resources/css/components/avatar.css",
+      `.avatar { border-radius: 50%; }`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/support/dist/index.css",
+      `.support-dist { color: green; }`
+    );
+
+    (mockApi.allFiles as any).mockResolvedValue([
+      "/workspace/package.json",
+      "/workspace/vite.config.js",
+      "/workspace/resources/css/app.css",
+      "/workspace/resources/css/filament/admin/theme.css",
+      "/workspace/resources/js/app.js",
+    ]);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    // Confirm that the entire nested chain of vendor files was discovered and copied to /project
+    expect(mockVfs.has("/project/resources/css/filament/admin/theme.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/css/theme.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/css/index.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/css/components/header.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/support/resources/css/index.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/support/resources/css/components/avatar.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/support/dist/index.css")).toBe(true);
+  });
+
+  it("syncToNode synchronizes Tailwind @source globs and app files into Vivari", async () => {
+    mockPhpFs.set(
+      "/workspace/resources/css/filament/admin/theme.css",
+      `@source '../../../../app/Filament/**/*';\n@source '../../../../resources/views/filament/**/*';`
+    );
+    mockPhpFs.set("/workspace/app/Filament/Resources/UserResource.php", "<?php class UserResource {}");
+    mockPhpFs.set("/workspace/resources/views/filament/pages/settings.blade.php", "<div>Settings</div>");
+
+    (mockApi.allFiles as any).mockResolvedValue([
+      "/workspace/package.json",
+      "/workspace/vite.config.js",
+      "/workspace/resources/css/filament/admin/theme.css",
+      "/workspace/app/Filament/Resources/UserResource.php",
+      "/workspace/resources/views/filament/pages/settings.blade.php",
+    ]);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    expect(mockVfs.has("/project/app/Filament/Resources/UserResource.php")).toBe(true);
+    expect(mockVfs.has("/project/resources/views/filament/pages/settings.blade.php")).toBe(true);
+  });
+
+  it("syncToNode synchronizes font and image assets referenced via url()", async () => {
+    mockPhpFs.set(
+      "/workspace/resources/css/app.css",
+      `@font-face { src: url('../../vendor/filament/support/resources/fonts/custom.woff2'); }`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/support/resources/fonts/custom.woff2",
+      new Uint8Array([0x00, 0x01, 0x00, 0x00])
+    );
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    expect(mockVfs.has("/project/vendor/filament/support/resources/fonts/custom.woff2")).toBe(true);
+  });
+
+  it("syncToNode incremental caching skips rewriting unchanged files on subsequent runs", async () => {
+    mockPhpFs.set(
+      "/workspace/resources/css/filament/admin/theme.css",
+      `@import "../../../../vendor/filament/filament/resources/css/theme.css";`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/css/theme.css",
+      `/* theme */`
+    );
+
+    const fs = mockRuntime.getFs!();
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+
+    // First run: writes files
+    await service.syncToNode();
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/css/theme.css")).toBe(true);
+
+    const writeFileSpy = vi.spyOn(fs, "writeFile");
+
+    // Second run: no changes
+    await service.syncToNode();
+
+    // The unchanged vendor theme file should NOT have been re-written
+    const vendorThemeWrites = writeFileSpy.mock.calls.filter(
+      (c) => c[0] === "/project/vendor/filament/filament/resources/css/theme.css"
+    );
+    expect(vendorThemeWrites.length).toBe(0);
+  });
+
+  it("syncToNode synchronizes package assets discovered via listVendorFrontendFiles", async () => {
+    mockPhpFs.set(
+      "/workspace/resources/css/filament/admin/theme.css",
+      `@import "../../../../vendor/filament/filament/resources/css/theme.css";`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/css/theme.css",
+      `/* theme */`
+    );
+    mockPhpFs.set(
+      "/workspace/vendor/filament/filament/resources/views/components/logo.blade.php",
+      `<span>Logo</span>`
+    );
+
+    mockApi.listVendorFrontendFiles = vi.fn(async () => [
+      "/workspace/vendor/filament/filament/resources/css/theme.css",
+      "/workspace/vendor/filament/filament/resources/views/components/logo.blade.php",
+    ]);
+
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+    await service.syncToNode();
+
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/css/theme.css")).toBe(true);
+    expect(mockVfs.has("/project/vendor/filament/filament/resources/views/components/logo.blade.php")).toBe(true);
+  });
+
+  describe("Tailwind v4 Oxide Shim & Package.json Sanitization", () => {
+    it("preparePackageJsonForVivari strips php artisan commands from build scripts", () => {
+      const originalPkg = JSON.stringify({
+        name: "filament-app",
+        scripts: {
+          dev: "vite",
+          build: "vite build && php artisan filament:assets",
+          other: "php artisan optimize && vite build",
+        },
+        dependencies: {
+          "@tailwindcss/vite": "^4.0.0",
+        },
+      });
+
+      const prepared = preparePackageJsonForVivari(originalPkg);
+      const parsed = JSON.parse(prepared);
+
+      expect(parsed.scripts.dev).toBe("vite");
+      expect(parsed.scripts.build).toBe("vite build");
+      expect(parsed.scripts.other).toBe("vite build");
+      expect(parsed.__original_scripts).toEqual({
+        dev: "vite",
+        build: "vite build && php artisan filament:assets",
+        other: "php artisan optimize && vite build",
+      });
+    });
+
+    it("cleanPackageJsonFromVivari restores original scripts", () => {
+      const originalPkg = JSON.stringify({
+        name: "filament-app",
+        scripts: {
+          build: "vite build && php artisan filament:assets",
+        },
+      });
+
+      const prepared = preparePackageJsonForVivari(originalPkg);
+      const cleaned = cleanPackageJsonFromVivari(prepared);
+      const parsed = JSON.parse(cleaned);
+
+      expect(parsed.scripts.build).toBe("vite build && php artisan filament:assets");
+      expect(parsed.__original_scripts).toBeUndefined();
+    });
+
+    it("ensureTailwindOxideShim installs JS Scanner fallback when @tailwindcss/vite is present", async () => {
+      const fs = mockRuntime.getFs!();
+      // Simulate node_modules containing @tailwindcss/vite
+      mockVfs.set("/project/node_modules/@tailwindcss/vite/package.json", "{}");
+
+      const injected = await ensureTailwindOxideShim(fs);
+      expect(injected).toBe(true);
+
+      expect(mockVfs.has("/project/node_modules/@tailwindcss/oxide/package.json")).toBe(true);
+      expect(mockVfs.has("/project/node_modules/@tailwindcss/oxide/index.js")).toBe(true);
+
+      const indexJs = mockVfs.get("/project/node_modules/@tailwindcss/oxide/index.js");
+      expect(indexJs).toContain("class Scanner");
+      expect(indexJs).toContain("scanFiles");
+      expect(indexJs).toContain("getCandidatesWithPositions");
+    });
+
+    it("ensureTailwindOxideShim skips when tailwind is not present", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.clear();
+
+      const injected = await ensureTailwindOxideShim(fs);
+      expect(injected).toBe(false);
+      expect(mockVfs.has("/project/node_modules/@tailwindcss/oxide/index.js")).toBe(false);
+    });
+
+    it("ensureViteCompatibilityShim maps require in exports to ./dist/node/index.js and exposes createIdResolver in index.cjs", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.set(
+        "/project/node_modules/vite/package.json",
+        JSON.stringify({
+          name: "vite",
+          version: "6.4.3",
+          exports: {
+            ".": {
+              "module-sync": "./dist/node/index.js",
+              import: "./dist/node/index.js",
+              require: "./index.cjs",
+            },
+          },
+        })
+      );
+      mockVfs.set(
+        "/project/node_modules/vite/index.cjs",
+        `
+const disallowedVariables = [
+  'createIdResolver',
+  'DevEnvironment'
+];
+module.exports = {};
+`
+      );
+
+      const patched = await ensureViteCompatibilityShim(fs);
+      expect(patched).toBe(true);
+
+      const updatedPkg = JSON.parse(mockVfs.get("/project/node_modules/vite/package.json"));
+      expect(updatedPkg.exports["."].require).toBe("./dist/node/index.js");
+
+      const updatedCjs = mockVfs.get("/project/node_modules/vite/index.cjs");
+      expect(updatedCjs).toContain("// 'createIdResolver',");
+      expect(updatedCjs).toContain("module.exports.createIdResolver = function");
+      expect(updatedCjs).toContain("module.exports.isCSSRequest = function");
+    });
+
+    it("ensureViteCompatibilityShim returns false when vite is not in node_modules", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.clear();
+
+      const patched = await ensureViteCompatibilityShim(fs);
+      expect(patched).toBe(false);
+    });
+  });
 });
+

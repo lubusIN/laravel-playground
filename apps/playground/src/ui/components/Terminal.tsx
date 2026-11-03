@@ -1,14 +1,27 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ArtisanResult, PlaygroundApi, TerminalPromptEvent } from "../../php/client";
-import { onTerminalPrompt } from "../../php/client";
+import { onTerminalPrompt, onComposerOutput } from "../../php/client";
 import { fetchArtisanPageCommands, type ArtisanPageCommand } from "../artisanPage";
-import { nodeRuntime, ProjectSyncService } from "../../node";
+import { nodeRuntime, ProjectSyncService, inspectRollupStage, verifyRollupInstallation } from "../../node";
+import { parsePhpCliArgs } from "../../php/phpCliParser";
+import { ModalTitle } from "./ModalTitle";
 
 export type Suggestion = {
   value: string;
   display?: string;
   hint?: string;
 };
+
+export const EXAMPLE_COMMANDS = [
+  { label: "composer install", cmd: "composer install" },
+  { label: "php -v", cmd: "php -v" },
+  { label: "php artisan route:list", cmd: "php artisan route:list" },
+  { label: "php artisan migrate", cmd: "php artisan migrate" },
+  { label: "php -r ...", cmd: 'php -r "echo \'Laravel \' . app()->version() . PHP_EOL;"' },
+  { label: "node --version", cmd: "node --version" },
+  { label: "npm run build", cmd: "npm run build" },
+  { label: "npm install", cmd: "npm install" }
+];
 
 function stripAnsi(str: string): string {
   return str.replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g, "");
@@ -49,16 +62,35 @@ export function tokenize(input: string): string[] {
   return tokens;
 }
 
-export function bestSuggestions(
-  input: string,
-  commands: ArtisanPageCommand[] | null,
-  npmScripts: string[] = []
-): Suggestion[] {
-  const trimmed = input.trimStart();
-  if (!trimmed) {
+/**
+ * Filters out suggestions that match the already-typed command exactly,
+ * unless additional arguments or completion extensions are available.
+ */
+function filterExactCompletions(raw: Suggestion[], input: string): Suggestion[] {
+  const trimmed = input.trim();
+  if (!trimmed || !raw.length) return raw;
+
+  // Filter out any suggestion that is an exact duplicate of what is already fully typed
+  const nonExact = raw.filter((s) => s.value.trim() !== trimmed);
+
+  // If there are other suggestions that extend the input or offer alternatives, return them
+  if (nonExact.length > 0) {
+    return nonExact;
+  }
+
+  // If the ONLY suggestion(s) match what the user already typed with no further arguments, hide suggestions
+  if (raw.every((s) => s.value.trim() === trimmed)) {
     return [];
   }
 
+  return raw;
+}
+
+function getRawSuggestions(
+  trimmed: string,
+  commands: ArtisanPageCommand[] | null,
+  npmScripts: string[] = []
+): Suggestion[] {
   const lower = trimmed.toLowerCase();
 
   // 1. Handle npm commands
@@ -104,7 +136,27 @@ export function bestSuggestions(
     return nodeCmds.filter((c) => c.value.toLowerCase().startsWith(lower)).slice(0, 5);
   }
 
-  // 3. Handle PHP and Artisan commands
+  // 3. Handle Composer commands
+  if (lower.startsWith("composer")) {
+    const composerCmds: Suggestion[] = [
+      { display: "composer install", value: "composer install", hint: "Install dependencies from composer.lock" },
+      { display: "composer install --no-dev", value: "composer install --no-dev", hint: "Install dependencies excluding dev packages" },
+      { display: "composer update", value: "composer update", hint: "Update dependencies from composer.json" },
+      { display: "composer require", value: "composer require ", hint: "Require and install a package" },
+      { display: "composer remove", value: "composer remove ", hint: "Remove a package from dependencies" },
+      { display: "composer dump-autoload", value: "composer dump-autoload", hint: "Regenerate autoload files" },
+      { display: "composer validate", value: "composer validate", hint: "Validate composer.json and composer.lock" },
+      { display: "composer --version", value: "composer --version", hint: "Show installed Composer version" }
+    ];
+    if (lower === "composer" || lower === "composer ") {
+      return composerCmds.slice(0, 5);
+    }
+    return composerCmds
+      .filter((c) => c.value.toLowerCase().startsWith(lower) || c.value.toLowerCase().includes(lower))
+      .slice(0, 5);
+  }
+
+  // 4. Handle PHP and Artisan commands
   const isPhpArtisan = lower.startsWith("php artisan");
   const isBareArtisan = lower.startsWith("artisan");
 
@@ -181,9 +233,12 @@ export function bestSuggestions(
     const phpCmds: Suggestion[] = [
       { display: "php -v", value: "php -v", hint: "Show PHP version" },
       { display: "php artisan", value: "php artisan ", hint: "Run Laravel Artisan command" },
+      { display: "php -d memory_limit=512M artisan", value: "php -d memory_limit=512M artisan ", hint: "Run Artisan with 512M memory limit" },
+      { display: "php --memory-limit", value: "php --memory-limit", hint: "Show or set playground PHP memory limit" },
       { display: "php -r", value: 'php -r "echo \'Hello\';"', hint: "Run PHP code snippet" },
       { display: "php -m", value: "php -m", hint: "Show loaded PHP extensions" },
-      { display: "php --info", value: "php --info", hint: "Show PHP configuration" }
+      { display: "php --info", value: "php --info", hint: "Show PHP configuration" },
+      { display: "php --ini", value: "php --ini", hint: "Show PHP INI file configuration" }
     ];
 
     if (lower === "php" || lower === "php ") {
@@ -224,6 +279,20 @@ export function bestSuggestions(
   return [];
 }
 
+export function bestSuggestions(
+  input: string,
+  commands: ArtisanPageCommand[] | null,
+  npmScripts: string[] = []
+): Suggestion[] {
+  const trimmed = input.trimStart();
+  if (!trimmed) {
+    return [];
+  }
+
+  const raw = getRawSuggestions(trimmed, commands, npmScripts);
+  return filterExactCompletions(raw, input);
+}
+
 export function Terminal({
   api,
   onAfterRun,
@@ -237,7 +306,7 @@ export function Terminal({
   hideHeader?: boolean;
   initialCommand?: string;
 }) {
-  const [lines, setLines] = useState<string[]>(["Ready."]);
+  const [lines, setLines] = useState<string[]>(["Ready. Enter a command below."]);
   const [input, setInput] = useState(initialCommand ?? "");
   const [busy, setBusy] = useState(false);
   const [activePrompt, setActivePrompt] = useState<TerminalPromptEvent | null>(null);
@@ -250,6 +319,7 @@ export function Terminal({
   const outputRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const suggestionsRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUpRef = useRef(false);
   const shownStdoutLengthRef = useRef(0);
 
   // Command history across all runtimes
@@ -314,15 +384,22 @@ export function Terminal({
     }
   }, [input, suggestions.length]);
 
-  // Smart auto-scroll during output execution
+  // Track scroll position to prevent force-scrolling if user inspected output
+  const handleScroll = () => {
+    if (!outputRef.current) return;
+    const el = outputRef.current;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    userScrolledUpRef.current = distanceFromBottom > 60;
+  };
+
+  // Smart auto-scroll: follow bottom only if user hasn't scrolled up
   useEffect(() => {
     if (!outputRef.current) return;
     const el = outputRef.current;
-    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (isNearBottom || busy) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    if (!userScrolledUpRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [lines, busy]);
+  }, [lines]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -401,6 +478,7 @@ export function Terminal({
   async function runArtisanCmd(args: string[], rawCommandLine: string) {
     setBusy(true);
     setActivePrompt(null);
+    userScrolledUpRef.current = false;
     shownStdoutLengthRef.current = 0;
     try {
       setLines((prev) => [...prev, `$ ${rawCommandLine}`]);
@@ -413,7 +491,7 @@ export function Terminal({
       if (result.stderr.trim()) {
         setLines((prev) => [...prev, result.stderr.trimEnd()]);
       }
-      setLines((prev) => [...prev, `[exit ${result.exitCode}]`]);
+      setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
 
       try {
         window.dispatchEvent(
@@ -428,12 +506,14 @@ export function Terminal({
     } finally {
       setBusy(false);
       setActivePrompt(null);
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
 
   async function runPhpCmd(args: string[], rawCommandLine: string) {
     setBusy(true);
     setActivePrompt(null);
+    userScrolledUpRef.current = false;
     shownStdoutLengthRef.current = 0;
     try {
       setLines((prev) => [...prev, `$ ${rawCommandLine}`]);
@@ -467,12 +547,75 @@ export function Terminal({
       if (result.stderr.trim()) {
         setLines((prev) => [...prev, result.stderr.trimEnd()]);
       }
-      setLines((prev) => [...prev, `[exit ${result.exitCode}]`]);
+      setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
+
+      const parsed = parsePhpCliArgs(args);
+      if (parsed.commandType === "artisan") {
+        try {
+          window.dispatchEvent(
+            new CustomEvent("lp:artisan-ran", { detail: { args, exitCode: result.exitCode } })
+          );
+        } catch {
+          // ignore
+        }
+      }
       onAfterRun();
     } catch (e) {
       setLines((prev) => [...prev, `[error] ${String(e)}`]);
     } finally {
       setBusy(false);
+      setTimeout(() => inputRef.current?.focus(), 10);
+    }
+  }
+
+  async function runComposerCmd(args: string[], rawCommandLine: string) {
+    setBusy(true);
+    setActivePrompt(null);
+    userScrolledUpRef.current = false;
+    try {
+      setLines((prev) => [...prev, `$ ${rawCommandLine}`]);
+
+      let buffer = "";
+      const cleanupOutput = onComposerOutput((evt) => {
+        if (!evt || typeof evt.chunk !== "string") return;
+        const cleaned = stripAnsi(evt.chunk);
+        buffer += cleaned;
+        const parts = buffer.split("\n");
+        if (parts.length > 1) {
+          const completed = parts.slice(0, -1);
+          buffer = parts[parts.length - 1] ?? "";
+          setLines((prev) => [...prev, ...completed]);
+        }
+      });
+
+      try {
+        const result: ArtisanResult = await api.runComposer(args);
+
+        if (buffer.trim()) {
+          setLines((prev) => [...prev, buffer]);
+          buffer = "";
+        }
+
+        if (result.stderr && result.stderr.trim()) {
+          const cleanedErr = stripAnsi(result.stderr).trimEnd();
+          if (cleanedErr && !result.stdout.includes(cleanedErr)) {
+            setLines((prev) => [...prev, cleanedErr]);
+          }
+        }
+
+        setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
+
+        if (result.exitCode === 0) {
+          onAfterRun();
+        }
+      } finally {
+        cleanupOutput();
+      }
+    } catch (e) {
+      setLines((prev) => [...prev, `[error] ${String(e)}`]);
+    } finally {
+      setBusy(false);
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
 
@@ -497,8 +640,10 @@ export function Terminal({
 
       if (isBuild || isInstall || cmd === "npx") {
         setLines((prev) => [...prev, "[node] Syncing project files to Node runtime..."]);
-        await syncService.syncToNode();
+        await syncService.syncToNode({ isInstall });
       }
+
+      const fs = nodeRuntime.getFs();
 
       let buffer = "";
       const handleChunk = (chunk: string) => {
@@ -512,8 +657,34 @@ export function Terminal({
         }
       };
 
+      if (isBuild) {
+        const hasVite = await fs.exists("/project/node_modules/vite");
+        if (!hasVite) {
+          setLines((prev) => [...prev, "[node] Dependencies not found. Running npm install..."]);
+          await syncService.syncToNode({ isInstall: true });
+          await nodeRuntime.spawn("npm", ["install"], {
+            cwd: "/project",
+            env: { npm_config_prefer_offline: "false" },
+            onOutput: handleChunk,
+          });
+          const rollupCheck = await verifyRollupInstallation(nodeRuntime, fs);
+          if (!rollupCheck.valid) {
+            setLines((prev) => [...prev, `[error] ${rollupCheck.error}`]);
+            throw new Error(rollupCheck.error);
+          }
+        }
+        // Stage 4: After syncing workspace files into Vivari for next command
+        await inspectRollupStage(4, "After syncing workspace files into Vivari for next command", fs);
+        // Stage 5: Immediately before executing npm run build
+        await inspectRollupStage(5, "Immediately before executing npm run build", fs);
+      } else if (isInstall) {
+        // Stage 1: Before npm install
+        await inspectRollupStage(1, "Before npm install", fs);
+      }
+
       const result = await nodeRuntime.spawn(cmd, args, {
         cwd: "/project",
+        env: isInstall ? { npm_config_prefer_offline: "false" } : undefined,
         onOutput: handleChunk
       });
 
@@ -522,7 +693,20 @@ export function Terminal({
         buffer = "";
       }
 
-      setLines((prev) => [...prev, `[exit ${result.exitCode}]`]);
+      setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
+
+      if (isInstall) {
+        // Stage 2: Immediately after npm finishes, before any workspace synchronization
+        await inspectRollupStage(2, "Immediately after npm finishes (before sync)", fs);
+
+        if (result.exitCode === 0) {
+          const rollupCheck = await verifyRollupInstallation(nodeRuntime, fs);
+          if (!rollupCheck.valid) {
+            setLines((prev) => [...prev, `[error] ${rollupCheck.error}`]);
+            throw new Error(rollupCheck.error);
+          }
+        }
+      }
 
       if (isBuild && result.exitCode === 0) {
         setLines((prev) => [...prev, "[node] Validating and syncing build artifacts to Laravel..."]);
@@ -533,15 +717,18 @@ export function Terminal({
         ]);
         onAfterRun();
       } else if (isInstall && result.exitCode === 0) {
-        const syncRes = await syncService.syncFromNode();
+        const syncRes = await syncService.syncFromNode({ requireManifest: false });
         if (syncRes.packageJsonUpdated || syncRes.packageLockUpdated) {
           setLines((prev) => [...prev, "[node] Synchronized package files to workspace."]);
         }
+        // Stage 3: After syncing Vivari files back to workspace
+        await inspectRollupStage(3, "After syncing Vivari files back to workspace", fs);
       }
     } catch (e) {
       setLines((prev) => [...prev, `[error] ${String(e)}`]);
     } finally {
       setBusy(false);
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
 
@@ -560,6 +747,7 @@ export function Terminal({
       }
     }
 
+    userScrolledUpRef.current = false;
     if (currentPrompt.hidden) {
       setLines((prev) => [...prev, `> ********`]);
     } else {
@@ -573,6 +761,8 @@ export function Terminal({
       await api.submitTerminalInput(currentPrompt.id, answer);
     } catch (err) {
       setLines((prev) => [...prev, `[error submitting input] ${String(err)}`]);
+    } finally {
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
 
@@ -581,11 +771,14 @@ export function Terminal({
     const id = activePrompt.id;
     setActivePrompt(null);
     setInput("");
+    userScrolledUpRef.current = false;
     setLines((prev) => [...prev, `^C [cancelled]`]);
     try {
       await api.cancelTerminalInput(id);
     } catch {
       // ignore
+    } finally {
+      setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
 
@@ -597,6 +790,7 @@ export function Terminal({
     setInput("");
     setShowSuggestions(false);
     setNavigatedSuggestions(false);
+    userScrolledUpRef.current = false;
 
     // Save to history across all command types
     if (!historyRef.current.length || historyRef.current[historyRef.current.length - 1] !== raw) {
@@ -607,7 +801,7 @@ export function Terminal({
 
     // 1. Built-in shell commands
     if (raw === "clear") {
-      setLines(["Ready."]);
+      setLines(["Ready. Enter a command below."]);
       return;
     }
     if (raw === "help") {
@@ -615,6 +809,7 @@ export function Terminal({
         ...prev,
         "$ help",
         "Supported commands:",
+        "  composer <command> [args...] (e.g. `composer install`, `composer require <pkg>`)",
         "  php -v / php -r \"<code>\" / php -m",
         "  php artisan <command> [args...]",
         "  artisan <command> [args...]",
@@ -632,15 +827,9 @@ export function Terminal({
     if (!tokens.length) return;
     const head = tokens[0];
 
-    // 2. Composer CLI check: helpful error message
+    // 2. Composer CLI -> PHP-WASM
     if (head === "composer") {
-      setLines((prev) => [
-        ...prev,
-        `$ ${raw}`,
-        "Composer CLI commands are not available yet.",
-        "Use the Packages interface to manage dependencies.",
-        "[exit 1]"
-      ]);
+      await runComposerCmd(tokens.slice(1), raw);
       return;
     }
 
@@ -652,11 +841,13 @@ export function Terminal({
 
     // 4. PHP commands -> PHP-WASM
     if (head === "php") {
-      if (tokens[1] === "artisan") {
-        await runArtisanCmd(tokens.slice(2), raw);
+      const phpArgs = tokens.slice(1);
+      const parsed = parsePhpCliArgs(phpArgs);
+      if (parsed.commandType === "artisan") {
+        await runArtisanCmd(phpArgs, raw);
         return;
       }
-      await runPhpCmd(tokens.slice(1), raw);
+      await runPhpCmd(phpArgs, raw);
       return;
     }
 
@@ -677,7 +868,7 @@ export function Terminal({
       ...prev,
       `$ ${raw}`,
       `Command not supported: ${head}`,
-      "[exit 1]"
+      "Process exited with code 1"
     ]);
   }
 
@@ -798,24 +989,24 @@ export function Terminal({
   }
 
   function renderOutputLine(line: string, index: number) {
-    let colorClass = "text-slate-700";
+    let colorClass = "text-[#171717]";
 
     if (line.startsWith("$ ")) {
-      colorClass = "text-slate-900 font-semibold";
+      colorClass = "text-[#171717] font-semibold mt-2.5 first:mt-0";
     } else if (line.startsWith("> ")) {
-      colorClass = "text-slate-900 font-medium";
+      colorClass = "text-[#171717] font-medium";
     } else if (line.startsWith("[error]") || line.startsWith("Command not supported:")) {
-      colorClass = "text-rose-600 font-medium";
+      colorClass = "text-[#DC2626] font-medium";
     } else if (line.startsWith("[node]")) {
-      colorClass = "text-slate-500";
-    } else if (line.startsWith("[exit 0]")) {
-      colorClass = "text-slate-400 text-xs";
-    } else if (line.startsWith("[exit")) {
-      colorClass = "text-rose-600 text-xs font-semibold";
+      colorClass = "text-[#6B6B6B]";
+    } else if (line.startsWith("Process exited with code 0") || line.startsWith("[exit 0]")) {
+      colorClass = "text-[#6B6B6B] text-[12px] my-1";
+    } else if (line.startsWith("Process exited with code") || line.startsWith("[exit")) {
+      colorClass = "text-[#DC2626] text-[12px] font-medium my-1";
     } else if (line.includes("✓") || line.includes("built successfully") || line.includes("built in")) {
-      colorClass = "text-emerald-600 font-medium";
-    } else if (line.startsWith("Ready.")) {
-      colorClass = "text-slate-400 select-none";
+      colorClass = "text-[#15803D] font-medium";
+    } else if (line.startsWith("Ready. Enter a command below.") || line.startsWith("Ready.")) {
+      colorClass = "text-[#6B6B6B] select-none";
     }
 
     return (
@@ -826,96 +1017,135 @@ export function Terminal({
   }
 
   return (
-    <div className="flex h-full flex-col bg-white">
+    <div className="flex h-full flex-col bg-white text-[#171717] font-sans">
+      {/* 1. Header: ModalTitle on left, Clear + Close on right */}
       {!hideHeader ? (
-        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5">
-          <div className="text-xs font-medium text-slate-500">Terminal</div>
+        <div className="px-5 py-3.5 flex items-center justify-between border-b border-[#E5E5E5] bg-white shrink-0 font-sans">
+          <ModalTitle>Terminal</ModalTitle>
+
           <div className="flex items-center gap-2">
+            {/* Clear Output Button */}
             <button
               type="button"
-              className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 transition"
-              onClick={() => setLines(["Ready."])}
+              className="rounded-lg border border-[#E5E5E5] bg-white px-2.5 py-1 text-xs font-medium text-[#6B6B6B] hover:text-[#171717] hover:bg-[#F5F5F5] transition cursor-pointer"
+              onClick={() => {
+                setLines(["Ready. Enter a command below."]);
+                setTimeout(() => inputRef.current?.focus(), 10);
+              }}
+              title="Clear terminal output"
             >
               Clear
             </button>
+
+            {/* Close Modal Button */}
             {onClose ? (
               <button
                 type="button"
-                className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 transition"
+                className="rounded-lg p-1 text-[#71717A] hover:text-[#171717] hover:bg-[#F5F5F5] transition cursor-pointer"
                 onClick={onClose}
-                title="Hide panel"
+                title="Close terminal"
+                aria-label="Close terminal"
               >
-                Hide
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
               </button>
             ) : null}
           </div>
         </div>
       ) : null}
 
-      {/* Main Output Panel: primary element, large visible height, monospace font */}
-      <div
-        ref={outputRef}
-        className="flex-1 min-h-0 overflow-auto p-4 font-mono text-[13px] leading-relaxed select-text space-y-0.5 bg-slate-50/50"
-      >
-        {lines.map(renderOutputLine)}
+      {/* 2. Examples Chips Row: Small, lightweight inline chips above the console */}
+      <div className="px-5 py-2 flex items-center gap-2 border-b border-[#E5E5E5] bg-white shrink-0 overflow-x-auto no-scrollbar font-sans">
+        <span className="text-[11px] font-medium text-[#8C95A6] select-none shrink-0">Examples:</span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {EXAMPLE_COMMANDS.map((ex) => (
+            <button
+              key={ex.label}
+              type="button"
+              className="inline-flex shrink-0 items-center rounded-md border border-[#E5E5E5] bg-[#F8F9FA] px-2 py-0.5 font-mono text-[11px] text-[#6B6B6B] hover:border-[#D4D4D4] hover:bg-white hover:text-[#171717] transition cursor-pointer"
+              onClick={() => {
+                setInput(ex.cmd);
+                setTimeout(() => inputRef.current?.focus(), 10);
+              }}
+              title={`Insert "${ex.cmd}" into prompt`}
+            >
+              {ex.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* Bottom Input Area with floating autocomplete */}
-      <div className="relative border-t border-slate-200/90 bg-white p-3 shrink-0">
-        {/* Floating Autocomplete Dropdown anchored to command input */}
-        {showSuggestions && suggestions.length > 0 && !activePrompt && (
-          <div
-            ref={suggestionsRef}
-            className="absolute bottom-full mb-1.5 left-3 w-80 max-w-[calc(100%-24px)] z-30 bg-white rounded-xl border border-slate-200 shadow-lg ring-1 ring-black/5 p-1 overflow-hidden animate-in fade-in slide-in-from-bottom-1 duration-100"
-          >
-            <div className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 px-2 py-1 select-none">
-              Suggestions
-            </div>
-            <div className="space-y-0.5 max-h-48 overflow-auto">
-              {suggestions.map((s, i) => (
-                <div
-                  key={`${s.value}_${i}`}
-                  className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-xs font-mono transition ${
-                    i === selectedIndex
-                      ? "bg-slate-100 text-slate-900 font-medium"
-                      : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-                  }`}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(s);
-                  }}
-                >
-                  <span className="truncate">{s.display ?? s.value}</span>
-                  {s.hint && (
-                    <span className="ml-2 text-[11px] text-slate-400 font-sans truncate shrink-0 max-w-[130px]">
-                      {s.hint}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+      {/* 3. One Continuous Terminal Console Surface (bg-[#F8F9FA]) */}
+      <div
+        className="flex-1 min-h-0 flex flex-col bg-[#F8F9FA] font-mono text-[13px] leading-[20px] text-[#171717] cursor-text select-text relative"
+        onClick={() => inputRef.current?.focus()}
+      >
+        {/* Scrollable output area */}
+        <div
+          ref={outputRef}
+          onScroll={handleScroll}
+          className="flex-1 min-h-0 overflow-y-auto px-5 py-3.5 space-y-1"
+        >
+          {lines.map(renderOutputLine)}
+        </div>
 
-        {/* Command Input Row */}
-        <div className="flex items-center gap-2">
-          <div
-            className={`flex-1 flex items-center gap-2 px-3 py-2 rounded-xl border transition ${
-              activePrompt
-                ? "border-amber-400 bg-amber-50/20 focus-within:ring-1 focus-within:ring-amber-400"
-                : "border-slate-200 bg-slate-50/60 focus-within:border-slate-400 focus-within:bg-white focus-within:ring-1 focus-within:ring-slate-300"
-            }`}
-          >
+        {/* Integrated Active Command Prompt line at the bottom of the console surface */}
+        <div
+          className="relative px-5 pb-3 pt-1 shrink-0 bg-[#F8F9FA]"
+          onClick={(e) => {
+            e.stopPropagation();
+            inputRef.current?.focus();
+          }}
+        >
+          {/* Autocomplete suggestions dropdown anchored directly above prompt */}
+          {showSuggestions && suggestions.length > 0 && !activePrompt && (
+            <div
+              ref={suggestionsRef}
+              className="absolute bottom-full mb-1.5 left-5 right-5 sm:right-auto sm:w-80 max-h-44 z-30 bg-white rounded-xl border border-[#E5E5E5] shadow-lg p-1 overflow-y-auto animate-in fade-in slide-in-from-bottom-1 duration-100 font-sans cursor-default"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[10px] uppercase tracking-wider font-semibold text-[#8C95A6] px-2.5 py-1 select-none">
+                Suggestions
+              </div>
+              <div className="space-y-0.5 font-mono">
+                {suggestions.map((s, i) => (
+                  <div
+                    key={`${s.value}_${i}`}
+                    className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-xs transition ${
+                      i === selectedIndex
+                        ? "bg-[#F0F1F3] text-[#171717] font-medium"
+                        : "text-[#6B6B6B] hover:bg-[#F8F9FA] hover:text-[#171717]"
+                    }`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applySuggestion(s);
+                    }}
+                  >
+                    <span className="truncate">{s.display ?? s.value}</span>
+                    {s.hint && (
+                      <span className="ml-2 text-[11px] text-[#8C95A6] font-sans truncate shrink-0 max-w-[130px]">
+                        {s.hint}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Minimal prompt row */}
+          <div className="flex items-center gap-2">
             {activePrompt ? (
-              <span className="font-mono text-xs font-bold text-amber-600 animate-pulse select-none">&gt;</span>
+              <span className="font-bold text-amber-600 animate-pulse select-none font-mono">&gt;</span>
             ) : (
-              <span className="font-mono text-xs font-semibold text-slate-400 select-none">$</span>
+              <span className="font-normal text-[#6B6B6B] select-none font-mono">$</span>
             )}
 
             <input
               ref={inputRef}
               type={activePrompt?.hidden ? "password" : "text"}
-              className="w-full bg-transparent font-mono text-[13px] text-slate-900 placeholder:text-slate-400 outline-none"
+              className="flex-1 bg-transparent border-0 p-0 text-[#171717] placeholder:text-[#8C95A6] focus:outline-none focus:ring-0 font-mono text-[13px] leading-[20px]"
               placeholder={
                 activePrompt
                   ? activePrompt.placeholder ||
@@ -924,65 +1154,73 @@ export function Terminal({
                       : "Type answer and press Enter...")
                   : busy
                   ? "Running command…"
-                  : "Enter command (e.g. php artisan route:list, npm run build)"
+                  : ""
               }
               disabled={busy && !activePrompt}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
+              autoFocus
             />
+
+            {/* Interactive prompt submit / cancel buttons */}
+            {activePrompt && (
+              <div className="flex items-center gap-1.5 shrink-0 font-sans text-xs">
+                <button
+                  type="button"
+                  className="rounded px-2 py-0.5 bg-[#171717] text-white hover:bg-[#262626] transition cursor-pointer"
+                  onClick={() =>
+                    submitPromptAnswer().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))
+                  }
+                >
+                  Submit
+                </button>
+                <button
+                  type="button"
+                  className="rounded px-2 py-0.5 border border-[#E5E5E5] bg-white text-[#6B6B6B] hover:text-[#171717] transition cursor-pointer"
+                  onClick={cancelPrompt}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
+            {/* Accessible Return button for touchscreen / mouse click */}
+            {!busy && !activePrompt && input.trim() && (
+              <button
+                type="button"
+                className="hidden sm:inline-flex items-center gap-1 rounded border border-[#E5E5E5] bg-white px-2 py-0.5 text-[11px] font-sans text-[#6B6B6B] hover:text-[#171717] hover:border-[#D4D4D4] transition cursor-pointer shrink-0"
+                onClick={() => executeCommand().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))}
+                title="Execute command (Enter)"
+                aria-label="Execute command"
+              >
+                <span>↵</span>
+                <span>Enter</span>
+              </button>
+            )}
           </div>
-
-          {activePrompt ? (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-slate-800 transition"
-                onClick={() =>
-                  submitPromptAnswer().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))
-                }
-              >
-                Submit
-              </button>
-              <button
-                type="button"
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 transition shadow-2xs"
-                onClick={cancelPrompt}
-                title="Cancel prompt (Esc or Ctrl+C)"
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-slate-800 disabled:opacity-40 transition shrink-0"
-              disabled={busy || !input.trim()}
-              onClick={() => executeCommand().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))}
-            >
-              Run
-            </button>
-          )}
         </div>
+      </div>
 
-        {/* Tips / shortcuts footer */}
-        <div className="mt-1.5 px-0.5 flex items-center justify-between text-[11px] text-slate-400 select-none">
-          {activePrompt ? (
-            <span className="text-amber-700 font-medium">
-              Waiting for input · Press <kbd className="font-mono font-semibold">Enter</kbd> to submit,{" "}
-              <kbd className="font-mono font-semibold">Esc</kbd> to cancel
-            </span>
-          ) : (
-            <>
-              <span>
-                <span className="font-medium text-slate-500">Tips:</span> <kbd className="font-mono">Tab</kbd> accepts suggestion · <kbd className="font-mono">Enter</kbd> executes · Type <code className="font-mono text-slate-500">help</code>
-              </span>
-              <span>
-                <code className="font-mono text-slate-500">clear</code> clears output
-              </span>
-            </>
-          )}
-        </div>
+      {/* 4. Footer: Short keyboard hints on left, running/ready state on right */}
+      <div className="px-5 py-2 flex items-center justify-between text-[11px] text-[#8C95A6] font-sans border-t border-[#E5E5E5] bg-white shrink-0 select-none">
+        {activePrompt ? (
+          <span className="text-amber-700 font-medium">
+            Waiting for input · Enter to submit · Esc to cancel
+          </span>
+        ) : (
+          <span>
+            Enter to run · ↑↓ history · Tab autocomplete
+          </span>
+        )}
+        <span className="flex items-center gap-1.5 text-[#6B6B6B]">
+          <span
+            className={`inline-block w-1.5 h-1.5 rounded-full ${
+              busy ? "bg-amber-500 animate-pulse" : "bg-emerald-500"
+            }`}
+          />
+          <span>{busy ? "Running…" : "Ready"}</span>
+        </span>
       </div>
     </div>
   );

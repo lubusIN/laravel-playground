@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import type { PlaygroundApi, PlaygroundStatus, PhpPlatform } from "../../php/client";
+import { ModalTitle } from "./ModalTitle";
 
 export function SiteSettingsModal({
   open,
@@ -45,7 +46,7 @@ export function SiteSettingsModal({
               </svg>
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-white">Config</h2>
+              <ModalTitle className="text-white">Config</ModalTitle>
               <p className="text-xs text-slate-400">Configure playground environment, runtime, packages, and storage</p>
             </div>
           </div>

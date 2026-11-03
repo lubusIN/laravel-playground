@@ -4,6 +4,7 @@ export type PlaygroundStatus = {
   ready: boolean;
   mode: "laravel" | "stub";
   installedLaravel: boolean;
+  hasProject?: boolean;
   rootfsZipAvailable: boolean;
   boot?: { phase: string; message: string; progress: number | null };
   scope: string;
@@ -72,13 +73,33 @@ export type SqliteQueryResult =
       stderr?: string;
     };
 
+export type MemoryConfig = {
+  defaultLimit: string;
+  configuredLimit: string;
+  effectiveLimit: string;
+  wasmHeapBytes?: number;
+};
+
+export type SetMemoryResult = {
+  success: boolean;
+  memoryLimit: string;
+  error?: string;
+};
+
 export type PlaygroundApi = {
   getStatus(): Promise<PlaygroundStatus>;
   getPhpPlatform(): Promise<PhpPlatform>;
   getPreviewUrl(): Promise<string>;
+  getMemoryConfig?(): Promise<MemoryConfig>;
+  setMemoryLimit?(limit: string): Promise<SetMemoryResult>;
+  restartPhpWorker?(): Promise<void>;
   list(path: string): Promise<FsEntry[]>;
   allFiles(): Promise<string[]>;
-  searchText(query: string): Promise<SearchMatch[]>;
+  listVendorFrontendFiles?(): Promise<string[]>;
+  searchText(
+    query: string,
+    options?: { caseSensitive?: boolean; wholeWord?: boolean; includeVendor?: boolean }
+  ): Promise<SearchMatch[]>;
   mkdir(path: string): Promise<void>;
   deletePath(path: string): Promise<void>;
   renamePath(fromPath: string, toPath: string): Promise<void>;
@@ -87,14 +108,20 @@ export type PlaygroundApi = {
   writeText(path: string, text: string): Promise<void>;
   writeBinary(path: string, bytes: Uint8Array): Promise<void>;
   runPhp(args: string[]): Promise<ArtisanResult>;
-  runArtisan(args: string[]): Promise<ArtisanResult>;
+  runArtisan(args: string[], options?: { iniSettings?: Record<string, string> }): Promise<ArtisanResult>;
   runComposer(args: string[]): Promise<ArtisanResult>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
   cancelTerminalInput(promptId?: string): Promise<void>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
   importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void>;
-  getChanges(options?: { includeVendor?: boolean }): Promise<{ added: string[]; modified: string[]; deleted: string[]; baselineReady: boolean }>;
+  getChanges(options?: { includeVendor?: boolean }): Promise<{
+    added: string[];
+    modified: string[];
+    deleted: string[];
+    baselineReady: boolean;
+    trackingUnavailable?: boolean;
+  }>;
   setBaseline(options?: { includeVendor?: boolean }): Promise<void>;
   revertPaths(paths: string[], options?: { includeVendor?: boolean }): Promise<void>;
   getDiffTexts(path: string, options?: { includeVendor?: boolean }): Promise<{ baseline: string | null; current: string | null; note?: string }>;
@@ -102,9 +129,15 @@ export type PlaygroundApi = {
   saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void>;
   loadSnapshot(name: string): Promise<void>;
   deleteSnapshot(name: string): Promise<void>;
+  renameSnapshot(oldName: string, newName: string): Promise<void>;
+  exportSnapshot(name: string): Promise<ArrayBuffer>;
   reset(): Promise<void>;
-  exportZip(options?: { includeVendor?: boolean }): Promise<ArrayBuffer>;
+  getSetupState(): Promise<any | null>;
+  saveSetupState(state: any): Promise<void>;
+  clearSetupState(): Promise<void>;
+  exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   request(req: unknown): Promise<unknown>;
+  ensureAdminerTools?(): Promise<boolean>;
 };
 
 let apiPromise: Promise<PlaygroundApi> | null = null;
@@ -483,10 +516,11 @@ async function create(): Promise<PlaygroundApi> {
     });
   }
 
-  return api;
+  return api as unknown as PlaygroundApi;
 }
 
 export function onTerminalPrompt(listener: (prompt: TerminalPromptEvent) => void): () => void {
+  if (typeof window === "undefined") return () => {};
   const handler = (e: Event) => {
     const detail = (e as CustomEvent).detail;
     if (detail) listener(detail);
@@ -502,6 +536,7 @@ export interface ComposerOutputEvent {
 }
 
 export function onComposerOutput(listener: (event: ComposerOutputEvent) => void): () => void {
+  if (typeof window === "undefined") return () => {};
   const handler = (e: Event) => {
     const detail = (e as CustomEvent).detail;
     if (detail) listener(detail);

@@ -9,13 +9,52 @@ import {
   type SnapshotMeta,
   onComposerOutput,
 } from "../php/client";
+import { Header } from "./components/Header";
+import { QuickSearchPopover } from "./components/QuickSearchPopover";
 import { FileExplorer } from "./components/FileExplorer";
 import { ImportZipModal } from "./components/ImportZipModal";
 import { LogsPanel } from "./components/LogsPanel";
 import { ChangesModal } from "./components/ChangesModal";
-import { DiffModal } from "./components/DiffModal";
-import { SnapshotsModal } from "./components/SnapshotsModal";
+import { SnapshotsModal, generateDefaultSnapshotName } from "./components/SnapshotsModal";
+import { RenameProjectModal } from "./components/RenameProjectModal";
+import { DeleteProjectModal } from "./components/DeleteProjectModal";
+import { CreateNewProjectModal } from "./components/CreateNewProjectModal";
+import {
+  WelcomeScreen,
+  type AdvancedSetupOptions,
+  DEFAULT_ADVANCED_SETUP_OPTIONS
+} from "./components/WelcomeScreen";
+import {
+  WorkspaceInitScreen,
+  type LogEntryItem
+} from "./components/WorkspaceInitScreen";
+import {
+  loadProjectRecords,
+  saveProjectRecords,
+  getActiveProjectId,
+  setActiveProjectId,
+  syncProjectsWithSnapshots,
+  getRecentProjects,
+  renameProject,
+  generateDuplicateName,
+  removeProjectRecord,
+  getProjectWorkspaceState,
+  saveProjectWorkspaceState,
+  type ProjectRecord,
+  type ProjectEnvironment
+} from "./projects/projectService";
+import {
+  fileChangeNotifier,
+  AutoRefreshCoordinator,
+  getProjectAutoRefresh,
+  setProjectAutoRefresh,
+  getProjectAutoBuild,
+  setProjectAutoBuild,
+  classifyFileChange
+} from "./preview/autoRefreshService";
+import { isExcludedFromTracking } from "../php/trackingExclusions";
 import { RemoteToolingModal } from "./components/RemoteToolingModal";
+import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { BlueprintModal } from "./components/BlueprintModal";
 import { EmailModal } from "./components/EmailModal";
 import { SiteSettingsModal } from "./components/SiteSettingsModal";
@@ -47,6 +86,7 @@ import { FloatingLogsCard } from "./components/floating/FloatingLogsCard";
 import { FloatingDatabaseCard } from "./components/floating/FloatingDatabaseCard";
 import { installLaravelMonacoProviders, type LaravelIndex } from "./monaco/laravelIntellisense";
 import { installTailwindMonacoProviders } from "./monaco/tailwindIntellisense";
+import { setupPlaygroundMonaco, PLAYGROUND_THEME_NAME } from "./monaco/playgroundEditorSetup";
 import type { RemoteToolingConfig, ToolingCacheStats } from "./remoteTooling/types";
 import { loadRemoteToolingConfig, saveRemoteToolingConfig } from "./remoteTooling/storage";
 import {
@@ -71,15 +111,32 @@ function languageForPath(path: string): string {
 }
 
 export function App() {
+  // Lightweight synchronous check on initial render
+  const initialRecords = useMemo(() => loadProjectRecords(), []);
+  const initialActiveId = useMemo(() => getActiveProjectId(), []);
+  const initialTargetProject = useMemo(() => {
+    return (
+      (initialActiveId ? initialRecords.find((p) => p.id === initialActiveId) : null) ||
+      (initialRecords.length > 0
+        ? [...initialRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0]
+        : null)
+    );
+  }, [initialRecords, initialActiveId]);
+  const initialWsState = useMemo(() => {
+    return initialTargetProject ? getProjectWorkspaceState(initialTargetProject.id) : null;
+  }, [initialTargetProject]);
+
   const [api, setApi] = useState<PlaygroundApi | null>(null);
   const [status, setStatus] = useState<PlaygroundStatus | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [previewPath, setPreviewPath] = useState<string>("/");
+  const [previewPath, setPreviewPath] = useState<string>(() => initialWsState?.previewPath || "/");
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(220);
   const [bottomTab, setBottomTab] = useState<"terminal" | "logs" | "db">("terminal");
+  const [terminalInitialCommand, setTerminalInitialCommand] = useState<string>("php artisan route:list");
+  const [missingDepsBanner, setMissingDepsBanner] = useState<boolean>(false);
   const [logs, setLogs] = useState<Array<import("../php/client").LogEntry>>([]);
   const [logsErrorsOnly, setLogsErrorsOnly] = useState(false);
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
@@ -92,14 +149,14 @@ export function App() {
   const [changesLoading, setChangesLoading] = useState(false);
   const [changesBusy, setChangesBusy] = useState(false);
   const [changesError, setChangesError] = useState<string | null>(null);
-  const [changes, setChanges] = useState<null | { baselineReady: boolean; added: string[]; modified: string[]; deleted: string[] }>(null);
-  const [diffOpen, setDiffOpen] = useState(false);
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [diffError, setDiffError] = useState<string | null>(null);
-  const [diffNote, setDiffNote] = useState<string | undefined>(undefined);
-  const [diffPath, setDiffPath] = useState<string>("");
-  const [diffBaseline, setDiffBaseline] = useState<string | null>(null);
-  const [diffCurrent, setDiffCurrent] = useState<string | null>(null);
+  const [changes, setChanges] = useState<null | {
+    baselineReady: boolean;
+    trackingUnavailable?: boolean;
+    added: string[];
+    modified: string[];
+    deleted: string[];
+  }>(null);
+  const changesRequestIdRef = useRef(0);
   const [bootVisible, setBootVisible] = useState(false);
   const [installBusy, setInstallBusy] = useState(false);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
@@ -166,13 +223,113 @@ export function App() {
   const autoSaveTimerRef = useRef<number | null>(null);
   const [activeFloatingPanel, setActiveFloatingPanel] = useState<FloatingPanelKind>(null);
 
-  const [selectedPath, setSelectedPath] = useState<string>("/workspace/routes/web.php");
+  const [selectedPath, setSelectedPath] = useState<string>(() =>
+    initialWsState?.activeFile || "/workspace/routes/web.php"
+  );
   const [text, setText] = useState<string>("");
   const [dirty, setDirty] = useState(false);
+  const [projectName, setProjectName] = useState<string>(() =>
+    initialTargetProject ? initialTargetProject.name : "Laravel"
+  );
+  const [projectRecords, setProjectRecords] = useState<ProjectRecord[]>(() => initialRecords);
+  const [activeProjectId, setActiveProjectIdState] = useState<string | null>(() =>
+    initialTargetProject ? initialTargetProject.id : null
+  );
+  const [renameModalOpen, setRenameModalOpen] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [createNewProjectModalOpen, setCreateNewProjectModalOpen] = useState(false);
+  const [isDuplicatingProject, setIsDuplicatingProject] = useState(false);
+  const [isDeletingProject, setIsDeletingProject] = useState(false);
+
+  // Screen navigation & startup flow state
+  const [appScreen, setAppScreen] = useState<"welcome" | "initializing" | "workspace">(() =>
+    initialTargetProject ? "initializing" : "welcome"
+  );
+  const [initActionType, setInitActionType] = useState<"new" | "continue" | "import">("continue");
+  const [initProjectName, setInitProjectName] = useState<string>(() =>
+    initialTargetProject ? initialTargetProject.name : "Laravel"
+  );
+  const [initLogs, setInitLogs] = useState<LogEntryItem[]>([]);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [pendingSetupOptions, setPendingSetupOptions] = useState<AdvancedSetupOptions>(DEFAULT_ADVANCED_SETUP_OPTIONS);
+  const [importInitialFile, setImportInitialFile] = useState<File | null>(null);
+
+  const [openFiles, setOpenFiles] = useState<string[]>(() =>
+    initialWsState?.openFiles && initialWsState.openFiles.length > 0
+      ? initialWsState.openFiles
+      : ["/workspace/routes/web.php"]
+  );
+
+  const startupAutoRestoreRef = useRef(false);
+
+  // Auto-restore project on browser refresh
+  useEffect(() => {
+    if (startupAutoRestoreRef.current) return;
+    startupAutoRestoreRef.current = true;
+
+    const records = loadProjectRecords();
+    if (records.length === 0) {
+      setAppScreen("welcome");
+      return;
+    }
+
+    const activeId = getActiveProjectId();
+    const targetProject =
+      (activeId ? records.find((p) => p.id === activeId) : null) ||
+      [...records].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+
+    if (targetProject) {
+      startInitialization("continue", targetProject);
+    } else {
+      setAppScreen("welcome");
+    }
+  }, []);
+
+  // Persist workspace state (open files, active file, preview path) when active project or workspace changes
+  useEffect(() => {
+    if (!activeProjectId || appScreen !== "workspace") return;
+    saveProjectWorkspaceState(activeProjectId, {
+      openFiles,
+      activeFile: selectedPath,
+      previewPath
+    });
+  }, [activeProjectId, appScreen, openFiles, selectedPath, previewPath]);
+
+  const recentProjects = useMemo(() => {
+    return getRecentProjects(projectRecords, activeProjectId || "", 5);
+  }, [projectRecords, activeProjectId]);
+
+  const lastProject = useMemo(() => {
+    if (recentProjects.length > 0) return recentProjects[0];
+    if (projectRecords.length > 0) {
+      return [...projectRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+    }
+    return null;
+  }, [recentProjects, projectRecords]);
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [quickSearchMode, setQuickSearchMode] = useState<"files" | "code">("files");
+  const [keyboardShortcutsOpen, setKeyboardShortcutsOpen] = useState(false);
   const [buildState, setBuildState] = useState<"ready" | "installing" | "building" | "completed" | "failed">("ready");
   const [buildError, setBuildError] = useState<string | null>(null);
-  const [openFiles, setOpenFiles] = useState<string[]>(["/workspace/routes/web.php"]);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(() =>
+    getProjectAutoRefresh(activeProjectId || "default")
+  );
+  const [autoBuildEnabled, setAutoBuildEnabled] = useState<boolean>(() =>
+    getProjectAutoBuild(activeProjectId || "default")
+  );
+  const [assetsStale, setAssetsStale] = useState<boolean>(false);
+  const lastPreviewInteractionRef = useRef<number>(0);
+  const coordinatorRef = useRef<AutoRefreshCoordinator | null>(null);
+  const isBuildingRef = useRef<boolean>(false);
   const [fileBuffers, setFileBuffers] = useState<Record<string, { text: string; dirty: boolean }>>({});
+  const dirtyFiles = useMemo(() => {
+    const set = new Set<string>();
+    if (dirty && selectedPath) set.add(selectedPath);
+    for (const [p, buf] of Object.entries(fileBuffers)) {
+      if (buf.dirty) set.add(p);
+    }
+    return set;
+  }, [dirty, selectedPath, fileBuffers]);
   const [quickOpenOpen, setQuickOpenOpen] = useState(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState("");
   const [filesIndex, setFilesIndex] = useState<string[] | null>(null);
@@ -185,6 +342,13 @@ export function App() {
   const [explorerKey, setExplorerKey] = useState<number>(0);
   const [loadingFile, setLoadingFile] = useState(false);
   const [view, setView] = useState<"preview" | "code" | "split">("preview");
+  const lastEditorViewRef = useRef<"code" | "split">("split");
+
+  useEffect(() => {
+    if (view === "code" || view === "split") {
+      lastEditorViewRef.current = view;
+    }
+  }, [view]);
   const [swPingUrl, setSwPingUrl] = useState<string>("");
   const [filesOpen, setFilesOpen] = useState<boolean>(false);
 
@@ -422,6 +586,21 @@ export function App() {
     return `${base}${normalized}`;
   }
 
+  function reloadPreviewNow() {
+    try {
+      const iframe = iframeRef.current;
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.location.reload();
+        setPreviewError(null);
+        return;
+      }
+    } catch {
+      // Content window reload unavailable (cross-origin)
+    }
+    setPreviewError(null);
+    setIframeKey((k) => k + 1);
+  }
+
   function schedulePreviewReload() {
     if (previewReloadTimer.current !== null) {
       window.clearTimeout(previewReloadTimer.current);
@@ -429,10 +608,34 @@ export function App() {
     }
     previewReloadTimer.current = window.setTimeout(() => {
       previewReloadTimer.current = null;
-      setPreviewError(null);
-      setIframeKey((k) => k + 1);
+      reloadPreviewNow();
     }, 250);
   }
+
+  const isUserInteracting = (): boolean => {
+    const timeSinceInteraction = Date.now() - lastPreviewInteractionRef.current;
+    if (timeSinceInteraction < 3000) return true;
+
+    try {
+      const doc = iframeRef.current?.contentDocument;
+      if (doc) {
+        const activeEl = doc.activeElement;
+        if (
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.tagName === "SELECT" ||
+            (activeEl as HTMLElement).isContentEditable)
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // Cross-origin fallback
+    }
+
+    return false;
+  };
 
   function detectPreviewError() {
     try {
@@ -474,14 +677,282 @@ export function App() {
       const a = await getPlaygroundApi();
       setApi(() => a);
       (window as any).__lpApi = a;
+      (window as any).__lpNodeRuntime = nodeRuntime;
       const p = await a.getPreviewUrl();
       setPreviewBase(p);
       setPreviewUrl(p);
 
       a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+      refreshProjectName(a).catch(() => {});
       await loadFile(a, selectedPath);
     } catch (e) {
       setBootError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function startInitialization(
+    action: "new" | "continue" | "import",
+    targetProject?: ProjectRecord | null,
+    environmentOrOptions?: ProjectEnvironment | AdvancedSetupOptions,
+    customName?: string,
+    zipFile?: File
+  ) {
+    setInitActionType(action);
+    setInitError(null);
+    setBootError(null);
+    if (environmentOrOptions && "composerInstall" in environmentOrOptions) {
+      setPendingSetupOptions(environmentOrOptions);
+    }
+
+    const name = customName?.trim() || (action === "continue" && targetProject ? targetProject.name : "My Laravel Project");
+    setInitProjectName(name);
+
+    if (action === "import") {
+      if (zipFile) {
+        setImportInitialFile(zipFile);
+      }
+      setImportOpen(true);
+      try {
+        const a = await getPlaygroundApi();
+        setApi(() => a);
+        (window as any).__lpApi = a;
+        (window as any).__lpNodeRuntime = nodeRuntime;
+      } catch (e) {
+        setInitError(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+
+    setAppScreen("initializing");
+
+    try {
+      const a = await getPlaygroundApi();
+      setApi(() => a);
+      (window as any).__lpApi = a;
+      (window as any).__lpNodeRuntime = nodeRuntime;
+
+      const p = await a.getPreviewUrl();
+      setPreviewBase(p);
+      setPreviewUrl(p);
+      a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+
+      if (action === "new") {
+        // Safe project preservation: if there's an active project, flush it first
+        const currentActiveId = activeProjectId || getActiveProjectId();
+        const existingRecords = loadProjectRecords();
+        const previousRecord = existingRecords.find((p) => p.id === currentActiveId);
+        if (previousRecord) {
+          try {
+            const snapName = previousRecord.snapshotName || `proj-snap-${previousRecord.id}`;
+            await a.saveSnapshot(snapName);
+            previousRecord.snapshotName = snapName;
+            previousRecord.lastOpenedAt = Date.now();
+            saveProjectRecords(existingRecords);
+            saveProjectWorkspaceState(previousRecord.id, {
+              openFiles,
+              activeFile: selectedPath,
+              previewPath
+            });
+          } catch (snapErr) {
+            console.warn("Could not checkpoint current project before creating new:", snapErr);
+          }
+        }
+
+        await a.reset();
+        nodeRuntime.cleanProject().catch(() => {});
+
+        const newId = `project-${Date.now()}`;
+        const finalName = customName?.trim() || "My Laravel Project";
+        const env: ProjectEnvironment =
+          environmentOrOptions && "laravelVersion" in environmentOrOptions
+            ? environmentOrOptions
+            : { laravelVersion: "12.x", phpVersion: "8.3", database: "sqlite" };
+
+        const newRecord: ProjectRecord = {
+          id: newId,
+          name: finalName,
+          createdAt: Date.now(),
+          lastOpenedAt: Date.now(),
+          snapshotName: `proj-snap-${newId}`,
+          environment: env
+        };
+
+        if (env.laravelVersion === "13.x") {
+          try {
+            const composerText = await a.readText("/workspace/composer.json");
+            const composer = JSON.parse(composerText);
+            if (composer && typeof composer === "object") {
+              composer.require = composer.require || {};
+              composer.require["laravel/framework"] = "^13.0";
+              composer.require["php"] = "^8.3";
+              await a.writeText("/workspace/composer.json", JSON.stringify(composer, null, 4));
+            }
+          } catch (e) {
+            console.warn("Could not configure Laravel 13 composer.json:", e);
+          }
+        }
+
+        // Run standard initial migrations on the fresh SQLite database
+        try {
+          await a.runArtisan(["migrate", "--force"]);
+        } catch (err) {
+          console.warn("Initial migration failed:", err);
+        }
+
+        // Checkpoint the fresh project snapshot
+        try {
+          await a.saveSnapshot(`proj-snap-${newId}`);
+        } catch (snapErr) {
+          console.warn("Initial snapshot save failed:", snapErr);
+        }
+
+        const freshList = loadProjectRecords();
+        const updated = [newRecord, ...freshList.filter((rec) => rec.id !== newId)];
+        setProjectRecords(updated);
+        saveProjectRecords(updated);
+        setActiveProjectId(newId);
+        setActiveProjectIdState(newId);
+        setProjectName(finalName);
+
+        setOpenFiles(["/workspace/routes/web.php"]);
+        setSelectedPath("/workspace/routes/web.php");
+        setPreviewPath("/");
+        saveProjectWorkspaceState(newId, {
+          openFiles: ["/workspace/routes/web.php"],
+          activeFile: "/workspace/routes/web.php",
+          previewPath: "/"
+        });
+
+        await loadFile(a, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+        setFilesIndex(null);
+        setSearchResults(null);
+        setExplorerKey((k) => k + 1);
+        setIframeKey((k) => k + 1);
+      } else if (action === "continue") {
+        const proj = targetProject || lastProject;
+        if (proj) {
+          const currentActive = activeProjectId || getActiveProjectId();
+          if (proj.snapshotName && proj.id !== currentActive) {
+            try {
+              await a.loadSnapshot(proj.snapshotName);
+            } catch (snapErr) {
+              console.warn("Snapshot restore failed, continuing with active workspace:", snapErr);
+            }
+          }
+          const freshList = loadProjectRecords();
+          const updated = freshList.map((r) => (r.id === proj.id ? { ...r, lastOpenedAt: Date.now() } : r));
+          setProjectRecords(updated);
+          saveProjectRecords(updated);
+          setActiveProjectId(proj.id);
+          setActiveProjectIdState(proj.id);
+          setProjectName(proj.name);
+
+          // Restore workspace tab and preview state
+          const savedWs = getProjectWorkspaceState(proj.id);
+          const targetFile = savedWs?.activeFile || "/workspace/routes/web.php";
+          if (savedWs?.openFiles && savedWs.openFiles.length > 0) {
+            setOpenFiles(savedWs.openFiles);
+          } else {
+            setOpenFiles([targetFile]);
+          }
+          if (savedWs?.previewPath) {
+            setPreviewPath(savedWs.previewPath);
+          }
+          await loadFile(a, targetFile);
+        } else {
+          await refreshProjectName(a);
+          await loadFile(a, selectedPath || "/workspace/routes/web.php");
+        }
+      }
+
+      setAppScreen("workspace");
+    } catch (e) {
+      console.error("Initialization failed:", e);
+      setInitError(e instanceof Error ? e.message : String(e));
+      // In case of new project creation failure, attempt safe rollback to previous project
+      if (action === "new") {
+        const currentActiveId = activeProjectId || getActiveProjectId();
+        const records = loadProjectRecords();
+        const prev = records.find((p) => p.id === currentActiveId);
+        if (prev) {
+          const targetApi = api || (window as any).__lpApi;
+          if (targetApi && prev.snapshotName) {
+            try {
+              await targetApi.loadSnapshot(prev.snapshotName);
+              setActiveProjectId(prev.id);
+              setActiveProjectIdState(prev.id);
+              setProjectName(prev.name);
+            } catch (rollErr) {
+              console.warn("Rollback failed:", rollErr);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async function refreshProjectName(targetApi: PlaygroundApi | null = api) {
+    if (!targetApi) return;
+    try {
+      const currentActiveId = activeProjectId || getActiveProjectId();
+      const records = loadProjectRecords();
+      const existingRecord = records.find((r) => r.id === currentActiveId);
+      if (
+        existingRecord &&
+        existingRecord.name &&
+        existingRecord.name !== "Untitled Project" &&
+        existingRecord.name !== "Laravel"
+      ) {
+        setProjectName(existingRecord.name);
+        return;
+      }
+
+      // 1. Check .env APP_NAME
+      try {
+        const envText = await targetApi.readText("/workspace/.env");
+        const match = envText.match(/^APP_NAME\s*=\s*(.*)$/m);
+        if (match && match[1]) {
+          const raw = match[1].trim().replace(/^['"]|['"]$/g, "");
+          if (raw && raw !== "Laravel" && raw !== "Laravel Playground") {
+            setProjectName(raw);
+            const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, raw, currentActiveId);
+            setProjectRecords(projects);
+            setActiveProjectIdState(activeProject.id);
+            return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      // 2. Check composer.json name
+      try {
+        const composerText = await targetApi.readText("/workspace/composer.json");
+        const parsed = JSON.parse(composerText);
+        if (parsed && typeof parsed.name === "string" && parsed.name) {
+          const pkgPart = parsed.name.includes("/") ? parsed.name.split("/")[1] : parsed.name;
+          if (pkgPart && pkgPart !== "laravel") {
+            const formatted = pkgPart
+              .split(/[-_]/)
+              .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+              .join(" ");
+            setProjectName(formatted);
+            const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, formatted, currentActiveId);
+            setProjectRecords(projects);
+            setActiveProjectIdState(activeProject.id);
+            return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      setProjectName("Laravel");
+      const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, "Laravel", currentActiveId);
+      setProjectRecords(projects);
+      setActiveProjectIdState(activeProject.id);
+    } catch {
+      setProjectName("Untitled Project");
     }
   }
 
@@ -532,14 +1003,30 @@ export function App() {
       await api.writeText(selectedPath, text);
       setDirty(false);
       setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text, dirty: false } }));
-      schedulePreviewReload();
       setAutoSaveStatus("saved");
+
+      // Notify centralized file-change notification system
+      fileChangeNotifier.notify({
+        projectId: activeProjectId || "default",
+        path: selectedPath,
+        operation: "update",
+        source: "editor",
+        timestamp: Date.now()
+      });
+
+      // Fallback reload if AutoRefreshCoordinator is not mounted
+      if (!coordinatorRef.current) {
+        schedulePreviewReload();
+      }
     } catch {
       setAutoSaveStatus("unsaved");
     }
 
     // Best-effort: keep IntelliSense hints up-to-date for common Laravel files.
     try {
+      if (selectedPath === "/workspace/composer.json" || selectedPath === "/workspace/.env") {
+        refreshProjectName(api).catch(() => {});
+      }
       if (selectedPath === "/workspace/routes/web.php") {
         laravelIndexRef.current = { ...laravelIndexRef.current, routeNames: extractRouteNames(text) };
       } else if (selectedPath === "/workspace/.env") {
@@ -555,12 +1042,24 @@ export function App() {
     }
   }
 
-  async function handleBuildAssets() {
-    if (!api) return;
-    if (buildState === "building" || buildState === "installing") return;
+  async function executeBuild(options?: { isAuto?: boolean }): Promise<boolean> {
+    if (!api) return false;
+    if (isBuildingRef.current || buildState === "building" || buildState === "installing") {
+      return false;
+    }
 
+    isBuildingRef.current = true;
     setBuildError(null);
     setBuildState("building");
+
+    const isAuto = Boolean(options?.isAuto);
+    const prefix = isAuto ? "[AutoBuild]" : "[Build]";
+
+    const emitLog = (chunk: string) => {
+      window.dispatchEvent(new CustomEvent("lp:node-output", { detail: { chunk } }));
+    };
+
+    emitLog(`\r\n${prefix} Starting frontend asset build (Vite)...\r\n`);
 
     try {
       if (dirty) {
@@ -570,31 +1069,44 @@ export function App() {
       // Check if node_modules exists to indicate installing state
       const fs = nodeRuntime.isReady() ? nodeRuntime.getFs() : null;
       const hasModules = fs ? await fs.exists("/project/node_modules").catch(() => false) : false;
-      if (!hasModules) {
+      if (!hasModules && !isAuto) {
         setBuildState("installing");
       }
 
       const syncService = new ProjectSyncService(api, nodeRuntime);
       const result = await syncService.build({
-        onOutput: (chunk) => {
-          window.dispatchEvent(new CustomEvent("lp:node-output", { detail: { chunk } }));
-        },
+        skipInstall: isAuto,
+        onOutput: emitLog,
       });
 
       if (result.success) {
         setBuildState("completed");
-        schedulePreviewReload();
-        setTimeout(() => setBuildState("ready"), 3500);
+        setAssetsStale(false);
+        emitLog(`${prefix} Frontend build completed successfully. Refreshing preview...\r\n`);
+        reloadPreviewNow();
+        setTimeout(() => setBuildState("ready"), 3000);
+        return true;
       } else {
         setBuildState("failed");
         setBuildError(result.error || "Build failed");
+        emitLog(`${prefix} Frontend build failed: ${result.error || "Unknown error"}\r\n`);
         setTimeout(() => setBuildState("ready"), 6000);
+        return false;
       }
     } catch (err: any) {
       setBuildState("failed");
-      setBuildError(err?.message || String(err));
+      const msg = err?.message || String(err);
+      setBuildError(msg);
+      emitLog(`${prefix} Build error: ${msg}\r\n`);
       setTimeout(() => setBuildState("ready"), 6000);
+      return false;
+    } finally {
+      isBuildingRef.current = false;
     }
+  }
+
+  async function handleBuildAssets() {
+    await executeBuild({ isAuto: false });
   }
 
   useEffect(() => {
@@ -623,7 +1135,7 @@ export function App() {
   async function exportCleanZip() {
     if (!api) return;
     try {
-      const buf = await api.exportZip({ includeVendor: false });
+      const buf = await api.exportZip({ includeVendor: false, includeSensitive: false });
       const blob = new Blob([buf], { type: "application/zip" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -633,12 +1145,16 @@ export function App() {
       URL.revokeObjectURL(url);
     } catch (e) {
       alert("Failed to export clean ZIP: " + (e instanceof Error ? e.message : String(e)));
+      throw e;
     }
   }
 
-  async function openFile(path: string) {
+  async function openFile(path: string, options?: { lineNumber?: number; column?: number }) {
     if (!api) return;
-    if (view === "preview") setView("split");
+    if (view === "preview") {
+      setView(lastEditorViewRef.current || "split");
+      setFilesOpen(true);
+    }
     // If we have a buffer for it, use it immediately (no async flicker).
     const cached = fileBuffers[path];
     if (cached) {
@@ -647,9 +1163,20 @@ export function App() {
       setSelectedPath(path);
       setText(cached.text);
       setDirty(cached.dirty);
-      return;
+    } else {
+      await loadFile(api, path);
     }
-    await loadFile(api, path);
+
+    if (options?.lineNumber) {
+      window.setTimeout(() => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        const col = options.column || 1;
+        editor.setPosition({ lineNumber: options.lineNumber, column: col });
+        editor.revealPositionInCenter({ lineNumber: options.lineNumber, column: col });
+        editor.focus();
+      }, 50);
+    }
   }
 
   function jumpToMatch(match: SearchMatch) {
@@ -740,6 +1267,7 @@ export function App() {
     if (!confirm(msg)) return;
     await api.reset();
     nodeRuntime.cleanProject().catch(() => {});
+    await refreshProjectName(api);
     const s = await api.getStatus();
     setStatus(s);
     const p = await api.getPreviewUrl();
@@ -773,21 +1301,30 @@ export function App() {
       setExplorerKey((k) => k + 1);
       setSearchResults(null);
       await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      refreshChanges().catch(() => {});
     } finally {
       setInstallBusy(false);
     }
   }
 
-  async function exportZip() {
+  async function exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }) {
     if (!api) return;
-    const buffer = await api.exportZip();
-    const blob = new Blob([buffer], { type: "application/zip" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "laravel-playground-workspace.zip";
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const buffer = await api.exportZip(options);
+      const blob = new Blob([buffer], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const isClean = options?.includeVendor === false;
+      a.download = isClean
+        ? `laravel-playground-clean-${new Date().toISOString().slice(0, 10)}.zip`
+        : `laravel-playground-workspace-${new Date().toISOString().slice(0, 10)}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      alert("Failed to export ZIP: " + (e instanceof Error ? e.message : String(e)));
+      throw e;
+    }
   }
 
   async function importZip(file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) {
@@ -798,19 +1335,43 @@ export function App() {
       const buffer = await file.arrayBuffer();
       await api.importZip(buffer, { mode: options.mode, persistVendor: options.persistVendor });
 
-      setStatus(await api.getStatus());
+      await refreshProjectName(api);
+      const newStatus = await api.getStatus();
+      setStatus(newStatus);
       setPreviewPath("/");
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
       schedulePreviewReload();
 
+      // Check whether Composer dependencies are missing after project import
+      let hasComposerFile = false;
+      try {
+        await api.readText("/workspace/composer.lock");
+        hasComposerFile = true;
+      } catch {
+        try {
+          await api.readText("/workspace/composer.json");
+          hasComposerFile = true;
+        } catch {
+          // neither exists
+        }
+      }
+
+      if (hasComposerFile && !newStatus.installedLaravel) {
+        setMissingDepsBanner(true);
+      } else {
+        setMissingDepsBanner(false);
+      }
+
       if (options.mode === "replace") {
         setDirty(false);
         await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      refreshChanges().catch(() => {});
       } else {
         await loadFile(api, "/workspace/routes/web.php");
       }
+      refreshChanges().catch(() => {});
       setImportOpen(false);
     } catch (e) {
       setImportError(e instanceof Error ? e.message : String(e));
@@ -1330,13 +1891,16 @@ export function App() {
     }
   }
 
-  async function saveSnapshot(name: string) {
+  async function saveSnapshot(name?: string) {
     if (!api) return;
-    const n = name.trim();
+    const existingNames = snapshots.map((s) => s.name);
+    const n = name?.trim() || generateDefaultSnapshotName(existingNames);
     if (!n) return;
-    if (snapshots.some((s) => s.name === n)) {
-      if (!confirm(`Overwrite snapshot "${n}"?`)) return;
+
+    if (dirty) {
+      await saveFile();
     }
+
     setSnapshotsLoading(true);
     try {
       await api.saveSnapshot(n);
@@ -1347,41 +1911,228 @@ export function App() {
   }
 
   async function duplicateCurrent() {
-    if (!api) return;
-    if (dirty) await saveFile();
-    const list = await api.listSnapshots();
-    let baseName = "Playground Copy";
-    let candidate = baseName;
-    let counter = 1;
-    while (list.some((s) => s.name.toLowerCase() === candidate.toLowerCase())) {
-      counter++;
-      candidate = `${baseName} ${counter}`;
-    }
-    const name = window.prompt("Enter a name for the duplicated playground snapshot:", candidate);
-    if (!name || !name.trim()) return;
-    await saveSnapshot(name.trim());
-    setActiveFloatingPanel("playgrounds");
+    await handleDuplicateProject();
   }
 
-  async function restoreSnapshot(name: string) {
-    if (!api) return;
+  async function handleSwitchProject(targetId: string) {
+    if (!api || targetId === activeProjectId) return;
+    const targetProject = projectRecords.find((p) => p.id === targetId);
+    if (!targetProject) return;
+
     if (dirty) {
-      const ok = confirm("You have unsaved changes. Restoring a snapshot will discard them. Continue?");
-      if (!ok) return;
-    } else {
-      const ok = confirm(`Restore snapshot "${name}"? This will reset the workspace to that saved state.`);
-      if (!ok) return;
+      await saveFile();
     }
+
     setSnapshotsLoading(true);
     try {
+      // 1. Persist current active project state
+      const currentRecord = projectRecords.find((p) => p.id === activeProjectId);
+      if (currentRecord) {
+        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
+        await api.saveSnapshot(snapName);
+        currentRecord.snapshotName = snapName;
+        currentRecord.lastOpenedAt = Date.now();
+        saveProjectWorkspaceState(currentRecord.id, {
+          openFiles,
+          activeFile: selectedPath,
+          previewPath
+        });
+      }
+
+      // 2. Isolate/clean Node runtime
+      nodeRuntime.cleanProject().catch(() => {});
+
+      // 3. Load target project snapshot
+      const targetSnapName = targetProject.snapshotName || targetProject.id;
+      await api.loadSnapshot(targetSnapName);
+
+      // 4. Update tracking
+      targetProject.lastOpenedAt = Date.now();
+      setActiveProjectId(targetProject.id);
+      setActiveProjectIdState(targetProject.id);
+      saveProjectRecords(projectRecords);
+      setProjectName(targetProject.name);
+
+      // 5. Reload workspace UI and restore target project tabs & preview
+      setStatus(await api.getStatus());
+      const targetWs = getProjectWorkspaceState(targetProject.id);
+      const targetFile = targetWs?.activeFile || "/workspace/routes/web.php";
+      if (targetWs?.openFiles && targetWs.openFiles.length > 0) {
+        setOpenFiles(targetWs.openFiles);
+      } else {
+        setOpenFiles([targetFile]);
+      }
+      if (targetWs?.previewPath) {
+        setPreviewPath(targetWs.previewPath);
+      } else {
+        setPreviewPath("/");
+      }
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      setIframeKey((k) => k + 1);
+      await loadFile(api, targetFile, { discardCurrentBuffer: true });
+      refreshChanges().catch(() => {});
+    } catch (err) {
+      console.error("Failed to switch project:", err);
+      alert(err instanceof Error ? err.message : "Failed to switch project.");
+    } finally {
+      setSnapshotsLoading(false);
+    }
+  }
+
+  function handleRenameProject(newName: string) {
+    if (!activeProjectId) return;
+    try {
+      const { updatedRecords, updatedProject } = renameProject(projectRecords, activeProjectId, newName);
+      setProjectRecords(updatedRecords);
+      setProjectName(updatedProject.name);
+    } catch (err) {
+      console.error("Failed to rename project:", err);
+      alert(err instanceof Error ? err.message : "Failed to rename project.");
+    }
+  }
+
+  async function handleDuplicateProject() {
+    if (!api) return;
+    if (dirty) await saveFile();
+
+    setIsDuplicatingProject(true);
+    try {
+      const existingNames = projectRecords.map((p) => p.name);
+      const copyName = generateDuplicateName(projectName, existingNames);
+      const snapKey = "snap-" + Date.now();
+
+      await api.saveSnapshot(snapKey);
+
+      const currentRecords = loadProjectRecords();
+      const newRecord: ProjectRecord = {
+        id: snapKey,
+        name: copyName,
+        snapshotName: snapKey,
+        lastOpenedAt: Date.now(),
+        createdAt: Date.now()
+      };
+      const updated = [newRecord, ...currentRecords];
+      saveProjectRecords(updated);
+      setProjectRecords(updated);
+      await refreshSnapshots();
+
+      const wantSwitch = window.confirm(`Project duplicated as "${copyName}". Switch to this project now?`);
+      if (wantSwitch) {
+        await handleSwitchProject(newRecord.id);
+      }
+    } catch (err) {
+      console.error("Failed to duplicate project:", err);
+      alert(err instanceof Error ? err.message : "Failed to duplicate project.");
+    } finally {
+      setIsDuplicatingProject(false);
+    }
+  }
+
+  async function handleConfirmDeleteProject() {
+    if (!api) return;
+    setIsDeletingProject(true);
+    try {
+      const currentRecord = projectRecords.find((p) => p.id === activeProjectId);
+      const snapNameToDelete = currentRecord?.snapshotName || activeProjectId;
+
+      if (snapNameToDelete) {
+        try {
+          await api.deleteSnapshot(snapNameToDelete);
+        } catch {
+          // ignore
+        }
+      }
+
+      const remaining = removeProjectRecord(projectRecords, activeProjectId || "");
+      setProjectRecords(remaining);
+
+      if (remaining.length > 0) {
+        const nextProject = [...remaining].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+        setActiveProjectId(nextProject.id);
+        setActiveProjectIdState(nextProject.id);
+        setProjectName(nextProject.name);
+
+        const targetSnap = nextProject.snapshotName || nextProject.id;
+        await api.loadSnapshot(targetSnap);
+        nodeRuntime.cleanProject().catch(() => {});
+        setStatus(await api.getStatus());
+        setPreviewPath("/");
+        setFilesIndex(null);
+        setSearchResults(null);
+        setExplorerKey((k) => k + 1);
+        setIframeKey((k) => k + 1);
+        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      refreshChanges().catch(() => {});
+      } else {
+        await api.reset();
+        nodeRuntime.cleanProject().catch(() => {});
+        const defaultName = "Untitled Project";
+        setProjectName(defaultName);
+        const { projects, activeProject } = syncProjectsWithSnapshots([], [], defaultName);
+        setProjectRecords(projects);
+        setActiveProjectId(activeProject.id);
+        setActiveProjectIdState(activeProject.id);
+        setStatus(await api.getStatus());
+        setPreviewPath("/");
+        setFilesIndex(null);
+        setSearchResults(null);
+        setExplorerKey((k) => k + 1);
+        setIframeKey((k) => k + 1);
+        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      refreshChanges().catch(() => {});
+      }
+
+      await refreshSnapshots();
+      setDeleteModalOpen(false);
+    } catch (err) {
+      console.error("Failed to delete project:", err);
+      alert(err instanceof Error ? err.message : "Failed to delete project.");
+    } finally {
+      setIsDeletingProject(false);
+    }
+  }
+
+  async function restoreSnapshot(name: string, backupCurrent: boolean = false) {
+    if (!api) return;
+    setSnapshotsLoading(true);
+    try {
+      // 1. If backup requested, save current state before restoring
+      if (backupCurrent) {
+        if (dirty) await saveFile();
+        const existingNames = snapshots.map((s) => s.name);
+        const backupName = generateDefaultSnapshotName(existingNames);
+        await api.saveSnapshot(backupName);
+        setSnapshots(await api.listSnapshots());
+      } else if (dirty) {
+        setDirty(false);
+      }
+
+      // 2. Clear any pending node runtime state
+      nodeRuntime.cleanProject().catch(() => {});
+
+      // 3. Load snapshot
       await api.loadSnapshot(name);
+
+      // 4. Reload workspace UI & filesystem
+      await refreshProjectName(api);
       setStatus(await api.getStatus());
       setPreviewPath("/");
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
       setIframeKey((k) => k + 1);
+      setDirty(false);
+
+      // 5. Reload active editor tab
       await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+
+      // 6. Recalculate tracked changes against existing baseline
+      refreshChanges().catch(() => {});
+
+      // 7. Refresh snapshots list
+      setSnapshots(await api.listSnapshots());
     } finally {
       setSnapshotsLoading(false);
     }
@@ -1389,7 +2140,6 @@ export function App() {
 
   async function deleteSnapshot(name: string) {
     if (!api) return;
-    if (!confirm(`Delete snapshot "${name}"?`)) return;
     setSnapshotsLoading(true);
     try {
       await api.deleteSnapshot(name);
@@ -1399,47 +2149,93 @@ export function App() {
     }
   }
 
-  async function refreshChanges() {
+  async function renameSnapshot(oldName: string, newName: string) {
     if (!api) return;
-    setChangesError(null);
-    setChangesLoading(true);
+    setSnapshotsLoading(true);
     try {
-      setChanges(await api.getChanges());
-    } catch (e) {
-      setChangesError(e instanceof Error ? e.message : String(e));
-      setChanges(null);
+      await api.renameSnapshot(oldName, newName);
+      // Update any matching project record
+      const rec = projectRecords.find((p) => p.snapshotName === oldName);
+      if (rec) {
+        rec.snapshotName = newName;
+        saveProjectRecords(projectRecords);
+      }
+      setSnapshots(await api.listSnapshots());
     } finally {
-      setChangesLoading(false);
+      setSnapshotsLoading(false);
     }
   }
 
-  async function setBaselineNow() {
+  async function downloadSnapshot(name: string) {
     if (!api) return;
+    const buf = await api.exportSnapshot(name);
+    const blob = new Blob([buf], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const safeName = name.replace(/[^a-zA-Z0-9_\-\. ]/g, "_").trim() || "snapshot";
+    a.download = `${safeName}.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function refreshChanges() {
+    if (!api) return;
+    const reqId = ++changesRequestIdRef.current;
     setChangesError(null);
-    setChangesBusy(true);
+    setChangesLoading(true);
     try {
-      await api.setBaseline();
-      setChanges(await api.getChanges());
+      const res = await api.getChanges();
+      if (reqId === changesRequestIdRef.current) {
+        setChanges(res);
+      }
     } catch (e) {
-      setChangesError(e instanceof Error ? e.message : String(e));
+      if (reqId === changesRequestIdRef.current) {
+        setChangesError(e instanceof Error ? e.message : String(e));
+        setChanges(null);
+      }
     } finally {
-      setChangesBusy(false);
+      if (reqId === changesRequestIdRef.current) {
+        setChangesLoading(false);
+      }
     }
   }
 
   async function revertPathsNow(paths: string[]) {
     if (!api) return;
+    if (autoSaveStatus === "saving") return;
+    const eligiblePaths = paths.filter((p) => !isExcludedFromTracking(p));
+    if (eligiblePaths.length === 0) return;
     setChangesError(null);
     setChangesBusy(true);
     try {
-      await api.revertPaths(paths);
+      if (eligiblePaths.length > 1) {
+        try {
+          const snapName = `Pre-revert (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`;
+          await api.saveSnapshot(snapName);
+          setSnapshots(await api.listSnapshots());
+        } catch {
+          // ignore backup snapshot failure
+        }
+      }
+
+      await api.revertPaths(eligiblePaths);
+
+      setFileBuffers((prev) => {
+        const next = { ...prev };
+        for (const p of eligiblePaths) {
+          if (next[p]) next[p] = { ...next[p], dirty: false };
+        }
+        return next;
+      });
+
       setExplorerKey((k) => k + 1);
       setFilesIndex(null);
       schedulePreviewReload();
-      setChanges(await api.getChanges());
-      // If the currently open file was reverted/deleted, refresh its contents.
-      if (paths.includes(selectedPath) || paths.some((p) => selectedPath.startsWith(p + "/"))) {
-        await loadFile(api, selectedPath).catch(() => {});
+      await refreshChanges();
+
+      if (eligiblePaths.includes(selectedPath) || eligiblePaths.some((p) => selectedPath.startsWith(p + "/"))) {
+        await loadFile(api, selectedPath, { discardCurrentBuffer: true }).catch(() => {});
       }
     } catch (e) {
       setChangesError(e instanceof Error ? e.message : String(e));
@@ -1448,31 +2244,24 @@ export function App() {
     }
   }
 
-  async function viewDiff(path: string) {
-    if (!api) return;
-    setDiffError(null);
-    setDiffNote(undefined);
-    setDiffPath(path);
-    setDiffBaseline(null);
-    setDiffCurrent(null);
-    setDiffOpen(true);
-    setDiffLoading(true);
-    try {
-      const res = await api.getDiffTexts(path);
-      setDiffBaseline(res.baseline);
-      setDiffCurrent(res.current);
-      setDiffNote(res.note);
-    } catch (e) {
-      setDiffError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setDiffLoading(false);
-    }
-  }
-
   useEffect(() => {
-    bootstrap().catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!api) return;
+    refreshChanges().catch(() => {});
+
+    let timer: any = null;
+    const unsub = fileChangeNotifier.subscribe((change) => {
+      if (change.path && isExcludedFromTracking(change.path)) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        refreshChanges().catch(() => {});
+      }, 350);
+    });
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsub();
+    };
+  }, [api, activeProjectId]);
 
   useEffect(() => {
     const onActive = (e: Event) => {
@@ -1491,10 +2280,15 @@ export function App() {
         const errorText =
           typeof detail.data?.error === "string" && detail.data.error ? `${detail.message}: ${detail.data.error}` : String(detail.message);
         setBootError((prev) => prev ?? errorText);
+        setInitError((prev) => prev ?? errorText);
       }
       setLogs((prev) => {
         const next = [...prev, detail];
         return next.length > 300 ? next.slice(next.length - 300) : next;
+      });
+      setInitLogs((prev) => {
+        const next = [...prev, detail];
+        return next.length > 200 ? next.slice(next.length - 200) : next;
       });
     };
     window.addEventListener("lp:log", onLog as any);
@@ -1634,6 +2428,111 @@ export function App() {
     };
   }, [api, filesIndex, status?.installedLaravel]);
 
+  useEffect(() => {
+    const pId = activeProjectId || "default";
+    setAutoRefreshEnabled(getProjectAutoRefresh(pId));
+    setAutoBuildEnabled(getProjectAutoBuild(pId));
+    setAssetsStale(false);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (!api) return;
+
+    const coordinator = new AutoRefreshCoordinator({
+      projectId: activeProjectId || "default",
+      autoRefreshEnabled,
+      autoBuildEnabled,
+      onRefresh: () => {
+        reloadPreviewNow();
+      },
+      onBuild: async () => {
+        return await executeBuild({ isAuto: true });
+      },
+      onStaleAssetsChanged: (stale) => {
+        setAssetsStale(stale);
+      },
+      isUserInteracting,
+      interactionMaxWaitMs: 8000,
+    });
+
+    coordinatorRef.current = coordinator;
+
+    return () => {
+      coordinator.destroy();
+      coordinatorRef.current = null;
+    };
+  }, [api, activeProjectId, autoRefreshEnabled, autoBuildEnabled]);
+
+  function handleToggleAutoRefresh(enabled: boolean) {
+    setAutoRefreshEnabled(enabled);
+    setProjectAutoRefresh(activeProjectId || "default", enabled);
+    if (coordinatorRef.current) {
+      coordinatorRef.current.updateOptions({ autoRefreshEnabled: enabled });
+    }
+  }
+
+  function handleToggleAutoBuild(enabled: boolean) {
+    setAutoBuildEnabled(enabled);
+    setProjectAutoBuild(activeProjectId || "default", enabled);
+    if (coordinatorRef.current) {
+      coordinatorRef.current.updateOptions({ autoBuildEnabled: enabled });
+    }
+  }
+
+  async function handleUpgradeFramework(newLaravelVersion: string, newPhpVersion: string) {
+    if (!api) return;
+    try {
+      // 1. Take safety snapshot
+      const snapName = `pre-upgrade-${newLaravelVersion.replace(/[^a-zA-Z0-9]/g, "")}-${Date.now()}`;
+      try {
+        await api.saveSnapshot(snapName);
+      } catch (e) {
+        console.warn("Safety snapshot failed:", e);
+      }
+
+      // 2. Update composer.json in workspace
+      try {
+        const composerText = await api.readText("/workspace/composer.json");
+        const composer = JSON.parse(composerText);
+        if (composer && typeof composer === "object") {
+          composer.require = composer.require || {};
+          composer.require["laravel/framework"] = newLaravelVersion === "13.x" ? "^13.0" : "^12.0";
+          if (newLaravelVersion === "13.x") {
+            composer.require["php"] = "^8.3";
+          }
+          await api.writeText("/workspace/composer.json", JSON.stringify(composer, null, 4));
+        }
+      } catch (err) {
+        console.warn("Could not rewrite composer.json:", err);
+      }
+
+      // 3. Update project record environment
+      if (activeProjectId) {
+        const records = loadProjectRecords();
+        const updated = records.map((p) => {
+          if (p.id === activeProjectId) {
+            return {
+              ...p,
+              environment: {
+                laravelVersion: newLaravelVersion,
+                phpVersion: newPhpVersion,
+                database: (p.environment?.database || "sqlite") as "sqlite"
+              }
+            };
+          }
+          return p;
+        });
+        setProjectRecords(updated);
+        saveProjectRecords(updated);
+      }
+
+      // 4. Reload preview
+      schedulePreviewReload();
+    } catch (err) {
+      console.error("Upgrade framework failed:", err);
+    }
+  }
+
   function extractViewNames(paths: string[]): string[] {
     const out: string[] = [];
     for (const p of paths) {
@@ -1733,26 +2632,29 @@ export function App() {
         setActiveFloatingPanel(null);
         return;
       }
-      // VSCode-like Quick Open (Ctrl/⌘ + P).
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+      // Global Quick Search (Ctrl/⌘ + K or Ctrl/⌘ + P for files, Ctrl/⌘ + Shift + F for code)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "p")) {
         e.preventDefault();
-        setQuickOpenOpen(true);
-        setQuickOpenQuery("");
-        setQuickOpenSelected(0);
+        setQuickSearchMode("files");
+        setQuickSearchOpen(true);
         return;
       }
-      // VSCode-like Search in Files (Ctrl/⌘ + Shift + F).
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setSearchOpen(true);
-        setSearchQuery("");
-        setSearchSelected(0);
-        setSearchResults(null);
+        setQuickSearchMode("code");
+        setQuickSearchOpen(true);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         if (dirty) saveFile().catch(() => {});
+        return;
+      }
+      // Keyboard shortcuts modal (Ctrl/⌘ + /)
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+        e.preventDefault();
+        setKeyboardShortcutsOpen((o) => !o);
+        return;
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1865,137 +2767,128 @@ export function App() {
     syncPreviewOutboundAllowlist(remoteToolingConfig);
   }, [remoteToolingConfig, swControlled]);
 
-  const bootPhase = status?.boot?.phase ?? (status?.ready ? "ready" : "");
-  const bootMessage = status?.boot?.message ?? (!status ? "Booting…" : status.ready ? "Ready" : "Booting…");
-  const bootProgress = status?.boot?.progress ?? null;
-  const showBootScreen = !bootError && (!status || !status.ready || (bootPhase && bootPhase !== "ready"));
-  const showInstallScreen = !bootError && !!status && status.ready && !status.installedLaravel;
-
-  if (bootError) {
+  if (appScreen === "welcome") {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-bg text-slate-900">
-        <div className="w-full max-w-[680px] rounded-lg border border-border bg-panel p-5 shadow-xl">
-          <div className="text-sm font-semibold">
-            <span className="text-brand">Laravel</span> Playground
-          </div>
-          <div className="mt-3 text-xs text-muted">Runtime error</div>
-          <pre className="mono mt-2 max-h-[50vh] overflow-auto rounded-md border border-border bg-black/5 p-3 text-xs leading-5 text-slate-800">
-            {bootError}
-          </pre>
-          <div className="mt-4 flex items-center gap-2">
-            <button
-              className="rounded-md border border-border bg-black/5 px-3 py-2 text-xs hover:border-slate-300"
-              onClick={() => window.location.reload()}
-            >
-              Reload
-            </button>
-            <button
-              className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 hover:border-red-500/50"
-              onClick={() => clearPlaygroundData()}
-              title="Deletes IndexedDB state, CacheStorage, and unregisters the Service Worker"
-            >
-              Clear Data
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
+      <>
+        <WelcomeScreen
+          savedProjects={projectRecords}
+          recentProjects={recentProjects}
+          lastProject={lastProject}
+          onNewProject={(name, env) => {
+            startInitialization("new", undefined, env, name);
+          }}
+          onImportZip={(opts, file) => {
+            startInitialization("import", undefined, opts, undefined, file);
+          }}
+          onOpenProject={(id) => {
+            const target = projectRecords.find((p) => p.id === id);
+            startInitialization("continue", target);
+          }}
+          onContinueLast={() => {
+            startInitialization("continue", lastProject);
+          }}
+          onRenameProject={(id, newName) => {
+            try {
+              const { updatedRecords } = renameProject(projectRecords, id, newName);
+              setProjectRecords(updatedRecords);
+              if (activeProjectId === id) {
+                setProjectName(newName);
+              }
+            } catch (err) {
+              alert(err instanceof Error ? err.message : "Failed to rename project.");
+            }
+          }}
+          onDuplicateProject={async (id) => {
+            const target = projectRecords.find((p) => p.id === id);
+            if (!target) return;
+            try {
+              const existingNames = projectRecords.map((p) => p.name);
+              const copyName = generateDuplicateName(target.name, existingNames);
+              const snapKey = "snap-" + Date.now();
+              const newRecord: ProjectRecord = {
+                id: snapKey,
+                name: copyName,
+                snapshotName: target.snapshotName ? snapKey : undefined,
+                lastOpenedAt: Date.now(),
+                createdAt: Date.now(),
+                environment: target.environment
+              };
+              const updated = [newRecord, ...projectRecords];
+              saveProjectRecords(updated);
+              setProjectRecords(updated);
+            } catch (err) {
+              alert(err instanceof Error ? err.message : "Failed to duplicate project.");
+            }
+          }}
+          onDeleteProject={async (id) => {
+            const target = projectRecords.find((p) => p.id === id);
+            if (target?.snapshotName && api) {
+              try {
+                await api.deleteSnapshot(target.snapshotName);
+              } catch {}
+            }
+            const remaining = removeProjectRecord(projectRecords, id);
+            setProjectRecords(remaining);
+          }}
+        />
 
-  if (showBootScreen) {
-    const pct = typeof bootProgress === "number" ? Math.round(bootProgress * 100) : null;
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-bg text-slate-900">
-        <div className="w-full max-w-[520px] px-5">
-          <div className="text-center text-sm font-semibold">
-            <span className="text-brand">Laravel</span> Playground
-          </div>
-          <div className="mt-3 text-center text-xs text-muted">{bootVisible ? bootMessage : "Booting…"}</div>
-          <div className="mt-5 h-1 w-full overflow-hidden rounded-full bg-black/10">
-            <div className="h-1 bg-brand" style={{ width: pct !== null ? `${Math.max(2, Math.min(100, pct))}%` : "35%" }} />
-          </div>
-          <div className="mt-3 flex items-center justify-center gap-2 text-[11px] text-muted">
-            <span>Preparing base image and workspace…</span>
-            {pct !== null ? <span>{pct}%</span> : <span>…</span>}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (showInstallScreen) {
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-bg text-slate-900">
-        <div className="w-full max-w-[640px] rounded-lg border border-border bg-panel p-5 shadow-xl">
-          <div className="text-sm font-semibold">
-            <span className="text-brand">Laravel</span> Playground
-          </div>
-          {status?.rootfsZipAvailable ? (
-            <>
-              <div className="mt-2 text-xs text-muted">Base image is available. Install it to start Laravel.</div>
-              <div className="mt-4 flex items-center gap-2">
-                <button
-                  className="rounded-md border border-brand/60 bg-brand px-3 py-2 text-xs text-white hover:bg-brand/90 disabled:opacity-50"
-                  onClick={() => installBaseImage().catch(() => {})}
-                  disabled={installBusy}
-                >
-                  {installBusy ? "Installing…" : "Install"}
-                </button>
-                <button
-                  className="rounded-md border border-border bg-black/5 px-3 py-2 text-xs hover:border-slate-300 disabled:opacity-50"
-                  onClick={() => setImportOpen(true)}
-                  disabled={installBusy}
-                  title="Import a locally built Laravel ZIP (including vendor/) instead of installing the base image"
-                >
-                  Import ZIP
-                </button>
-                <button
-                  className="rounded-md border border-border bg-black/5 px-3 py-2 text-xs hover:border-slate-300"
-                  onClick={() => window.location.reload()}
-                  disabled={installBusy}
-                >
-                  Reload
-                </button>
-              </div>
-              <div className="mt-3 text-[11px] text-muted">This resets filesystem + DB. After install, the full editor UI loads.</div>
-            </>
-          ) : (
-            <>
-              <div className="mt-2 text-xs text-muted">Base image is missing. Build `rootfs.zip` and reload.</div>
-              <div className="mono mt-3 rounded-md border border-border bg-black/5 px-3 py-2 text-xs">corepack pnpm base-image</div>
-              <div className="mt-4 flex items-center gap-2">
-                <button
-                  className="rounded-md border border-border bg-black/5 px-3 py-2 text-xs hover:border-slate-300"
-                  onClick={() => window.location.reload()}
-                >
-                  Reload
-                </button>
-                <button
-                  className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 hover:border-red-500/50"
-                  onClick={() => clearPlaygroundData()}
-                >
-                  Clear Data
-                </button>
-              </div>
-            </>
-          )}
-        </div>
         <ImportZipModal
           open={importOpen}
+          initialFile={importInitialFile}
           busy={importBusy}
           error={importError}
+          api={api}
+          nodeRuntime={nodeRuntime}
           onClose={() => {
             if (importBusy) return;
             setImportOpen(false);
+            setImportInitialFile(null);
           }}
           onImport={(file, options) => importZip(file, options).catch(() => {})}
+          onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
+          onSetupComplete={() => {
+            if (!api) return;
+            api.getStatus().then((newStatus) => {
+              setStatus(newStatus);
+              setPreviewPath("/");
+              setFilesIndex(null);
+              setSearchResults(null);
+              setExplorerKey((k) => k + 1);
+              schedulePreviewReload();
+              setMissingDepsBanner(false);
+              setImportOpen(false);
+              setImportInitialFile(null);
+              setAppScreen("workspace");
+              loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true }).catch(() => {});
+            }).catch(() => {});
+          }}
         />
-      </div>
+      </>
+    );
+  }
+
+  if (appScreen === "initializing") {
+    return (
+      <WorkspaceInitScreen
+        projectName={initProjectName}
+        actionType={initActionType}
+        bootStatus={status?.boot ?? (status?.ready ? { phase: "ready", message: "Ready", progress: 1 } : null)}
+        logs={initLogs}
+        error={initError || bootError}
+        onRetry={() => {
+          startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
+        }}
+        onBackToWelcome={() => {
+          setAppScreen("welcome");
+          setInitError(null);
+        }}
+      />
     );
   }
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans select-none">
+    <>
+      <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans select-none">
       {/* Accessible heading for smoke test and screen readers */}
       <h1 className="sr-only">Laravel Playground</h1>
 
@@ -2016,8 +2909,116 @@ export function App() {
         </div>
       ) : null}
 
+      {/* Missing Composer Dependencies Banner */}
+      {missingDepsBanner ? (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center justify-between gap-4 rounded-2xl border border-amber-300 bg-amber-50/95 px-5 py-3 text-xs text-amber-950 shadow-2xl backdrop-blur-md animate-in fade-in slide-in-from-top-4 duration-200 ring-1 ring-black/5 max-w-[90vw] w-[620px]">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 border border-amber-200">
+              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+              </svg>
+            </div>
+            <div>
+              <p className="font-bold text-slate-900 text-xs">Project imported</p>
+              <p className="text-slate-600 text-[11px] mt-0.5">Composer dependencies are not installed.</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              className="rounded-xl bg-[#ff2d20] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#e02619] transition active:scale-[0.98]"
+              onClick={() => {
+                setMissingDepsBanner(false);
+                setTerminalInitialCommand("composer install");
+                setActiveFloatingPanel("terminal");
+              }}
+            >
+              Install Dependencies
+            </button>
+            <button
+              type="button"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
+              onClick={() => setMissingDepsBanner(false)}
+            >
+              Not Now
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Main Full-Width Header (hidden in preview mode for a clean, distraction-free preview) */}
+      {view !== "preview" ? (
+        <Header
+          projectName={projectName}
+          filesOpen={filesOpen}
+          onToggleSidebar={() => setFilesOpen((open) => !open)}
+          onOpenSearch={(mode = "files") => {
+            setQuickSearchMode(mode);
+            setQuickSearchOpen(true);
+          }}
+          recentProjects={recentProjects}
+          isDuplicating={isDuplicatingProject}
+          onSwitchProject={(id) => handleSwitchProject(id).catch(() => {})}
+          onOpenSnapshots={() => {
+            setSnapshotsOpen(true);
+            refreshSnapshots().catch(() => {});
+          }}
+          onRenameProject={() => setRenameModalOpen(true)}
+          onDuplicateProject={() => handleDuplicateProject().catch(() => {})}
+          onDeleteProject={() => setDeleteModalOpen(true)}
+          onOpenWelcome={() => setAppScreen("welcome")}
+          onNewProject={() => setCreateNewProjectModalOpen(true)}
+          onReset={() => reset().catch(() => {})}
+          onOpenImport={() => {
+            setImportError(null);
+            setImportOpen(true);
+          }}
+          onOpenExport={() => setExportOpen(true)}
+          onOpenSettings={() => setSiteSettingsOpen(true)}
+          saveStatus={autoSaveStatus === "saving" ? "saving" : dirty ? "unsaved" : "saved"}
+          dirty={dirty}
+          onSave={() => {
+            if (dirty) saveFile().catch(() => {});
+          }}
+          changesCount={
+            changes
+              ? (changes.added?.length ?? 0) + (changes.modified?.length ?? 0) + (changes.deleted?.length ?? 0)
+              : 0
+          }
+          onOpenChanges={() => {
+            setChangesOpen(true);
+            refreshChanges().catch(() => {});
+          }}
+          buildState={buildState}
+          buildError={buildError}
+          assetsStale={assetsStale}
+          onBuildAssets={() => handleBuildAssets().catch(() => {})}
+          autoRefresh={autoRefreshEnabled}
+          autoBuild={autoBuildEnabled}
+          onToggleAutoRefresh={() => handleToggleAutoRefresh(!autoRefreshEnabled)}
+          onToggleAutoBuild={() => handleToggleAutoBuild(!autoBuildEnabled)}
+          onOpenKeyboardShortcuts={() => setKeyboardShortcutsOpen(true)}
+          onOpenPackages={() => {
+            setActiveFloatingPanel("packages");
+            setComposerPackagesError(null);
+            setComposerPackagesNotice(null);
+            setComposerPreflight(null);
+            refreshComposerPackages().catch(() => {});
+          }}
+          onOpenTerminal={() => {
+            setActiveFloatingPanel("terminal");
+          }}
+          onOpenDatabase={() => {
+            setActiveFloatingPanel("database");
+          }}
+          onOpenLogs={() => {
+            setActiveFloatingPanel("logs");
+          }}
+        />
+      ) : null}
+
       {/* Background Preview & Workspace Area */}
-      <div className="absolute inset-0 flex h-full w-full">
+      <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
         {/* Backdrop for preview mode files drawer */}
         {filesOpen && view === "preview" ? (
           <div
@@ -2031,15 +3032,18 @@ export function App() {
           <div
             className={`${
               view === "preview"
-                ? "fixed inset-y-0 left-0 z-40 w-80 shadow-2xl animate-in slide-in-from-left duration-200"
-                : "w-72 shrink-0 border-r border-slate-200"
-            } bg-[#f8f9fa] text-slate-800 flex flex-col select-auto`}
+                ? "fixed top-0 bottom-0 left-0 z-40 w-80 shadow-2xl animate-in slide-in-from-left duration-200"
+                : "w-72 shrink-0 border-r border-[#E5E7EB]"
+            } bg-white text-[#171717] flex flex-col select-auto`}
           >
             {api ? (
               <FileExplorer
                 key={explorerKey}
                 api={api}
                 selectedPath={selectedPath}
+                projectId={activeProjectId || "default"}
+                projectName={projectName}
+                dirtyFiles={dirtyFiles}
                 onSelectFile={(p) => openFile(p).catch(() => {})}
                 onFsChanged={() => setFilesIndex(null)}
                 onRenamePath={(fromPath, toPath) => renameOpenFile(fromPath, toPath)}
@@ -2082,10 +3086,10 @@ export function App() {
         <div className="flex min-h-0 min-w-0 flex-1">
           {/* Code Editor (if view is "code" or "split") */}
           {view !== "preview" ? (
-            <div className={`flex min-h-0 min-w-0 flex-col select-auto ${view === "split" ? "w-1/2 border-r border-slate-200" : "flex-1"}`}>
-              {/* Tabs bar - Light theme with top red accent on active tab, h-9 height */}
-              <div className="flex h-9 shrink-0 items-stretch justify-between border-b border-slate-200 bg-[#f1f3f5] text-slate-700 select-none">
-                <div className="flex min-w-0 flex-1 items-stretch overflow-x-auto no-scrollbar">
+            <div className={`flex min-h-0 min-w-0 flex-col select-auto ${view === "split" ? "w-1/2 border-r border-[#E5E7EB]" : "flex-1"}`}>
+              {/* Tabs bar - Neutral gray theme with top red accent on active tab, h-10 height */}
+              <div className="flex h-10 shrink-0 items-stretch justify-between border-b border-[#E5E7EB] bg-[#ECEEF1] text-[#171717] select-none">
+                <div className="flex min-w-0 flex-1 items-stretch overflow-x-auto no-scrollbar -mb-px">
                   {openFiles.map((p) => {
                     const name = p.split("/").pop() ?? p;
                     const isActive = p === selectedPath;
@@ -2095,22 +3099,22 @@ export function App() {
                     return (
                       <div
                         key={p}
-                        className={`group relative flex h-full shrink-0 items-center gap-2 border-r border-slate-200 px-3.5 text-xs transition cursor-pointer ${
+                        className={`group relative flex h-full shrink-0 items-center gap-2 border-r border-[#E5E7EB] px-3.5 text-[13px] transition cursor-pointer ${
                           isActive
-                            ? "bg-white text-slate-900 font-medium shadow-2xs"
-                            : "bg-[#e9ecef] text-slate-600 hover:bg-[#dee2e6] hover:text-slate-900"
+                            ? "bg-white text-[#171717] font-medium border-b border-white z-10"
+                            : "bg-transparent text-[#71717A] font-normal hover:bg-[#E4E7EC] hover:text-[#171717] border-b border-[#E5E7EB]"
                         }`}
                         onClick={() => openFile(p).catch(() => {})}
                         title={p}
                       >
-                        {/* Red active accent indicator across top of tab */}
+                        {/* Red active accent indicator across top of tab (2px Laravel red) */}
                         {isActive ? (
-                          <div className="absolute top-0 left-0 right-0 h-[2px] bg-[#ff2d20]" />
+                          <div className="absolute top-0 left-0 right-0 h-[2px] bg-[#FF2D20]" />
                         ) : null}
 
-                        {/* File icon */}
+                        {/* File icon (14px) */}
                         <svg
-                          className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-slate-700" : "text-slate-400 group-hover:text-slate-600"}`}
+                          className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-[#171717]" : "text-[#71717A] group-hover:text-[#171717]"}`}
                           viewBox="0 0 24 24"
                           fill="none"
                           stroke="currentColor"
@@ -2126,17 +3130,17 @@ export function App() {
                           ) : null}
                         </svg>
 
-                        {/* File name */}
-                        <span className="truncate max-w-[170px]">{name}</span>
+                        {/* File name (truncates gracefully) */}
+                        <span className="truncate max-w-[170px] sm:max-w-[200px]">{name}</span>
 
                         {/* Dirty indicator */}
                         {isDirty ? (
                           <span className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" title="Unsaved changes" />
                         ) : null}
 
-                        {/* Close button */}
+                        {/* Close button (14px icon with subtle hover) */}
                         <button
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-800 transition shrink-0 opacity-70 group-hover:opacity-100"
+                          className="rounded p-0.5 text-[#71717A] hover:bg-slate-200/70 hover:text-[#171717] transition shrink-0 opacity-70 group-hover:opacity-100"
                           onClick={(e) => {
                             e.stopPropagation();
                             closeTab(p).catch(() => {});
@@ -2153,99 +3157,37 @@ export function App() {
                   })}
                 </div>
 
-                <div className="flex h-full items-center gap-2 px-3 border-l border-slate-200 bg-[#f1f3f5]">
-                  {loadingFile ? <span className="text-xs text-slate-500">loading…</span> : null}
-                  <button
-                    className="flex items-center gap-1.5 rounded-xl border border-slate-300/80 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:border-slate-400 transition shadow-2xs"
-                    title="View tracked changes and diffs against baseline"
-                    onClick={() => {
-                      setChangesOpen(true);
-                      refreshChanges().catch(() => {});
-                    }}
-                  >
-                    <svg className="h-3.5 w-3.5 text-slate-500" viewBox="0 0 24 24" fill="currentColor">
-                      <path fillRule="evenodd" d="M15.97 2.47a.75.75 0 0 1 1.06 0l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H7.5a.75.75 0 0 1 0-1.5h11.69l-3.22-3.22a.75.75 0 0 1 0-1.06Zm-7.94 9a.75.75 0 0 1 0 1.06l-3.22 3.22H16.5a.75.75 0 0 1 0 1.5H4.81l3.22 3.22a.75.75 0 1 1-1.06 1.06l-4.5-4.5a.75.75 0 0 1 0-1.06l4.5-4.5a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
-                    </svg>
-                    <span>Changes</span>
-                    {changes && ((changes.added?.length ?? 0) + (changes.modified?.length ?? 0) + (changes.deleted?.length ?? 0)) > 0 ? (
-                      <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-100 px-1 text-[10px] font-bold text-red-600">
-                        {(changes.added?.length ?? 0) + (changes.modified?.length ?? 0) + (changes.deleted?.length ?? 0)}
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    className={`rounded-xl border px-2.5 py-1 text-xs transition ${
-                      dirty
-                        ? "border-red-500/50 bg-[#ff2d20] text-white font-medium hover:bg-red-500 shadow-sm"
-                        : "border-slate-300 bg-white text-slate-600 hover:bg-slate-100 shadow-2xs"
-                    }`}
-                    onClick={() => saveFile().catch(() => {})}
-                    disabled={!dirty}
-                  >
-                    Save
-                  </button>
-                  <button
-                    className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-medium transition shadow-2xs ${
-                      buildState === "installing" || buildState === "building"
-                        ? "border-amber-400 bg-amber-50 text-amber-700 animate-pulse"
-                        : buildState === "completed"
-                        ? "border-emerald-500/50 bg-emerald-50 text-emerald-700"
-                        : buildState === "failed"
-                        ? "border-red-400 bg-red-50 text-red-600"
-                        : "border-slate-300/80 bg-white text-slate-700 hover:bg-slate-100 hover:border-slate-400"
-                    }`}
-                    title={
-                      buildState === "failed" && buildError
-                        ? `Build failed: ${buildError}. Click to retry.`
-                        : "Build frontend assets with Vite & Vivari"
-                    }
-                    onClick={() => handleBuildAssets().catch(() => {})}
-                    disabled={buildState === "building" || buildState === "installing"}
-                  >
-                    {buildState === "building" || buildState === "installing" ? (
-                      <svg className="h-3.5 w-3.5 animate-spin text-amber-600" viewBox="0 0 24 24" fill="none">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
-                      </svg>
-                    ) : buildState === "completed" ? (
-                      <svg className="h-3.5 w-3.5 text-emerald-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-                      </svg>
-                    ) : buildState === "failed" ? (
-                      <svg className="h-3.5 w-3.5 text-red-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
-                      </svg>
-                    ) : (
-                      <svg className="h-3.5 w-3.5 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z" />
-                      </svg>
-                    )}
-                    <span>
-                      {buildState === "installing"
-                        ? "Installing..."
-                        : buildState === "building"
-                        ? "Building..."
-                        : buildState === "completed"
-                        ? "Built"
-                        : buildState === "failed"
-                        ? "Build failed"
-                        : "Build Assets"}
-                    </span>
-                  </button>
-                </div>
+                {loadingFile ? (
+                  <div className="flex h-full items-center px-3 border-l border-[#E5E7EB] bg-[#ECEEF1] text-xs text-[#71717A]">
+                    loading…
+                  </div>
+                ) : null}
               </div>
 
-              {/* Monaco Editor (White background & official vs light theme) */}
+              {/* Monaco Editor (White background & refined playground theme) */}
               <div className="min-h-0 flex-1 bg-white">
                 <Editor
                   height="100%"
-                  theme="vs"
+                  theme={PLAYGROUND_THEME_NAME}
                   language={languageForPath(selectedPath)}
                   path={`lp:${selectedPath}`}
                   value={text}
                   onMount={(editor, monaco) => {
                     editorRef.current = editor;
                     monacoRef.current = monaco;
+
+                    // Apply refined theme, typography, CSS data providers, and Tailwind v4 diagnostic filters
+                    setupPlaygroundMonaco(monaco);
+
+                    if (typeof document !== "undefined" && (document as any).fonts?.ready) {
+                      (document as any).fonts.ready.then(() => {
+                        try {
+                          monaco.editor?.remeasureFonts?.();
+                          editor?.layout?.();
+                        } catch {}
+                      });
+                    }
+
                     if (!monacoDisposeRef.current) {
                       const install = () => {
                         const disposeLaravel = installLaravelMonacoProviders(monaco, () => laravelIndexRef.current);
@@ -2281,11 +3223,25 @@ export function App() {
                     setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text: v ?? "", dirty: true } }));
                   }}
                   options={{
-                    fontSize: 13,
+                    fontFamily: "'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace",
+                    fontSize: 14,
+                    fontWeight: "400",
+                    lineHeight: 22,
+                    fontLigatures: true,
                     minimap: { enabled: false },
                     wordWrap: "on",
+                    tabSize: 4,
+                    insertSpaces: true,
+                    detectIndentation: true,
+                    scrollBeyondLastLine: false,
+                    smoothScrolling: true,
+                    cursorBlinking: "smooth",
+                    cursorSmoothCaretAnimation: "on",
+                    renderLineHighlight: "all",
+                    renderLineHighlightOnlyWhenFocus: false,
                     quickSuggestions: { other: true, comments: false, strings: true },
-                    suggestOnTriggerCharacters: true
+                    suggestOnTriggerCharacters: true,
+                    padding: { top: 8, bottom: 8 }
                   }}
                 />
               </div>
@@ -2311,6 +3267,15 @@ export function App() {
                     if (basePath && path.startsWith(basePath)) {
                       const rel = path.slice(basePath.length) || "/";
                       setPreviewPath(rel.startsWith("/") ? rel : `/${rel}`);
+                    }
+                    const doc = iframeRef.current?.contentDocument;
+                    if (doc) {
+                      const recordInteraction = () => {
+                        lastPreviewInteractionRef.current = Date.now();
+                      };
+                      doc.addEventListener("input", recordInteraction, { passive: true });
+                      doc.addEventListener("keydown", recordInteraction, { passive: true });
+                      doc.addEventListener("pointerdown", recordInteraction, { passive: true });
                     }
                   } catch {
                     // ignore
@@ -2365,6 +3330,12 @@ export function App() {
                   </pre>
                 </div>
               ) : null}
+              {buildState === "building" || buildState === "installing" ? (
+                <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 rounded-full bg-slate-900/80 px-3 py-1.5 text-xs text-white shadow-lg backdrop-blur pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150">
+                  <div className="h-3 w-3 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+                  <span>{buildState === "installing" ? "Compiling & installing assets…" : "Compiling assets with Vite…"}</span>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -2384,13 +3355,26 @@ export function App() {
           api={api}
           onClose={() => setActiveFloatingPanel(null)}
           onReloadPreview={() => schedulePreviewReload()}
+          initialCommand={terminalInitialCommand}
         />
       ) : null}
 
       {activeFloatingPanel === "config" || activeFloatingPanel === "site-settings" ? (
         <FloatingSiteSettingsCard
+          projectName={projectName}
+          onRenameProject={() => {
+            setActiveFloatingPanel(null);
+            setRenameModalOpen(true);
+          }}
+          currentLaravelVersion={projectRecords.find((p) => p.id === activeProjectId)?.environment?.laravelVersion ?? "12.x"}
+          currentPhpVersion={projectRecords.find((p) => p.id === activeProjectId)?.environment?.phpVersion ?? "8.3"}
+          onUpgradeFramework={handleUpgradeFramework}
           status={status}
           phpPlatform={phpPlatform}
+          autoRefresh={autoRefreshEnabled}
+          onToggleAutoRefresh={handleToggleAutoRefresh}
+          autoBuild={autoBuildEnabled}
+          onToggleAutoBuild={handleToggleAutoBuild}
           onClose={() => setActiveFloatingPanel(null)}
           onApply={() => {
             schedulePreviewReload();
@@ -2456,7 +3440,7 @@ export function App() {
           setView((curr) => {
             if (curr === "preview") {
               setFilesOpen(true);
-              return "split";
+              return lastEditorViewRef.current || "split";
             }
             // If editor is already opened (split or code), toggle the preview pane:
             // split <-> code. Does NOT kick the user out of the editor back to preview!
@@ -2464,12 +3448,15 @@ export function App() {
           });
         }}
         onSetPreview={() => {
+          if (view === "code" || view === "split") {
+            lastEditorViewRef.current = view;
+          }
           setView("preview");
           setFilesOpen(false);
         }}
         onSetEditor={() => {
-          // Always ensures editor is open in split view with files, never closes back to preview!
-          setView("split");
+          // Restores the previous editor workspace layout (split or code) with files open
+          setView(lastEditorViewRef.current || "split");
           setFilesOpen(true);
         }}
         activePanel={activeFloatingPanel}
@@ -2483,6 +3470,7 @@ export function App() {
           }
           if (panel && view === "preview") setFilesOpen(false);
         }}
+        onNewProject={() => setCreateNewProjectModalOpen(true)}
         onReset={() => reset().catch(() => {})}
         onDuplicate={() => duplicateCurrent().catch(() => {})}
         onOpenImport={() => {
@@ -2499,155 +3487,16 @@ export function App() {
         }}
       />
 
-      {quickOpenOpen ? (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/20 p-4"
-          onMouseDown={() => setQuickOpenOpen(false)}
-        >
-          <div
-            className="mt-12 w-full max-w-[760px] overflow-hidden rounded-lg border border-border bg-panel shadow-xl"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="border-b border-border px-3 py-2">
-              <input
-                ref={quickOpenRef}
-                className="mono w-full rounded-md border border-border bg-black/5 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand/60"
-                placeholder="Go to file… (Ctrl/⌘+P)"
-                value={quickOpenQuery}
-                onChange={(e) => {
-                  setQuickOpenQuery(e.target.value);
-                  setQuickOpenSelected(0);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setQuickOpenOpen(false);
-                  } else if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setQuickOpenSelected((i) => Math.min(i + 1, Math.max(0, quickOpenResults.length - 1)));
-                  } else if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setQuickOpenSelected((i) => Math.max(i - 1, 0));
-                  } else if (e.key === "Enter") {
-                    e.preventDefault();
-                    const pick = quickOpenResults[quickOpenSelected];
-                    if (!pick) return;
-                    openFile(pick).catch(() => {});
-                    setQuickOpenOpen(false);
-                  }
-                }}
-              />
-              <div className="mt-1 text-[11px] text-muted">
-                {filesIndex ? `${quickOpenResults.length} results` : "Indexing files…"}
-              </div>
-            </div>
-            <div className="max-h-[420px] overflow-auto px-2 py-2">
-              {quickOpenResults.map((p, idx) => (
-                <div
-                  key={p}
-                  className={`mono cursor-pointer rounded px-2 py-1 text-xs ${
-                    idx === quickOpenSelected ? "bg-black/10" : "hover:bg-black/5"
-                  }`}
-                  onMouseEnter={() => setQuickOpenSelected(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    openFile(p).catch(() => {});
-                    setQuickOpenOpen(false);
-                  }}
-                  title={p}
-                >
-                  {p.replace("/workspace/", "")}
-                </div>
-              ))}
-              {!quickOpenResults.length ? <div className="px-2 py-2 text-xs text-muted">No matches.</div> : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {searchOpen ? (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/20 p-4"
-          onMouseDown={() => setSearchOpen(false)}
-        >
-          <div
-            className="mt-12 w-full max-w-[860px] overflow-hidden rounded-lg border border-border bg-panel shadow-xl"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div className="border-b border-border px-3 py-2">
-              <input
-                ref={searchRef}
-                className="mono w-full rounded-md border border-border bg-black/5 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand/60"
-                placeholder="Search… (Ctrl/⌘+Shift+F)"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setSearchSelected(0);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setSearchOpen(false);
-                  } else if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    const max = Math.max(0, (searchResults?.length ?? 0) - 1);
-                    setSearchSelected((i) => Math.min(i + 1, max));
-                  } else if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setSearchSelected((i) => Math.max(i - 1, 0));
-                  } else if (e.key === "Enter") {
-                    e.preventDefault();
-                    const pick = searchResults?.[searchSelected];
-                    if (!pick) return;
-                    jumpToMatch(pick);
-                    setSearchOpen(false);
-                  }
-                }}
-              />
-              <div className="mt-1 flex items-center justify-between text-[11px] text-muted">
-                <div>
-                  {searchResults === null
-                    ? "Type to search. (Skips vendor/, node_modules/, cache.)"
-                    : `${searchResults.length} matches`}
-                </div>
-                <button
-                  className="rounded-md border border-border bg-black/5 px-2 py-1 text-[11px] hover:border-slate-300"
-                  onClick={() => setSearchOpen(false)}
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-            <div className="max-h-[520px] overflow-auto px-2 py-2">
-              {searchResults && searchResults.length ? (
-                searchResults.map((m, idx) => (
-                  <div
-                    key={`${m.path}:${m.line}:${m.column}:${idx}`}
-                    className={`cursor-pointer rounded px-2 py-2 ${idx === searchSelected ? "bg-black/10" : "hover:bg-black/5"}`}
-                    onMouseEnter={() => setSearchSelected(idx)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      jumpToMatch(m);
-                      setSearchOpen(false);
-                    }}
-                    title={m.path}
-                  >
-                    <div className="mono flex items-center justify-between text-xs">
-                      <span className="truncate">{m.path.replace("/workspace/", "")}</span>
-                      <span className="ml-3 shrink-0 text-muted">
-                        {m.line}:{m.column}
-                      </span>
-                    </div>
-                    <div className="mono mt-1 truncate text-[11px] text-muted">{m.lineText}</div>
-                  </div>
-                ))
-              ) : searchResults ? (
-                <div className="px-2 py-3 text-xs text-muted">No matches.</div>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <QuickSearchPopover
+        isOpen={quickSearchOpen}
+        initialMode={quickSearchMode}
+        projectName={projectName}
+        api={api}
+        onClose={() => setQuickSearchOpen(false)}
+        onOpenFile={(path, options) => {
+          openFile(path, options).catch(() => {});
+        }}
+      />
 
       <SnapshotsModal
         open={activeFloatingPanel === "playgrounds" || snapshotsOpen}
@@ -2658,20 +3507,26 @@ export function App() {
           setSnapshotsOpen(false);
         }}
         onRefresh={() => refreshSnapshots().catch(() => {})}
-        onSave={(name) => saveSnapshot(name).catch(() => {})}
-        onRestore={(name) => restoreSnapshot(name).catch(() => {})}
-        onDelete={(name) => deleteSnapshot(name).catch(() => {})}
+        onSave={(name) => saveSnapshot(name)}
+        onRestore={(name, backupCurrent) => restoreSnapshot(name, backupCurrent)}
+        onDelete={(name) => deleteSnapshot(name)}
+        onRename={(oldName, newName) => renameSnapshot(oldName, newName)}
+        onDownload={(name) => downloadSnapshot(name)}
       />
 
-      <ImportZipModal
-        open={importOpen}
-        busy={importBusy}
-        error={importError}
-        onClose={() => {
-          if (importBusy) return;
-          setImportOpen(false);
-        }}
-        onImport={(file, options) => importZip(file, options).catch(() => {})}
+      <RenameProjectModal
+        open={renameModalOpen}
+        currentName={projectName}
+        onClose={() => setRenameModalOpen(false)}
+        onRename={handleRenameProject}
+      />
+
+      <DeleteProjectModal
+        open={deleteModalOpen}
+        projectName={projectName}
+        isDeleting={isDeletingProject}
+        onClose={() => setDeleteModalOpen(false)}
+        onConfirmDelete={handleConfirmDeleteProject}
       />
 
       <RemoteToolingModal
@@ -2757,35 +3612,22 @@ export function App() {
         busy={changesBusy}
         error={changesError}
         changes={changes}
+        dirtyFiles={dirtyFiles}
         onClose={() => {
           if (changesBusy) return;
           setChangesOpen(false);
         }}
-        onRefresh={() => refreshChanges().catch(() => {})}
         onOpenFile={(p) => openFile(p).catch(() => {})}
-        onViewDiff={(p) => viewDiff(p).catch(() => {})}
+        onFetchDiff={async (p) => {
+          if (!api) throw new Error("API not available");
+          return await api.getDiffTexts(p);
+        }}
         onRevertPaths={(paths) => revertPathsNow(paths).catch(() => {})}
         onRevertAll={() => {
           const c = changes;
           if (!c) return;
           const all = [...(c.added ?? []), ...(c.modified ?? []), ...(c.deleted ?? [])];
           revertPathsNow(all).catch(() => {});
-        }}
-        onSetBaseline={() => setBaselineNow().catch(() => {})}
-      />
-
-      <DiffModal
-        open={diffOpen}
-        title={diffPath ? diffPath.replace("/workspace/", "") : "Diff"}
-        language={diffPath ? languageForPath(diffPath) : "plaintext"}
-        baseline={diffBaseline}
-        current={diffCurrent}
-        note={diffNote}
-        loading={diffLoading}
-        error={diffError}
-        onClose={() => {
-          if (diffLoading) return;
-          setDiffOpen(false);
         }}
       />
 
@@ -2838,9 +3680,57 @@ export function App() {
           setActiveFloatingPanel(null);
           setExportOpen(false);
         }}
-        onExportFullZip={() => exportZip().catch(() => {})}
-        onExportCleanZip={() => exportCleanZip().catch(() => {})}
+        onExportFullZip={(opts) => exportZip(opts)}
+        onExportCleanZip={() => exportCleanZip()}
+      />
+
+      <KeyboardShortcutsModal
+        open={keyboardShortcutsOpen}
+        onClose={() => setKeyboardShortcutsOpen(false)}
+      />
+
+      <CreateNewProjectModal
+        open={createNewProjectModalOpen}
+        onClose={() => setCreateNewProjectModalOpen(false)}
+        onCreate={(name, env) => {
+          setCreateNewProjectModalOpen(false);
+          startInitialization("new", undefined, env, name);
+        }}
       />
     </div>
+
+  {/* Render ImportZipModal once at top level so it never unmounts across status changes */}
+  <ImportZipModal
+    open={importOpen}
+    initialFile={importInitialFile}
+    busy={importBusy}
+    error={importError}
+    api={api}
+    nodeRuntime={nodeRuntime}
+    onClose={() => {
+      if (importBusy) return;
+      setImportOpen(false);
+      setImportInitialFile(null);
+    }}
+    onImport={(file, options) => importZip(file, options).catch(() => {})}
+    onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
+    onSetupComplete={() => {
+      if (!api) return;
+      api.getStatus().then((newStatus) => {
+        setStatus(newStatus);
+        setPreviewPath("/");
+        setFilesIndex(null);
+        setSearchResults(null);
+        setExplorerKey((k) => k + 1);
+        schedulePreviewReload();
+        setMissingDepsBanner(false);
+        setImportOpen(false);
+        setImportInitialFile(null);
+        setAppScreen("workspace");
+        loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true }).catch(() => {});
+      }).catch(() => {});
+    }}
+  />
+</>
   );
 }

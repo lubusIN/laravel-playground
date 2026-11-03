@@ -1,227 +1,291 @@
 import React, { useState } from "react";
 import type { PhpPlatform, PlaygroundStatus } from "../../../php/client";
+import { ModalTitle } from "../ModalTitle";
+import {
+  SUPPORTED_LARAVEL_VERSIONS,
+  SUPPORTED_PHP_RUNTIMES,
+  getCompatiblePhpVersions
+} from "../../projects/versionCompatibility";
 
 export function FloatingSiteSettingsCard({
+  projectName,
+  onRenameProject,
   status,
   phpPlatform,
+  currentLaravelVersion = "12.x",
+  currentPhpVersion = "8.3",
+  autoRefresh = true,
+  onToggleAutoRefresh,
+  autoBuild = false,
+  onToggleAutoBuild,
   onClose,
   onApply,
+  onUpgradeFramework,
   onReset,
   onClearData,
   onOpenComposer,
   onOpenCompanion
 }: {
-  status: PlaygroundStatus | null;
-  phpPlatform: PhpPlatform | null;
+  projectName?: string;
+  onRenameProject?: () => void;
+  status?: PlaygroundStatus | null;
+  phpPlatform?: PhpPlatform | null;
+  currentLaravelVersion?: string;
+  currentPhpVersion?: string;
+  autoRefresh?: boolean;
+  onToggleAutoRefresh?: (enabled: boolean) => void;
+  autoBuild?: boolean;
+  onToggleAutoBuild?: (enabled: boolean) => void;
   onClose: () => void;
   onApply: () => void;
+  onUpgradeFramework?: (newLaravelVersion: string, newPhpVersion: string) => void;
   onReset: () => void;
-  onClearData: () => void;
-  onOpenComposer: () => void;
-  onOpenCompanion: () => void;
+  onClearData?: () => void;
+  onOpenComposer?: () => void;
+  onOpenCompanion?: () => void;
 }) {
-  const [laravelVersion, setLaravelVersion] = useState("12.x");
-  const [includeOlder, setIncludeOlder] = useState(false);
-  const [phpVersion, setPhpVersion] = useState("8.3");
-  const [language, setLanguage] = useState("en_US");
+  const [selectedLaravelVersion, setSelectedLaravelVersion] = useState(currentLaravelVersion);
+  const [selectedPhpVersion, setSelectedPhpVersion] = useState(currentPhpVersion);
   const [allowNetwork, setAllowNetwork] = useState(true);
-  const [debugMode, setDebugMode] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [appliedNotice, setAppliedNotice] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [showUpgradeConfirm, setShowUpgradeConfirm] = useState(false);
 
-  function handleApply() {
-    setAppliedNotice(true);
+  function handleSaveClick() {
+    if (selectedLaravelVersion !== currentLaravelVersion) {
+      setShowUpgradeConfirm(true);
+      return;
+    }
+
+    setSavedNotice(true);
     setTimeout(() => {
-      setAppliedNotice(false);
+      setSavedNotice(false);
       onApply();
+      onClose();
+    }, 300);
+  }
+
+  function handleConfirmUpgrade() {
+    setShowUpgradeConfirm(false);
+    setSavedNotice(true);
+    if (onUpgradeFramework) {
+      onUpgradeFramework(selectedLaravelVersion, selectedPhpVersion);
+    } else {
+      onApply();
+    }
+    setTimeout(() => {
+      setSavedNotice(false);
+      onClose();
     }, 400);
   }
 
   return (
     <div
-      className="fixed bottom-[156px] left-1/2 -translate-x-1/2 z-40 w-[420px] max-w-[94vw] max-h-[calc(100vh-190px)] bg-white text-slate-900 rounded-2xl shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 overflow-visible flex flex-col animate-in fade-in zoom-in-95 duration-150 p-6 select-auto"
+      className="fixed bottom-[156px] left-1/2 -translate-x-1/2 z-40 w-[420px] max-w-[94vw] max-h-[calc(100vh-190px)] bg-white text-slate-900 rounded-2xl shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 overflow-visible flex flex-col animate-in fade-in zoom-in-95 duration-150 p-6 select-auto font-sans"
       onMouseDown={(e) => e.stopPropagation()}
     >
       {/* Header matching Config title */}
-      <div>
-        <h2 className="text-base font-bold text-slate-900 tracking-tight">Config</h2>
-        <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
-          <span className="font-medium text-slate-700">Confident Old State</span>
-          <button className="text-slate-400 hover:text-slate-700 transition" title="Edit environment name">
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      {/* 2-column Form Grid matching Image 1 */}
-      <div className="mt-5 space-y-3.5 text-xs">
-        {/* Laravel Version */}
-        <div className="grid grid-cols-[135px_1fr] items-start gap-3">
-          <label className="font-normal text-slate-700 pt-1.5">Laravel Version</label>
-          <div>
-            <select
-              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs"
-              value={laravelVersion}
-              onChange={(e) => setLaravelVersion(e.target.value)}
-            >
-              <option value="12.x">12.x</option>
-              <option value="11.x">11.x</option>
-              {includeOlder ? (
-                <>
-                  <option value="10.x">10.x</option>
-                  <option value="9.x">9.x</option>
-                </>
-              ) : null}
-            </select>
-            <label className="mt-2 flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-              <input
-                type="checkbox"
-                className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
-                checked={includeOlder}
-                onChange={(e) => setIncludeOlder(e.target.checked)}
-              />
-              <span>Include older versions</span>
-            </label>
+      <div className="flex items-start justify-between">
+        <div>
+          <ModalTitle>Config</ModalTitle>
+          <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+            <span className="font-medium text-slate-700">{projectName || "Confident Old State"}</span>
+            {onRenameProject ? (
+              <button
+                type="button"
+                onClick={onRenameProject}
+                className="text-slate-400 hover:text-slate-700 transition cursor-pointer"
+                title="Edit environment name"
+                aria-label="Edit environment name"
+              >
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                </svg>
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {/* PHP Version */}
+        {onClose ? (
+          <button
+            type="button"
+            className="rounded-lg p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+            onClick={onClose}
+            title="Close Config"
+            aria-label="Close Config"
+          >
+            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        ) : null}
+      </div>
+
+      {/* 2-column Form Grid */}
+      <div className="mt-5 space-y-3.5 text-xs">
+        {/* Laravel Version Dropdown */}
+        <div className="grid grid-cols-[135px_1fr] items-center gap-3">
+          <label className="font-normal text-slate-700">Laravel Version</label>
+          <div>
+            <select
+              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs cursor-pointer"
+              value={selectedLaravelVersion}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedLaravelVersion(next);
+                if (next === "13.x" && selectedPhpVersion !== "8.3" && selectedPhpVersion !== "8.4") {
+                  setSelectedPhpVersion("8.3");
+                }
+              }}
+            >
+              {SUPPORTED_LARAVEL_VERSIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.id}
+                </option>
+              ))}
+            </select>
+            {selectedLaravelVersion !== currentLaravelVersion && (
+              <p className="mt-1 text-[11px] text-amber-700 font-medium">
+                Major upgrade ({currentLaravelVersion} → {selectedLaravelVersion})
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* PHP Version Dropdown */}
         <div className="grid grid-cols-[135px_1fr] items-center gap-3">
           <label className="font-normal text-slate-700">PHP Version</label>
           <select
-            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs"
-            value={phpVersion}
-            onChange={(e) => setPhpVersion(e.target.value)}
+            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs cursor-pointer"
+            value={selectedPhpVersion}
+            onChange={(e) => setSelectedPhpVersion(e.target.value)}
           >
-            <option value="8.3">PHP {phpPlatform?.version ?? "8.3"}</option>
-            <option value="8.4">PHP 8.4</option>
-            <option value="8.2">PHP 8.2</option>
+            {getCompatiblePhpVersions(selectedLaravelVersion).map((php) => (
+              <option key={php.id} value={php.id}>
+                {php.id === "8.3" && phpPlatform?.version
+                  ? `PHP 8.3 (Active: ${phpPlatform.version})`
+                  : php.label}
+              </option>
+            ))}
           </select>
         </div>
 
-        {/* Language */}
-        <div className="grid grid-cols-[135px_1fr] items-center gap-3">
-          <label className="font-normal text-slate-700">Language</label>
-          <select
-            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 shadow-2xs"
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-          >
-            <option value="en_US">English (United States)</option>
-            <option value="en_GB">English (UK)</option>
-            <option value="es_ES">Español</option>
-            <option value="de_DE">Deutsch</option>
-            <option value="fr_FR">Français</option>
-            <option value="ja_JP">日本語</option>
-          </select>
-        </div>
-
-        {/* Checkboxes: empty left column, right column checkboxes */}
+        {/* Automation */}
         <div className="grid grid-cols-[135px_1fr] items-start gap-3 pt-1">
-          <div />
+          <label className="font-normal text-slate-700 pt-0.5">Automation</label>
           <div className="space-y-2">
             <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
-                checked={allowNetwork}
-                onChange={(e) => setAllowNetwork(e.target.checked)}
+                checked={autoRefresh}
+                onChange={(e) => onToggleAutoRefresh?.(e.target.checked)}
               />
-              <span>Allow network access</span>
+              <span className="font-medium text-slate-800">Auto Refresh on file save</span>
             </label>
 
             <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
-                checked={debugMode}
-                onChange={(e) => setDebugMode(e.target.checked)}
+                checked={autoBuild}
+                onChange={(e) => onToggleAutoBuild?.(e.target.checked)}
               />
-              <span>Create a multisite network</span>
+              <span className="font-medium text-slate-800">Auto Build frontend assets</span>
             </label>
           </div>
         </div>
+
+        {/* Network Access */}
+        <div className="grid grid-cols-[135px_1fr] items-start gap-3 pt-1">
+          <label className="font-normal text-slate-700 pt-0.5">Network Access</label>
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
+              checked={allowNetwork}
+              onChange={(e) => setAllowNetwork(e.target.checked)}
+            />
+            <span className="font-medium text-slate-800">Allow network access</span>
+          </label>
+        </div>
       </div>
 
-      {/* Split Action Button matching Image 1 */}
-      <div className="mt-6 relative">
-        <div className="flex">
-          <button
-            className="flex-1 rounded-l-md bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2"
-            onClick={handleApply}
+      {/* Upgrade Confirmation Dialog */}
+      {showUpgradeConfirm ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs animate-in fade-in duration-150 font-sans"
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            setShowUpgradeConfirm(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="upgrade-laravel-title"
+            className="flex w-full max-w-[420px] flex-col overflow-hidden rounded-2xl bg-white text-[#171B24] shadow-2xl border border-[#DADDE2] animate-in zoom-in-95 duration-150"
+            onMouseDown={(e) => e.stopPropagation()}
           >
-            {appliedNotice ? "Applied!" : "Apply to this Playground"}
-          </button>
-          <div className="relative">
-            <button
-              className="rounded-r-md border-l border-red-500/60 bg-[#ff2d20] px-2.5 py-2 text-white hover:bg-[#e02619] transition flex items-center justify-center h-full"
-              onClick={() => setMenuOpen((v) => !v)}
-              title="More actions"
-            >
-              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
-              </svg>
-            </button>
+            <div className="p-6">
+              <div className="flex items-center gap-3 pb-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+                  <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" />
+                  </svg>
+                </div>
+                <div>
+                  <ModalTitle as="h3" id="upgrade-laravel-title">
+                    Upgrade to Laravel {selectedLaravelVersion}?
+                  </ModalTitle>
+                  <p className="text-xs text-[#667085]">
+                    Framework major version upgrade operation.
+                  </p>
+                </div>
+              </div>
 
-            {menuOpen ? (
-              <div
-                className="absolute right-0 bottom-full mb-2 w-52 rounded-xl border border-slate-200 bg-white p-1 text-slate-700 shadow-xl z-50 text-xs animate-in zoom-in-95 duration-150"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
+              <div className="space-y-3 pt-2 text-xs">
+                <div className="rounded-xl border border-amber-200/70 bg-amber-50/40 p-3 space-y-1.5">
+                  <div className="font-semibold text-amber-900 text-[11px] uppercase tracking-wider">
+                    Upgrade details
+                  </div>
+                  <ul className="list-disc list-inside space-y-1 text-slate-700 text-[11px] leading-relaxed">
+                    <li><strong className="font-medium text-slate-900">Framework requirement:</strong> Updates <code>composer.json</code> to require <code>laravel/framework: ^{selectedLaravelVersion.replace('.x', '.0')}</code>.</li>
+                    <li><strong className="font-medium text-slate-900">PHP runtime:</strong> Pinned to PHP {selectedPhpVersion} (Laravel 13 requires PHP 8.3+).</li>
+                    <li><strong className="font-medium text-slate-900">Safety snapshot:</strong> An automatic backup snapshot will be saved before upgrading so you can revert anytime.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center justify-end gap-2.5">
                 <button
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-slate-50 text-slate-700"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onApply();
-                  }}
+                  type="button"
+                  className="rounded-lg border border-[#DADDE2] bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition shadow-2xs cursor-pointer"
+                  onClick={() => setShowUpgradeConfirm(false)}
                 >
-                  Apply & Reload
+                  Cancel
                 </button>
                 <button
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-slate-50 text-slate-700"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenComposer();
-                  }}
+                  type="button"
+                  className="rounded-lg bg-[#EF3028] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#d9261f] transition shadow-xs cursor-pointer"
+                  onClick={handleConfirmUpgrade}
                 >
-                  Composer Packages ↗
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-slate-50 text-slate-700"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenCompanion();
-                  }}
-                >
-                  Local Companion ↗
-                </button>
-                <div className="my-1 border-t border-slate-100" />
-                <button
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-slate-50 text-red-600"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onClose();
-                    onReset();
-                  }}
-                >
-                  Reset to Default State
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-slate-50 text-red-600"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onClose();
-                    onClearData();
-                  }}
-                >
-                  Clear All Stored Data
+                  Upgrade Project
                 </button>
               </div>
-            ) : null}
+            </div>
           </div>
         </div>
+      ) : null}
+
+      {/* Primary Action Button */}
+      <div className="mt-6">
+        <button
+          type="button"
+          className="w-full rounded-md bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2 cursor-pointer"
+          onClick={handleSaveClick}
+        >
+          {savedNotice ? "Applied!" : "Apply to this Playground"}
+        </button>
       </div>
     </div>
   );

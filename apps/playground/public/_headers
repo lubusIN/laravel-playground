@@ -4,6 +4,11 @@
   Cross-Origin-Resource-Policy: cross-origin
   Permissions-Policy: cross-origin-isolated=(self)
 
+/fonts/*
+  Cross-Origin-Resource-Policy: cross-origin
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=31536000, immutable
+
 /assets/*
   Cross-Origin-Resource-Policy: cross-origin
   Access-Control-Allow-Origin: *

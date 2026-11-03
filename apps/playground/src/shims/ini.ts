@@ -147,7 +147,9 @@ function decode(str: string, opt: any = {}): any {
         p = Object.create(null);
         continue;
       }
-      p = out[section] = out[section] || Object.create(null);
+      if (section !== null) {
+        p = out[section] = out[section] || Object.create(null);
+      }
       continue;
     }
 

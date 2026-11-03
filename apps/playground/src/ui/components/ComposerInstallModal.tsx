@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ModalTitle } from "./ModalTitle";
 import {
   type ComposerOperationType,
   type ComposerOperationStage,
@@ -124,9 +125,9 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
         {/* 1. Header: compact, clear, minimal */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
           <div className="flex items-center gap-2.5 min-w-0">
-            <h2 id="composer-modal-title" className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+            <ModalTitle id="composer-modal-title" className="font-mono truncate dark:text-slate-100">
               {packageName || "Composer"}
-            </h2>
+            </ModalTitle>
             {constraint ? (
               <span className="font-mono text-xs text-slate-400 dark:text-slate-500">
                 {constraint}

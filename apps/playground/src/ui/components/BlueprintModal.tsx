@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import type { PlaygroundApi, PlaygroundStatus } from "../../php/client";
+import { ModalTitle } from "./ModalTitle";
 
 export function BlueprintModal({
   open,
@@ -131,7 +132,7 @@ export function BlueprintModal({
               </svg>
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-white">Playground Blueprint</h2>
+              <ModalTitle className="text-white">Playground Blueprint</ModalTitle>
               <p className="text-xs text-slate-400">Declarative configuration defining the playground runtime & boot steps</p>
             </div>
           </div>

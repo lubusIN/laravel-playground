@@ -171,9 +171,30 @@ export class NodeRuntimeManager {
     }
   }
 
+  async reboot(): Promise<Vivari> {
+    this.cancelCurrentCommand();
+    if (this.vivari) {
+      try {
+        this.vivari.teardown();
+      } catch (e) {
+        console.warn("[NodeRuntime] Teardown error:", e);
+      }
+      this.vivari = null;
+    }
+    this.status = "idle";
+    return this.ensureBooted();
+  }
+
   async dispose(): Promise<void> {
     this.cancelCurrentCommand();
-    this.vivari = null;
+    if (this.vivari) {
+      try {
+        this.vivari.teardown();
+      } catch (e) {
+        console.warn("[NodeRuntime] Teardown error:", e);
+      }
+      this.vivari = null;
+    }
     this.status = "disposed";
   }
 }

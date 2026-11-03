@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { PlaygroundApi } from "../../php/client";
+import { ModalTitle } from "./ModalTitle";
 
 export type CapturedEmail = {
   id: string;
@@ -122,7 +123,7 @@ export function EmailModal({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-white">Email Inbox</h2>
+                <ModalTitle className="text-white">Email Inbox</ModalTitle>
                 <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
                   {emails.length} {emails.length === 1 ? "email" : "emails"}
                 </span>

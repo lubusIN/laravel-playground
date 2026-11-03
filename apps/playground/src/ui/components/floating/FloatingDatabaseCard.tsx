@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type { PlaygroundApi } from "../../../php/client";
 import { DbPanel } from "../DbPanel";
+import { ModalTitle } from "../ModalTitle";
 
 export function FloatingDatabaseCard({
   api,
@@ -24,7 +25,7 @@ export function FloatingDatabaseCard({
         const res = await api.sqliteQuery(
           "SELECT page_count * page_size as bytes FROM pragma_page_count(), pragma_page_size();"
         );
-        if (!cancelled && res.ok && res.rows && res.rows[0]) {
+        if (!cancelled && res.ok && res.kind === "rows" && res.rows[0]) {
           const bytes = Number(res.rows[0].bytes);
           if (Number.isFinite(bytes) && bytes > 0) {
             if (bytes < 1024) setDbSize(`${bytes} B`);
@@ -55,18 +56,28 @@ export function FloatingDatabaseCard({
     }
 
     // Check if Adminer tool is bundled in public/__tools__
-    api
-      .list("/workspace/public/__tools__")
-      .then((entries) => {
-        if (cancelled) return;
-        const names = new Set((entries ?? []).map((e) => e.name));
-        const hasWrapper = names.has("adminer.php");
-        const hasCore = names.has("adminer-core.php");
-        setAdminerState(hasWrapper && hasCore ? "ready" : hasWrapper ? "incomplete" : "missing");
-      })
-      .catch(() => {
+    const checkAdminer = async () => {
+      try {
+        let entries = await api.list("/workspace/public/__tools__").catch(() => []);
+        let names = new Set((entries ?? []).map((e) => e.name));
+        let hasWrapper = names.has("adminer.php");
+        let hasCore = names.has("adminer-core.php");
+        if ((!hasWrapper || !hasCore) && typeof (api as any).ensureAdminerTools === "function") {
+          await (api as any).ensureAdminerTools().catch(() => {});
+          entries = await api.list("/workspace/public/__tools__").catch(() => []);
+          names = new Set((entries ?? []).map((e) => e.name));
+          hasWrapper = names.has("adminer.php");
+          hasCore = names.has("adminer-core.php");
+        }
+        if (!cancelled) {
+          setAdminerState(hasWrapper && hasCore ? "ready" : hasWrapper ? "incomplete" : "missing");
+        }
+      } catch {
         if (!cancelled) setAdminerState("missing");
-      });
+      }
+    };
+
+    checkAdminer();
 
     loadMeta();
     return () => {
@@ -82,7 +93,7 @@ export function FloatingDatabaseCard({
         alert("Database file is empty or not created yet.");
         return;
       }
-      const blob = new Blob([bytes], { type: "application/x-sqlite3" });
+      const blob = new Blob([bytes as BlobPart], { type: "application/x-sqlite3" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -100,6 +111,9 @@ export function FloatingDatabaseCard({
     if (!previewUrl) {
       alert("Preview runtime is not ready yet.");
       return;
+    }
+    if (api && typeof (api as any).ensureAdminerTools === "function") {
+      (api as any).ensureAdminerTools().catch(() => {});
     }
     const base = previewUrl.replace(/\/+$/, "");
     const db = "/workspace/database/database.sqlite";
@@ -122,7 +136,7 @@ export function FloatingDatabaseCard({
           <div className="p-6">
             {/* Header */}
             <div>
-              <h2 className="text-base font-bold text-slate-900 tracking-tight">Database</h2>
+              <ModalTitle>Database</ModalTitle>
               <p className="text-xs text-slate-500 mt-0.5">
                 Inspect and edit the SQLite database behind this Playground.
               </p>
@@ -233,7 +247,7 @@ export function FloatingDatabaseCard({
                   <span>Back</span>
                 </button>
                 <div>
-                  <h2 className="text-base font-bold text-slate-900 tracking-tight">Database Viewer</h2>
+                  <ModalTitle>Database Viewer</ModalTitle>
                   <p className="text-xs text-slate-500">Query tables and records in SQLite</p>
                 </div>
               </div>

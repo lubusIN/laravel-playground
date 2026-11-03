@@ -39,7 +39,7 @@ function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string }) {
       }
 
       if (options.isBuild) {
-        this.error(
+        (this as any).error(
           "Build failed: VITE_ICU_DATA_URL environment variable is required for production builds because icu.dat (29.4 MiB) exceeds Cloudflare Pages' 25 MiB limit.\n" +
           "Upload icu.dat to Cloudflare R2 using `node tools/prepare-r2-icu.mjs` and configure VITE_ICU_DATA_URL in Cloudflare Pages."
         );
@@ -137,12 +137,13 @@ function tailwindMonacoIntellisenseData() {
 
   return {
     name: "tailwind-monaco-intellisense-data",
+    enforce: "pre" as const,
     resolveId(id: string) {
-      if (id === VIRTUAL_ID) return RESOLVED;
+      if (id === VIRTUAL_ID || id === RESOLVED || id.endsWith(VIRTUAL_ID)) return RESOLVED;
       return null;
     },
     load(id: string) {
-      if (id !== RESOLVED) return null;
+      if (id !== RESOLVED && !id.endsWith(VIRTUAL_ID)) return null;
       try {
         const resolveConfig = require("tailwindcss/resolveConfig");
         const setupContextUtils = require("tailwindcss/lib/lib/setupContextUtils.js");

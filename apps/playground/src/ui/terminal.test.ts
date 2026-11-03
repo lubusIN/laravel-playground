@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bestSuggestions, tokenize } from "./components/Terminal";
+import { bestSuggestions, tokenize, EXAMPLE_COMMANDS } from "./components/Terminal";
 import type { ArtisanPageCommand } from "./artisanPage";
 
 const mockArtisanCommands: ArtisanPageCommand[] = [
@@ -124,8 +124,62 @@ describe("Terminal unified bestSuggestions", () => {
     expect(res.length).toBeLessThanOrEqual(5);
   });
 
-  it("does not suggest anything for composer CLI commands", () => {
+  it("suggests composer CLI commands including install and options", () => {
     const res = bestSuggestions("composer", mockArtisanCommands);
-    expect(res).toEqual([]);
+    expect(res.length).toBeGreaterThan(0);
+    expect(res.some((s) => s.value === "composer install")).toBe(true);
+    expect(res.some((s) => s.value === "composer install --no-dev")).toBe(true);
+    expect(res.some((s) => s.value === "composer update")).toBe(true);
+    expect(res.some((s) => s.value.includes("route:list"))).toBe(false);
+
+    const installRes = bestSuggestions("composer inst", mockArtisanCommands);
+    expect(installRes.some((s) => s.value === "composer install")).toBe(true);
+    expect(installRes.some((s) => s.value === "composer install --no-dev")).toBe(true);
+  });
+
+  it("filters out suggestions when the typed input is already an exact match with no further completions", () => {
+    // Exact command with no children/flags
+    expect(bestSuggestions("php -v", mockArtisanCommands)).toEqual([]);
+    expect(bestSuggestions("node --version", mockArtisanCommands)).toEqual([]);
+    expect(bestSuggestions("php artisan migrate:status", mockArtisanCommands)).toEqual([]);
+    expect(bestSuggestions("composer install --no-dev", mockArtisanCommands)).toEqual([]);
+  });
+
+  it("preserves completions when an exact command prefix has subcommands or arguments available", () => {
+    // "php artisan migrate" matches an exact command, but subcommands like migrate:fresh, migrate:rollback exist
+    const migrateRes = bestSuggestions("php artisan migrate", mockArtisanCommands);
+    expect(migrateRes.length).toBeGreaterThan(0);
+    expect(migrateRes.some((s) => s.value === "php artisan migrate:fresh")).toBe(true);
+    expect(migrateRes.some((s) => s.value === "php artisan migrate:rollback")).toBe(true);
+    // The duplicate exact "php artisan migrate" should be filtered out
+    expect(migrateRes.some((s) => s.value === "php artisan migrate")).toBe(false);
+
+    // "composer install" matches an exact command, but flag --no-dev exists
+    const composerRes = bestSuggestions("composer install", mockArtisanCommands);
+    expect(composerRes.length).toBeGreaterThan(0);
+    expect(composerRes.some((s) => s.value === "composer install --no-dev")).toBe(true);
+    expect(composerRes.some((s) => s.value === "composer install")).toBe(false);
+  });
+});
+
+describe("Terminal EXAMPLE_COMMANDS", () => {
+  it("includes all requested example commands for user convenience", () => {
+    const labels = EXAMPLE_COMMANDS.map((e) => e.label);
+    expect(labels).toEqual([
+      "composer install",
+      "php -v",
+      "php artisan route:list",
+      "php artisan migrate",
+      "php -r ...",
+      "node --version",
+      "npm run build",
+      "npm install"
+    ]);
+
+    const phpR = EXAMPLE_COMMANDS.find((e) => e.label === "php -r ...");
+    expect(phpR?.cmd).toBe('php -r "echo \'Laravel \' . app()->version() . PHP_EOL;"');
+
+    const composerInstall = EXAMPLE_COMMANDS.find((e) => e.label === "composer install");
+    expect(composerInstall?.cmd).toBe("composer install");
   });
 });
