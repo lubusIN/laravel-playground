@@ -238,7 +238,7 @@ describe("FloatingDock component", () => {
     expect(minimizeIdx).toBeGreaterThan(layoutIdx);
   });
 
-  it("ensures the New button popup menu is positioned at the standard modal position above the floating bar without clipping", () => {
+  it("ensures the New button popup menu is positioned at the left end of the floating bar without clipping", () => {
     const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
     const content = fs.readFileSync(filePath, "utf-8");
 
@@ -248,8 +248,8 @@ describe("FloatingDock component", () => {
     // Row 2 toolbar must use overflow-visible
     expect(content).toContain("overflow-visible relative transition-all");
 
-    // The New project popup modal must be positioned at the same standard floating modal position with min-content width
-    expect(content).toContain("fixed bottom-[156px] left-1/2 -translate-x-1/2");
+    // The New project popup modal must be positioned at the left end of the floating bar with min-content width
+    expect(content).toContain("absolute bottom-full left-0 mb-3");
     expect(content).toContain("w-min");
 
     // The New button and menu structure
