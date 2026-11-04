@@ -75,6 +75,20 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(workerContent).toContain('await rotatePhpRuntime("composer-package-change");');
       expect(workerContent).toContain("await ensureBootstrapped(ORIGIN, { emitReady: true });");
     });
+
+    it("prevents base rootfs.zip from overwriting persistent vendor and filters stale bootstrap cache", () => {
+      expect(workerContent).toContain('options?: { skipVendor?: boolean }');
+      expect(workerContent).toContain('if (cleanPath.startsWith("bootstrap/cache/") && cleanPath.endsWith(".php"))');
+      expect(workerContent).toContain('if (options?.skipVendor && cleanPath.startsWith("vendor/"))');
+      expect(workerContent).toContain("clearLaravelBootstrapCachePhp();");
+    });
+
+    it("injects Playground Early Exception Guard into public/index.php to prevent Class 'view' does not exist masking", () => {
+      expect(workerContent).toContain("function ensurePlaygroundEarlyExceptionGuard()");
+      expect(workerContent).toContain("Playground Early Exception Guard");
+      expect(workerContent).toContain("!$app->bound('view')");
+      expect(workerContent).toContain("msg.action === \"bootstrap_error\"");
+    });
   });
 
   describe("Dependency Recovery UI & Preview Integration", () => {
@@ -89,6 +103,11 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(appContent).toContain("<DependencyRecoveryCard");
       expect(appContent).toContain("dependenciesUnavailable");
       expect(appContent).toContain("status.dependenciesComplete === false");
+    });
+
+    it("renders PreviewErrorCard without destructive Reset Playground button", () => {
+      expect(appContent).toContain("<PreviewErrorCard");
+      expect(appContent).not.toContain("Reset Playground");
     });
 
     it("wires Back to Editor to switch view preserving project state", () => {

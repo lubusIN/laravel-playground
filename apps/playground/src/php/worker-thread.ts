@@ -458,6 +458,67 @@ function clearLaravelBootstrapCachePhp(): void {
   }
 }
 
+function ensurePlaygroundEarlyExceptionGuard(): void {
+  try {
+    const indexPath = "/workspace/public/index.php";
+    if (!safeIsFile(indexPath)) return;
+    let content = php.readFileAsText(indexPath);
+    if (content.includes("Playground Early Exception Guard")) return;
+
+    const target = "$app->handleRequest(Request::capture());";
+    const guardCode = `// Playground Early Exception Guard:
+// If an exception occurs before ViewServiceProvider is booted, Laravel's exception handler
+// attempts to resolve 'view', throwing ReflectionException: Class "view" does not exist and
+// masking the true bootstrap exception. Binding a fallback view factory ensures the true
+// exception is cleanly captured and rendered.
+if (isset($app) && is_object($app) && method_exists($app, 'bound') && method_exists($app, 'bind')) {
+    if (!$app->bound('view')) {
+        $app->bind('view', function () {
+            return new class {
+                public function exists($view) { return false; }
+                public function make($view, $data = [], $mergeData = []) {
+                    return new class {
+                        public function render() { return ''; }
+                        public function __toString() { return ''; }
+                    };
+                }
+                public function share($key, $value = null) {}
+                public function composer($views, $callback) {}
+                public function creator($views, $callback) {}
+            };
+        });
+    }
+}
+
+try {
+    $app->handleRequest(Request::capture());
+} catch (\\Throwable $e) {
+    if (function_exists('post_message_to_js')) {
+        @post_message_to_js(json_encode([
+            'action' => 'bootstrap_error',
+            'class' => get_class($e),
+            'message' => $e->getMessage(),
+            'file' => $e->getFile(),
+            'line' => $e->getLine(),
+            'trace' => $e->getTraceAsString()
+        ]));
+    }
+    error_log('[Laravel Bootstrap Error] ' . get_class($e) . ': ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
+    http_response_code(500);
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Application Error</title><style>body{font-family:ui-sans-serif,system-ui,sans-serif;padding:2rem;background:#fafafa;color:#171717}.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:24px;max-width:700px;margin:2rem auto}h1{font-size:1.25rem;color:#dc2626;margin-top:0}pre{background:#f8fafc;padding:12px;border-radius:8px;overflow-x:auto;font-size:12px;border:1px solid #e2e8f0}</style></head><body><div class="card"><h1>Application Error: ' . htmlspecialchars($e->getMessage()) . '</h1><p><strong>' . htmlspecialchars(get_class($e)) . '</strong> in ' . htmlspecialchars($e->getFile()) . ':' . $e->getLine() . '</p><pre>' . htmlspecialchars($e->getTraceAsString()) . '</pre></div></body></html>';
+    exit(1);
+}`;
+
+    if (content.includes(target)) {
+      content = content.replace(target, guardCode);
+      php.writeFile(indexPath, textEncoder.encode(content));
+    }
+  } catch (err) {
+    // non-fatal
+  }
+}
+
 const PLAYGROUND_LARAVEL_CACHE_SERVER_ENV: Record<string, string> = {
   APP_CONFIG_CACHE: "/workspace/bootstrap/cache/config.playground.php",
   APP_SERVICES_CACHE: "/workspace/bootstrap/cache/services.playground.php",
@@ -913,7 +974,7 @@ async function fetchRootfsSample(): Promise<RootfsSample> {
   return (await res.json()) as RootfsSample;
 }
 
-async function installRootfsZip(zipBytes: Uint8Array): Promise<void> {
+async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: boolean }): Promise<void> {
   setBoot({ phase: "installing-rootfs", message: "Unpacking base image…", progress: null });
   let entries: Array<[string, Uint8Array]>;
   if (zipBytes === cachedRootfsBytes && cachedUnzippedRootfsEntries) {
@@ -935,7 +996,18 @@ async function installRootfsZip(zipBytes: Uint8Array): Promise<void> {
 
   for (const [path, data] of entries) {
     if (path.endsWith("/")) continue;
-    const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${path.replace(/^\/+/, "")}`);
+    const cleanPath = path.replace(/^\/+/, "");
+    // NEVER write cached bootstrap files from rootfs.zip
+    if (cleanPath.startsWith("bootstrap/cache/") && cleanPath.endsWith(".php")) {
+      continue;
+    }
+    // If the project already has an active persistent vendor layer,
+    // do not overwrite /workspace/vendor/ with base starter files
+    if (options?.skipVendor && cleanPath.startsWith("vendor/")) {
+      continue;
+    }
+
+    const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanPath}`);
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir && !createdDirs.has(dir)) {
       php.mkdirTree(dir);
@@ -948,6 +1020,7 @@ async function installRootfsZip(zipBytes: Uint8Array): Promise<void> {
       await yieldToEvents();
     }
   }
+  clearLaravelBootstrapCachePhp();
 }
 
 async function installRootfsSample(sample: RootfsSample): Promise<void> {
@@ -1182,7 +1255,7 @@ async function ensureAdminerTools(): Promise<boolean> {
   return false;
 }
 
-async function ensureBootstrapped(origin: string, options?: { emitReady?: boolean }): Promise<void> {
+async function ensureBootstrapped(origin: string, options?: { emitReady?: boolean; skipRootfsVendor?: boolean }): Promise<void> {
   const marker = "/workspace/.playground_bootstrapped";
   const hasMarker = safeIsFile(marker);
 
@@ -1220,7 +1293,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
     const zipBytes = await fetchZipBytes(ROOTFS_ZIP_URL);
     if (zipBytes) {
       rootfsZipAvailable = true;
-      await installRootfsZip(zipBytes);
+      await installRootfsZip(zipBytes, { skipVendor: options?.skipRootfsVendor });
     } else {
       mode = "stub";
       rootfsZipAvailable = false;
@@ -1251,6 +1324,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
 		    php.writeFile(envPath, textEncoder.encode(env));
 		    createdSkeleton = true;
 		    clearLaravelBootstrapCachePhp();
+		    ensurePlaygroundEarlyExceptionGuard();
 
     const dbPath = "/workspace/database/database.sqlite";
     if (!safeIsFile(dbPath)) {
@@ -1278,6 +1352,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
 		      const env = upsertEnvText(prevEnv, getPlaygroundEnvOverrides(baseUrl ?? origin));
 		      php.writeFile(envPath, textEncoder.encode(env));
 		      clearLaravelBootstrapCachePhp();
+		      ensurePlaygroundEarlyExceptionGuard();
 
       const dbPath = "/workspace/database/database.sqlite";
       if (!safeIsFile(dbPath)) {
@@ -1304,6 +1379,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
   await ensureAdminerTools().catch(() => {});
 
   sanitizeComposerAutoloader();
+  ensurePlaygroundEarlyExceptionGuard();
 
   let depCheck = validateDependenciesInstalled();
   if (!depCheck.complete && dependenciesInstalledOnce) {
@@ -1572,6 +1648,8 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
     }
   }
   sanitizeComposerAutoloader();
+  clearLaravelBootstrapCachePhp();
+  ensurePlaygroundEarlyExceptionGuard();
   return true;
 }
 
@@ -1854,9 +1932,29 @@ async function init(): Promise<void> {
           // ignore
         }
       }
-      await ensureBootstrapped(ORIGIN, { emitReady: false });
+      // Check if persistent vendor exists in IDB overlay or settings before base unpack
+      let hasVendorInIdb = persistVendor;
+      if (!hasVendorInIdb) {
+        try {
+          const snap = await idbGetSnapshot();
+          if (snap?.zip) {
+            const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
+            if (rawBytes && rawBytes.byteLength > 0) {
+              const unzipped = unzipSync(rawBytes);
+              hasVendorInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb });
       // Apply persisted overlay after base image install.
       await restoreOverlayFromIdb();
+      clearLaravelBootstrapCachePhp();
+      sanitizeComposerAutoloader();
+      ensurePlaygroundEarlyExceptionGuard();
       // Recompute status and emit ready after overlay restore.
       await ensureBootstrapped(ORIGIN, { emitReady: true });
     } catch (e) {
@@ -3431,6 +3529,17 @@ function registerPhpBridge(instance: PHP) {
       return JSON.stringify(result);
     }
 
+    if (msg.action === "bootstrap_error") {
+      emitWorkerLog("error", `Laravel bootstrap exception: [${msg.class || "Error"}] ${msg.message || ""}`, {
+        class: msg.class,
+        message: msg.message,
+        file: msg.file,
+        line: msg.line,
+        trace: msg.trace
+      });
+      return "";
+    }
+
     return "";
   });
 }
@@ -4334,9 +4443,28 @@ if (!function_exists('svg')) {
         // ignore
       }
       clearLaravelBootstrapCachePhp();
+      sanitizeComposerAutoloader();
+      ensurePlaygroundEarlyExceptionGuard();
       await rotatePhpRuntime("missing-view-binding");
       res = await requestHandler!.request(req);
     }
+
+    if (res && res.httpStatusCode >= 500) {
+      let bodySnippet = "";
+      try {
+        if (res.bytes && res.bytes.byteLength > 0) {
+          bodySnippet = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes.slice(0, 1000));
+        }
+      } catch {
+        // ignore
+      }
+      emitWorkerLog("error", `Laravel preview response HTTP ${res.httpStatusCode}`, {
+        url,
+        errors: res.errors || undefined,
+        snippet: bodySnippet.slice(0, 300) || undefined
+      });
+    }
+
     // Laravel may write sessions/cache/etc during requests.
     schedulePersistOverlay();
     return res;

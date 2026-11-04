@@ -59,6 +59,7 @@ import { BlueprintModal } from "./components/BlueprintModal";
 import { EmailModal } from "./components/EmailModal";
 import { SiteSettingsModal } from "./components/SiteSettingsModal";
 import { DependencyRecoveryCard } from "./components/DependencyRecoveryCard";
+import { PreviewErrorCard } from "./components/PreviewErrorCard";
 import { ExportModal } from "./components/ExportModal";
 import {
   ComposerPackagesModal,
@@ -843,8 +844,9 @@ export function App() {
           // On refresh/startup, if dependencies are incomplete, attempt local restoration from snapshot
           try {
             const initStatus = await a.getStatus();
-            if (!initStatus.dependenciesComplete && proj.snapshotName && a.restoreDependencies) {
-              const res = await a.restoreDependencies(proj.snapshotName);
+            if (!initStatus.dependenciesComplete && a.restoreDependencies) {
+              const snapName = proj.snapshotName || (proj.id ? `proj-snap-${proj.id}` : undefined);
+              const res = await a.restoreDependencies(snapName);
               if (res.ok) {
                 setStatus(await a.getStatus());
                 schedulePreviewReload();
@@ -3292,41 +3294,34 @@ export function App() {
                       </div>
                     ) : null}
                     {previewError ? (
-                      <div className="absolute inset-0 flex flex-col bg-white/95 p-4 text-slate-900 backdrop-blur z-20">
-                        <div className="mb-2 flex items-center justify-between">
-                          <div className="text-sm font-semibold">Preview error</div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              className="rounded-lg border border-red-300 bg-red-50 text-red-700 px-2.5 py-1 text-xs hover:bg-red-100 font-medium"
-                              onClick={() => {
-                                setPreviewError(null);
-                                reset().catch(() => {});
-                              }}
-                              title="Reset the workspace to fresh base image"
-                            >
-                              Reset Playground
-                            </button>
-                            <button
-                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
-                              onClick={() => {
-                                const href = toPreviewHref(previewPath);
-                                if (!href) return;
-                                window.open(href, "_blank", "noopener,noreferrer");
-                              }}
-                            >
-                              Open
-                            </button>
-                            <button
-                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
-                              onClick={() => setPreviewError(null)}
-                            >
-                              Dismiss
-                            </button>
-                          </div>
-                        </div>
-                        <pre className="mono min-h-0 flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-800">
-                          {previewError}
-                        </pre>
+                      <div className="absolute inset-0 flex items-center justify-center bg-[#FAFAFA] p-6 overflow-y-auto z-20">
+                        <PreviewErrorCard
+                          errorText={previewError}
+                          onBackToEditor={() => setView("code")}
+                          onDismiss={() => setPreviewError(null)}
+                          onOpenInNewTab={() => {
+                            const href = toPreviewHref(previewPath);
+                            if (!href) return;
+                            window.open(href, "_blank", "noopener,noreferrer");
+                          }}
+                          onRestoreDependencies={async () => {
+                            const currentRec = projectRecords.find((p) => p.id === activeProjectId);
+                            const snapName = currentRec?.snapshotName || (activeProjectId ? `proj-snap-${activeProjectId}` : undefined);
+                            if (!api?.restoreDependencies) return;
+                            const res = await api.restoreDependencies(snapName);
+                            if (res.ok) {
+                              const updatedStatus = await api.getStatus();
+                              setStatus(updatedStatus);
+                              setPreviewError(null);
+                              schedulePreviewReload();
+                            }
+                          }}
+                          onInstallDependencies={() => {
+                            setPreviewError(null);
+                            setTerminalInitialCommand("composer install");
+                            setActiveFloatingPanel("terminal");
+                          }}
+                        />
                       </div>
                     ) : null}
                     {buildState === "building" || buildState === "installing" ? (
