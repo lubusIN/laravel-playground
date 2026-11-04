@@ -237,5 +237,31 @@ describe("FloatingDock component", () => {
     expect(layoutIdx).toBeGreaterThan(inputIdx);
     expect(minimizeIdx).toBeGreaterThan(layoutIdx);
   });
+
+  it("ensures the New button popup menu is positioned at the standard modal position above the floating bar without clipping", () => {
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+
+    // Must NOT have overflow-x-auto on the toolbar row (which computes overflow-y: auto and clips popups)
+    expect(content).not.toMatch(/px-3\.5 py-2.*overflow-x-auto/);
+
+    // Row 2 toolbar must use overflow-visible
+    expect(content).toContain("overflow-visible relative transition-all");
+
+    // The New project popup modal must be positioned at the same standard floating modal position with min-content width
+    expect(content).toContain("fixed bottom-[156px] left-1/2 -translate-x-1/2");
+    expect(content).toContain("w-min");
+
+    // The New button and menu structure
+    expect(content).toContain('ref={newMenuRef}');
+    expect(content).toContain('ref={newButtonRef}');
+    expect(content).toContain('aria-haspopup="menu"');
+    expect(content).toContain('aria-controls="new-project-menu"');
+    expect(content).toContain('id="new-project-menu"');
+    expect(content).toContain('role="menu"');
+    expect(content).toContain("New Project");
+    expect(content).toContain("Duplicate Current");
+    expect(content).toContain("Import ZIP");
+  });
 });
 

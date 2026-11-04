@@ -56,6 +56,7 @@ export function FloatingDock({
 }) {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
+  const newButtonRef = useRef<HTMLButtonElement | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
   const toolsGroupRef = useRef<HTMLDivElement | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
@@ -101,20 +102,29 @@ export function FloatingDock({
 
   useEffect(() => {
     if (!newMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (newMenuRef.current && !newMenuRef.current.contains(e.target as Node)) {
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node;
+      if (
+        newMenuRef.current &&
+        !newMenuRef.current.contains(target) &&
+        newButtonRef.current &&
+        !newButtonRef.current.contains(target)
+      ) {
         setNewMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setNewMenuOpen(false);
+        newButtonRef.current?.focus();
       }
     };
     window.addEventListener("mousedown", onDown);
+    window.addEventListener("touchstart", onDown);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("touchstart", onDown);
       window.removeEventListener("keydown", onKey);
     };
   }, [newMenuOpen]);
@@ -141,11 +151,92 @@ export function FloatingDock({
   }
 
   return (
-    <nav
-      ref={dockRef}
-      aria-label="Playground Toolbar"
-      className="fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none"
-    >
+    <>
+      {/* New Project Floating Modal (Positioned at standard floating modal position: bottom-[156px] left-1/2 -translate-x-1/2 with min-content width) */}
+      {newMenuOpen ? (
+        <div
+          ref={newMenuRef}
+          id="new-project-menu"
+          className="fixed bottom-[156px] left-1/2 -translate-x-1/2 z-40 w-min max-w-[94vw] overflow-hidden rounded-2xl border border-slate-200 bg-white p-2 text-slate-800 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 text-xs animate-in fade-in zoom-in-95 duration-150 select-none font-sans"
+          role="menu"
+          aria-label="New project options"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+            role="menuitem"
+            onClick={() => {
+              setNewMenuOpen(false);
+              if (onNewProject) {
+                onNewProject();
+              } else {
+                onReset();
+              }
+            }}
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-50 text-[#ff2d20] group-hover:bg-red-100/70 transition shrink-0">
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+              </svg>
+            </div>
+            <div className="min-w-0 whitespace-nowrap">
+              <div className="text-xs font-semibold text-slate-900">New Project</div>
+              <div className="text-[11px] text-slate-500">Create a new Laravel project</div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+            role="menuitem"
+            onClick={() => {
+              setNewMenuOpen(false);
+              onDuplicate();
+            }}
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect width="13" height="13" x="9" y="9" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+            </div>
+            <div className="min-w-0 whitespace-nowrap">
+              <div className="text-xs font-semibold text-slate-900">Duplicate Current</div>
+              <div className="text-[11px] text-slate-500">Clone workspace into snapshots</div>
+            </div>
+          </button>
+
+          <div className="my-1 border-t border-slate-100" />
+
+          <button
+            type="button"
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+            role="menuitem"
+            onClick={() => {
+              setNewMenuOpen(false);
+              onOpenImport();
+            }}
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
+              </svg>
+            </div>
+            <div className="min-w-0 whitespace-nowrap">
+              <div className="text-xs font-semibold text-slate-900">Import ZIP</div>
+              <div className="text-[11px] text-slate-500">Load workspace archive</div>
+            </div>
+          </button>
+        </div>
+      ) : null}
+
+      <nav
+        ref={dockRef}
+        aria-label="Playground Toolbar"
+        className="fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none"
+      >
+
       {/* Row 1: Address Bar & Status */}
       <div className="flex items-center gap-2 px-3.5 py-2 w-full">
         {/* Reload Preview Button */}
@@ -245,102 +336,40 @@ export function FloatingDock({
           }}
         >
           <div
-            className={`border-t border-white/10 flex items-center gap-1.5 sm:gap-2 px-3.5 py-2 overflow-x-auto scrollbar-none flex-nowrap relative transition-all duration-300 ease-in-out ${
+            className={`border-t border-white/10 flex items-center gap-1.5 sm:gap-2 px-3.5 py-2 overflow-visible relative transition-all duration-300 ease-in-out ${
               minimized
                 ? "opacity-0 -translate-y-2 pointer-events-none"
                 : "opacity-100 translate-y-0"
             }`}
           >
-            {/* + New Button with Menu */}
-            <div className="relative shrink-0" ref={newMenuRef}>
-                <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-3.5 py-1.5 text-white shadow-sm transition shrink-0 group min-w-[54px] ${
-                    newMenuOpen ? "bg-[#e02619] ring-2 ring-white/20" : "bg-[#ff2d20] hover:bg-[#e02619]"
-                  }`}
-                  title="New project options"
-                  aria-haspopup="menu"
-                  aria-expanded={newMenuOpen}
-                  onClick={() => {
-                    setNewMenuOpen((v) => !v);
-                  }}
-                >
-                  <svg className="h-[18px] w-[18px] group-hover:scale-110 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                  </svg>
-                  <span className="text-[11px] font-bold tracking-tight mt-1">New</span>
-                </button>
-
-                {newMenuOpen ? (
-                  <div
-                    className="absolute left-0 bottom-full mb-3 w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 text-slate-800 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 z-50 text-xs animate-in zoom-in-95 duration-150"
-                    role="menu"
-                  >
-                    <button
-                      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-                      role="menuitem"
-                      onClick={() => {
-                        setNewMenuOpen(false);
-                        if (onNewProject) {
-                          onNewProject();
-                        } else {
-                          onReset();
-                        }
-                      }}
-                    >
-                      <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-50 text-[#ff2d20] group-hover:bg-red-100/70 transition shrink-0">
-                        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-slate-900">New Project</div>
-                        <div className="text-[11px] text-slate-500">Create a new Laravel project</div>
-                      </div>
-                    </button>
-
-                    <button
-                      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-                      role="menuitem"
-                      onClick={() => {
-                        setNewMenuOpen(false);
-                        onDuplicate();
-                      }}
-                    >
-                      <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
-                        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <rect width="13" height="13" x="9" y="9" rx="2" ry="2" />
-                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-slate-900">Duplicate Current</div>
-                        <div className="text-[11px] text-slate-500">Clone workspace into snapshots</div>
-                      </div>
-                    </button>
-
-                    <div className="my-1 border-t border-slate-100" />
-
-                    <button
-                      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-                      role="menuitem"
-                      onClick={() => {
-                        setNewMenuOpen(false);
-                        onOpenImport();
-                      }}
-                    >
-                      <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
-                        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-slate-900">Import ZIP</div>
-                        <div className="text-[11px] text-slate-500">Load workspace archive</div>
-                      </div>
-                    </button>
-                  </div>
-                ) : null}
-              </div>
+            {/* + New Button */}
+            <div className="relative shrink-0">
+              <button
+                ref={newButtonRef}
+                type="button"
+                className={`flex flex-col items-center justify-center rounded-xl px-3.5 py-1.5 text-white shadow-sm transition shrink-0 group min-w-[54px] ${
+                  newMenuOpen ? "bg-[#e02619] ring-2 ring-white/20" : "bg-[#ff2d20] hover:bg-[#e02619]"
+                }`}
+                title="New project options"
+                aria-haspopup="menu"
+                aria-expanded={newMenuOpen}
+                aria-controls="new-project-menu"
+                onClick={() => {
+                  setNewMenuOpen((v) => {
+                    const next = !v;
+                    if (next && activePanel) {
+                      setActivePanel(null);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <svg className="h-[18px] w-[18px] group-hover:scale-110 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+                </svg>
+                <span className="text-[11px] font-bold tracking-tight mt-1">New</span>
+              </button>
+            </div>
 
               {/* Context-aware Preview / Editor Toggle */}
               {view === "preview" ? (
@@ -559,5 +588,6 @@ export function FloatingDock({
         </div>
       </div>
     </nav>
+    </>
   );
 }
