@@ -2306,6 +2306,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!status) return;
+    if (status.dependenciesComplete === false || (!status.installedLaravel && (status.hasProject || status.mode === "laravel"))) {
+      setMissingDepsBanner(true);
+    } else if (status.dependenciesComplete === true && status.installedLaravel) {
+      setMissingDepsBanner(false);
+    }
+  }, [status]);
+
+  useEffect(() => {
     if (!workspaceMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       const el = workspaceMenuRef.current;

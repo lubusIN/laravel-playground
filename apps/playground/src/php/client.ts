@@ -4,6 +4,8 @@ export type PlaygroundStatus = {
   ready: boolean;
   mode: "laravel" | "stub";
   installedLaravel: boolean;
+  dependenciesComplete?: boolean;
+  missingPackages?: string[];
   hasProject?: boolean;
   rootfsZipAvailable: boolean;
   boot?: { phase: string; message: string; progress: number | null };

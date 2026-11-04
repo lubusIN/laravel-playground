@@ -671,6 +671,8 @@ type BootstrapStatus = {
   ready: boolean;
   mode: "laravel" | "stub";
   installedLaravel: boolean;
+  dependenciesComplete?: boolean;
+  missingPackages?: string[];
   hasProject?: boolean;
   rootfsZipAvailable: boolean;
   boot?: { phase: string; message: string; progress: number | null };
@@ -978,6 +980,95 @@ function checkHasProject(): boolean {
   );
 }
 
+function validateDependenciesInstalled(): { complete: boolean; missingPackages: string[] } {
+  if (!php) return { complete: true, missingPackages: [] };
+
+  const hasAutoload = safeIsFile("/workspace/vendor/autoload.php");
+  const hasLock = safeIsFile("/workspace/composer.lock");
+  const hasJson = safeIsFile("/workspace/composer.json");
+
+  // If neither composer.lock nor composer.json exists, rely on vendor/autoload.php
+  if (!hasLock && !hasJson) {
+    return { complete: hasAutoload, missingPackages: hasAutoload ? [] : ["vendor/autoload.php"] };
+  }
+
+  // If autoload.php is missing entirely while composer file is present, dependencies are incomplete
+  if (!hasAutoload) {
+    const missing: string[] = [];
+    if (hasLock) {
+      try {
+        const rawLock = php.readFileAsText("/workspace/composer.lock");
+        const parsed = JSON.parse(rawLock);
+        const pkgs = Array.isArray(parsed?.packages) ? parsed.packages : [];
+        for (const p of pkgs) {
+          if (p?.name) missing.push(p.name);
+        }
+      } catch {
+        // ignore
+      }
+    } else if (hasJson) {
+      try {
+        const rawJson = php.readFileAsText("/workspace/composer.json");
+        const parsed = JSON.parse(rawJson);
+        const reqs = Object.keys(parsed?.require || {});
+        for (const r of reqs) {
+          if (r !== "php" && !r.startsWith("ext-")) missing.push(r);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { complete: false, missingPackages: missing.length > 0 ? missing : ["vendor/autoload.php"] };
+  }
+
+  // autoload.php exists: verify that declared packages exist on disk
+  if (hasLock) {
+    try {
+      const rawLock = php.readFileAsText("/workspace/composer.lock");
+      const parsed = JSON.parse(rawLock);
+      const pkgs: Array<{ name?: string }> = Array.isArray(parsed?.packages) ? parsed.packages : [];
+      const missing: string[] = [];
+      for (const p of pkgs) {
+        if (!p?.name) continue;
+        const dir = `/workspace/vendor/${p.name}`;
+        if (!safeIsDir(dir)) {
+          missing.push(p.name);
+        }
+      }
+      return {
+        complete: missing.length === 0,
+        missingPackages: missing
+      };
+    } catch {
+      return { complete: true, missingPackages: [] };
+    }
+  }
+
+  if (hasJson) {
+    try {
+      const rawJson = php.readFileAsText("/workspace/composer.json");
+      const parsed = JSON.parse(rawJson);
+      const reqs = Object.keys(parsed?.require || {});
+      const missing: string[] = [];
+      for (const r of reqs) {
+        if (r === "php" || r.startsWith("ext-")) continue;
+        const dir = `/workspace/vendor/${r}`;
+        if (!safeIsDir(dir)) {
+          missing.push(r);
+        }
+      }
+      return {
+        complete: missing.length === 0,
+        missingPackages: missing
+      };
+    } catch {
+      return { complete: true, missingPackages: [] };
+    }
+  }
+
+  return { complete: true, missingPackages: [] };
+}
+
 async function ensureAdminerTools(): Promise<boolean> {
   await init();
   const wrapperPath = "/workspace/public/__tools__/adminer.php";
@@ -1072,7 +1163,8 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       await installRootfsSample(await fetchRootfsSample());
     }
 
-    installedLaravel = safeIsFile("/workspace/vendor/autoload.php");
+    const depCheck = validateDependenciesInstalled();
+    installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
     if (!installedLaravel) mode = "stub";
 
     // Ensure key files exist in stub mode.
@@ -1109,7 +1201,8 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       // ignore
     }
   } else {
-    installedLaravel = safeIsFile("/workspace/vendor/autoload.php");
+    const depCheck = validateDependenciesInstalled();
+    installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
     mode = installedLaravel ? "laravel" : "stub";
     rootfsZipAvailable = await isRootfsZipAvailable();
 
@@ -1148,6 +1241,9 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
 
   sanitizeComposerAutoloader();
 
+  const depCheck = validateDependenciesInstalled();
+  installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
+  mode = installedLaravel ? "laravel" : "stub";
   const hasProject = checkHasProject();
 
   if (options?.emitReady !== false) {
@@ -1155,6 +1251,8 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       ready: true,
       mode,
       installedLaravel,
+      dependenciesComplete: depCheck.complete,
+      missingPackages: depCheck.missingPackages,
       hasProject,
       rootfsZipAvailable,
       boot: { phase: "ready", message: "Ready", progress: 1 },
@@ -1166,6 +1264,8 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       ready: false,
       mode,
       installedLaravel,
+      dependenciesComplete: depCheck.complete,
+      missingPackages: depCheck.missingPackages,
       hasProject,
       rootfsZipAvailable,
       boot: { phase: "booting-runtime", message: "Restoring workspace…", progress: null },
@@ -1199,13 +1299,13 @@ function shouldSkipPath(absPath: string): boolean {
   return false;
 }
 
-function shouldSkipImportPath(absPath: string): boolean {
+function shouldSkipImportPath(absPath: string, includeVendor: boolean = false): boolean {
   const norm = normalizeTrackedPath(absPath);
   // SQLite database and associated state must be preserved across snapshots and workspace overlays
   if (norm === "database/database.sqlite" || norm.startsWith("database/database.sqlite")) {
     return false;
   }
-  return isExcludedFromTracking(absPath, { includeVendor: false });
+  return isExcludedFromTracking(absPath, { includeVendor });
 }
 
 function shouldSkipBaselinePath(absPath: string, includeVendor: boolean): boolean {
@@ -1243,7 +1343,7 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
   const walk = (abs: string) => {
     try {
       if (!shouldIncludeVendor && abs.startsWith("/workspace/vendor/")) return;
-      if (shouldSkipImportPath(abs)) return;
+      if (shouldSkipImportPath(abs, shouldIncludeVendor)) return;
       if (php.isDir(abs)) {
         let entries: string[] = [];
         try {
@@ -1301,9 +1401,19 @@ async function persistOverlayNow(): Promise<void> {
     }
   }
   persistInFlight = (async () => {
-    const zip = exportOverlayZipBytes();
-    const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
-    await idbPutSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString() });
+    try {
+      const zip = exportOverlayZipBytes();
+      const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
+      await idbPutSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString() });
+    } catch (err: any) {
+      if (err?.name === "QuotaExceededError" || String(err).includes("quota")) {
+        emitWorkerLog("error", "Storage quota exceeded while persisting workspace overlay", { error: String(err) });
+        console.warn("[Worker Persistence] Storage quota exceeded while persisting overlay:", err);
+      } else {
+        emitWorkerLog("error", "Failed to persist workspace overlay", { error: String(err) });
+        console.warn("[Worker Persistence] Failed to persist overlay:", err);
+      }
+    }
   })();
   try {
     await persistInFlight;
@@ -1342,10 +1452,13 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   setBoot({ phase: "restoring-overlay", message: "Restoring workspace…", progress: null });
   const unzipped = unzipSync(rawBytes);
   const entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
-  if (entries.some(([p]) => p.replace(/^\/+/, "").startsWith("vendor/"))) {
+  const hasVendorInZip = entries.some(([p]) => p.replace(/^\/+/, "").startsWith("vendor/"));
+  if (hasVendorInZip) {
     persistVendor = true;
+    await setPersistVendor(true);
   }
-  emitWorkerLog("info", `restoreOverlay: unzipped ${entries.length} files (persistVendor=${persistVendor})`);
+  const shouldIncludeVendor = persistVendor || hasVendorInZip;
+  emitWorkerLog("info", `restoreOverlay: unzipped ${entries.length} files (persistVendor=${persistVendor}, hasVendorInZip=${hasVendorInZip})`);
   const hasApp = entries.some(([p]) => p.includes("Illuminate/Foundation/Application.php"));
   console.log(`[Worker Persistence] restoreOverlay: unzipped ${entries.length} files (persistVendor=${persistVendor}, hasApp=${hasApp})`);
   const total = entries.length || 1;
@@ -1354,7 +1467,7 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   for (const [rel, data] of entries) {
     if (!rel || rel.endsWith("/")) continue;
     const abs = `/workspace/${rel.replace(/^\/+/, "")}`;
-    if (shouldSkipImportPath(abs)) continue;
+    if (shouldSkipImportPath(abs, shouldIncludeVendor)) continue;
     const dir = abs.slice(0, abs.lastIndexOf("/"));
     try {
       if (dir && !createdDirs.has(dir)) {
@@ -2460,7 +2573,20 @@ async function clearWorkspaceContents({ keepMarker }: { keepMarker: boolean }): 
 async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void> {
   await init();
   const mode = options?.mode === "replace" ? "replace" : "merge";
-  const shouldPersistVendor = !!options?.persistVendor;
+
+  const unzipped = unzipSync(new Uint8Array(buffer));
+  const keys = Object.keys(unzipped);
+  const prefix = isProbablyTopDirArchive(keys);
+
+  const hasVendorInZip = keys.some((raw) => {
+    const p = String(raw ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const rel = prefix && p.startsWith(prefix + "/") ? p.slice(prefix.length + 1) : p;
+    return rel.startsWith("vendor/") && !rel.endsWith("/");
+  });
+
+  const shouldPersistVendor = options?.persistVendor !== undefined
+    ? !!options.persistVendor
+    : hasVendorInZip;
 
   // Update settings first so persistence behavior matches the imported workspace.
   await setPersistVendor(shouldPersistVendor);
@@ -2468,10 +2594,6 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     await idbDeleteSnapshot();
     await clearWorkspaceContents({ keepMarker: true });
   }
-
-  const unzipped = unzipSync(new Uint8Array(buffer));
-  const keys = Object.keys(unzipped);
-  const prefix = isProbablyTopDirArchive(keys);
 
   for (const [rawPath, data] of Object.entries(unzipped)) {
     const p = String(rawPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
@@ -2483,7 +2605,7 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     if (!rel) continue;
 
     const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${rel}`);
-    if (shouldSkipImportPath(fullPath)) continue;
+    if (shouldSkipImportPath(fullPath, shouldPersistVendor)) continue;
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir) php.mkdirTree(dir);
     php.writeFile(fullPath, data);
@@ -3495,7 +3617,7 @@ async function runComposer(args: string[]): Promise<ArtisanResult> {
 
     // Normalize args for browser execution
     const normalizedArgs = [...cleanArgs];
-    if (isModifyingCommand && command !== "dump-autoload") {
+    if (isModifyingCommand) {
       if (!normalizedArgs.includes("--no-interaction")) {
         normalizedArgs.push("--no-interaction");
       }
@@ -3653,6 +3775,7 @@ try {
         await setPersistVendor(true);
         await persistOverlayNow();
         await rotatePhpRuntime("composer-package-change");
+        await ensureBootstrapped(ORIGIN, { emitReady: true });
       } else {
         if (exitCode !== 0 && isModifyingCommand) {
           // Rollback corrupted lock/json if failure occurred
@@ -3826,16 +3949,22 @@ async function getStatus(): Promise<BootstrapStatus> {
   init().catch(() => {});
 
   if (status) {
+    const depCheck = validateDependenciesInstalled();
+    const installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
     return {
       ...status,
       hasProject: checkHasProject(),
-      installedLaravel: safeIsFile("/workspace/vendor/autoload.php")
+      installedLaravel,
+      dependenciesComplete: depCheck.complete,
+      missingPackages: depCheck.missingPackages
     };
   }
   return {
     ready: false,
     mode: "stub",
     installedLaravel: false,
+    dependenciesComplete: false,
+    missingPackages: [],
     hasProject: checkHasProject(),
     rootfsZipAvailable: await isRootfsZipAvailable(),
     scope: SCOPE,
@@ -3940,6 +4069,51 @@ const api: ExposedApi = {
 
     if (pathname.startsWith("/__tools__/")) {
       await ensureAdminerTools().catch(() => {});
+    }
+
+    const depCheck = validateDependenciesInstalled();
+    if (!depCheck.complete && !pathname.startsWith("/__tools__/")) {
+      const missingList = depCheck.missingPackages.slice(0, 10).map((p) => `<li>${p}</li>`).join("");
+      const moreCount = depCheck.missingPackages.length > 10 ? `<li>...and ${depCheck.missingPackages.length - 10} more</li>` : "";
+      const bodyHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Composer Dependencies Required</title>
+  <style>
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; box-sizing: border-box; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 1rem; max-width: 560px; width: 100%; padding: 2rem; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5); }
+    h1 { font-size: 1.25rem; font-weight: 700; color: #f59e0b; margin-top: 0; display: flex; align-items: center; gap: 0.5rem; }
+    p { font-size: 0.875rem; color: #94a3b8; line-height: 1.5; margin: 0.75rem 0; }
+    .pkg-box { background: #0f172a; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem 1rem; margin: 1rem 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.8rem; color: #cbd5e1; }
+    ul { margin: 0.5rem 0 0 1.25rem; padding: 0; }
+    li { margin: 0.25rem 0; }
+    .action { font-size: 0.875rem; color: #38bdf8; font-weight: 500; }
+    code { background: #334155; padding: 0.15rem 0.35rem; border-radius: 0.25rem; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Composer Dependencies Required</h1>
+    <p>This project has declared Composer dependencies that are not currently installed in the playground runtime.</p>
+    <div class="pkg-box">
+      <strong>Missing packages (${depCheck.missingPackages.length}):</strong>
+      <ul>${missingList}${moreCount}</ul>
+    </div>
+    <p class="action">Run <code>composer install</code> in the Terminal or click <strong>Install Dependencies</strong> in the playground banner.</p>
+  </div>
+</body>
+</html>`;
+      return {
+        httpStatusCode: 503,
+        headers: {
+          "content-type": ["text/html; charset=utf-8"],
+          "cache-control": ["no-cache"],
+          "access-control-allow-origin": ["*"]
+        },
+        bytes: textEncoder.encode(bodyHtml),
+        errors: ""
+      };
     }
 
     sanitizeComposerAutoloader();
