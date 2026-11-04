@@ -241,6 +241,18 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 self.addEventListener("fetch", (event: FetchEvent) => {
   const url = new URL(event.request.url);
 
+  // 0. Static assets and runtime binaries bypass:
+  // Never intercept ICU binary data, WASM binaries, shared libraries, or local dev ICU endpoints.
+  if (
+    url.pathname.includes("__local_icu_dat__") ||
+    url.pathname.includes("icu-74l") ||
+    url.pathname.endsWith(".dat") ||
+    url.pathname.endsWith(".wasm") ||
+    url.pathname.endsWith(".so")
+  ) {
+    return;
+  }
+
   // 1. Direct preview scope from URL pathname
   const direct = parsePreviewScopeFromPathname(url.pathname);
   let scope = direct?.scope ?? null;

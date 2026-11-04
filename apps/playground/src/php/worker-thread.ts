@@ -1605,6 +1605,24 @@ async function init(): Promise<void> {
       const runtimeId = await createPhpRuntime();
       php = new PHP(runtimeId);
       registerPhpBridge(php);
+
+      // Verify ICU data integrity for ext-intl
+      try {
+        const icuPath = "/internal/shared/icudt74l.dat";
+        if (typeof (php as any).fileExists === "function" && (php as any).fileExists(icuPath)) {
+          const icuBytes: Uint8Array | null = (php as any).readFileAsBuffer(icuPath);
+          if (icuBytes && icuBytes.byteLength >= 16) {
+            const magic = String.fromCharCode(icuBytes[12], icuBytes[13], icuBytes[14], icuBytes[15]);
+            if (magic !== "CmnD") {
+              emitWorkerLog("warn", `ICU data header mismatch (magic=${magic}), intl formatting may fail`);
+            } else {
+              emitWorkerLog("info", `ICU 74 data verified (${icuBytes.byteLength.toLocaleString()} bytes, CmnD valid)`);
+            }
+          }
+        }
+      } catch (err) {
+        // non-fatal check
+      }
       try {
         await php.setSpawnHandler(sandboxedSpawnHandlerFactory(() => Promise.resolve({ php, reap: () => {} })));
       } catch (err) {

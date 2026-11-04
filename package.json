@@ -9,6 +9,7 @@
     "dev": "corepack pnpm -C apps/playground dev",
     "build": "corepack pnpm -r build",
     "test": "corepack pnpm -r test",
+    "test:intl": "node tools/test-intl-smoke.mjs",
     "e2e": "corepack pnpm -C apps/playground test:e2e",
     "base-image": "corepack pnpm -C tools/build-base-image build",
     "companion": "corepack pnpm -C tools/remote-tooling-service start",

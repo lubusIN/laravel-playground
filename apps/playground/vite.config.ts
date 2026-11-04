@@ -18,7 +18,21 @@ const isolationHeaders = {
 
 const require = createRequire(import.meta.url);
 
-function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string }) {
+function findIcuDat(): string | null {
+  try {
+    const pkgPath = require.resolve("@php-wasm/web/package.json");
+    const resolved = path.join(path.dirname(pkgPath), "shared", "icu.dat");
+    if (fs.existsSync(resolved)) return resolved;
+  } catch {}
+
+  const candidates = [
+    path.resolve(__dirname, "../../node_modules/.pnpm/@php-wasm+web@3.1.1/node_modules/@php-wasm/web/shared/icu.dat"),
+    path.resolve(__dirname, "node_modules/@php-wasm/web/shared/icu.dat")
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || null;
+}
+
+function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string; isWorker?: boolean }) {
   const VIRTUAL_ID = "virtual:php-wasm-icu-data";
   const RESOLVED_ID = "\0" + VIRTUAL_ID;
 
@@ -34,18 +48,163 @@ function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string }) {
     load(id: string) {
       if (id !== RESOLVED_ID) return null;
 
-      if (options.icuUrl) {
-        return `export default ${JSON.stringify(options.icuUrl)};`;
-      }
+      const configuredUrl = options.icuUrl ? JSON.stringify(options.icuUrl) : "null";
 
-      if (options.isBuild) {
-        (this as any).error(
-          "Build failed: VITE_ICU_DATA_URL environment variable is required for production builds because icu.dat (29.4 MiB) exceeds Cloudflare Pages' 25 MiB limit.\n" +
-          "Upload icu.dat to Cloudflare R2 using `node tools/prepare-r2-icu.mjs` and configure VITE_ICU_DATA_URL in Cloudflare Pages."
-        );
-      }
+      return `
+// Resilient ICU 74 Data Loader for PHP-WASM
+const CONFIGURED_URL = ${configuredUrl};
+const EXPECTED_SIZE = 30782896;
+const CACHE_NAME = "laravel-playground-icu-v1";
+const CACHE_KEY = "https://laravel-playground.internal/icu-74l-dc778b9f.dat";
 
-      return `export default "/__local_icu_dat__";`;
+const CDN_FALLBACKS = [
+  "https://cdn.jsdelivr.net/npm/@php-wasm/web@3.1.1/shared/icu.dat",
+  "https://unpkg.com/@php-wasm/web@3.1.1/shared/icu.dat"
+];
+
+function isValidIcuBuffer(buf) {
+  if (!buf || buf.byteLength !== EXPECTED_SIZE) return false;
+  const u8 = new Uint8Array(buf);
+  // Byte 12-15 must be ASCII 'CmnD' in ICU Common Data files
+  return u8[12] === 0x43 && u8[13] === 0x6d && u8[14] === 0x6e && u8[15] === 0x44;
+}
+
+async function tryFetchBuffer(url) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") || "";
+    if (ct.includes("text/html")) return null;
+    const buf = await res.arrayBuffer();
+    return isValidIcuBuffer(buf) ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryFetchSplitParts(base) {
+  try {
+    const normalized = base ? base.replace(/\\/+$/, "") : "";
+    const url1 = \`\${normalized}/assets/icu-74l-dc778b9f.part1.dat\`;
+    const url2 = \`\${normalized}/assets/icu-74l-dc778b9f.part2.dat\`;
+    const [res1, res2] = await Promise.all([fetch(url1), fetch(url2)]);
+    if (!res1.ok || !res2.ok) return null;
+    const ct1 = res1.headers.get("content-type") || "";
+    const ct2 = res2.headers.get("content-type") || "";
+    if (ct1.includes("text/html") || ct2.includes("text/html")) return null;
+    const [b1, b2] = await Promise.all([res1.arrayBuffer(), res2.arrayBuffer()]);
+    const total = b1.byteLength + b2.byteLength;
+    if (total !== EXPECTED_SIZE) return null;
+    const combined = new Uint8Array(total);
+    combined.set(new Uint8Array(b1), 0);
+    combined.set(new Uint8Array(b2), b1.byteLength);
+    return isValidIcuBuffer(combined.buffer) ? combined.buffer : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveIcuData() {
+  // 1. Try persistent CacheStorage first for fast offline/reload loads
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const matched = await cache.match(CACHE_KEY);
+      if (matched) {
+        const buf = await matched.arrayBuffer();
+        if (isValidIcuBuffer(buf)) {
+          const blob = new Blob([buf], { type: "application/octet-stream" });
+          return URL.createObjectURL(blob);
+        }
+      }
+    } catch {
+      // cache lookup error is non-fatal
+    }
+  }
+
+  let validBuffer = null;
+
+  // 2. Try user-configured URL if provided (e.g. custom R2 URL)
+  if (CONFIGURED_URL) {
+    validBuffer = await tryFetchBuffer(CONFIGURED_URL);
+    if (!validBuffer) {
+      console.warn("[php-wasm-icu] Configured URL (" + CONFIGURED_URL + ") failed or returned invalid data. Falling back to alternative sources.");
+    }
+  }
+
+  // 3. Try local dev / preview endpoint
+  if (!validBuffer) {
+    validBuffer = await tryFetchBuffer("/__local_icu_dat__");
+  }
+
+  // 4. Try same-origin split static assets (hosted directly on Cloudflare Pages)
+  if (!validBuffer && typeof location !== "undefined") {
+    const origin = location.origin || "";
+    validBuffer = await tryFetchSplitParts(origin);
+  }
+
+  // 5. Try public CDN fallbacks
+  if (!validBuffer) {
+    for (const cdnUrl of CDN_FALLBACKS) {
+      validBuffer = await tryFetchBuffer(cdnUrl);
+      if (validBuffer) break;
+    }
+  }
+
+  // If a valid buffer was retrieved from any source, cache it and return a Blob URL
+  if (validBuffer) {
+    if (typeof caches !== "undefined") {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(CACHE_KEY, new Response(validBuffer, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(validBuffer.byteLength)
+          }
+        }));
+      } catch {
+        // caching failure is non-fatal
+      }
+    }
+    try {
+      const blob = new Blob([validBuffer], { type: "application/octet-stream" });
+      return URL.createObjectURL(blob);
+    } catch {
+      // fallback to CDN URL string if Blob URL creation fails
+    }
+  }
+
+  // Final fallback: return primary CDN URL directly
+  return CDN_FALLBACKS[0];
+}
+
+const icuDataUrl = await resolveIcuData();
+export default icuDataUrl;
+`;
+    },
+    generateBundle(this: any) {
+      if (!options.isBuild || options.isWorker) return;
+      try {
+        const icuPath = findIcuDat();
+        if (icuPath && fs.existsSync(icuPath)) {
+          const fileBuf = fs.readFileSync(icuPath);
+          const half = Math.ceil(fileBuf.length / 2);
+          const part1 = fileBuf.subarray(0, half);
+          const part2 = fileBuf.subarray(half);
+          this.emitFile({
+            type: "asset",
+            fileName: "assets/icu-74l-dc778b9f.part1.dat",
+            source: part1
+          });
+          this.emitFile({
+            type: "asset",
+            fileName: "assets/icu-74l-dc778b9f.part2.dat",
+            source: part2
+          });
+        }
+      } catch (e) {
+        console.warn("[php-wasm-icu] Could not emit split ICU data parts:", e);
+      }
     },
     configureServer(server: any) {
       server.middlewares.use(handleLocalIcu);
@@ -59,20 +218,7 @@ function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string }) {
 function handleLocalIcu(req: any, res: any, next: any) {
   const url = (req.url?.split("?")[0] ?? "");
   if (url === "/__local_icu_dat__") {
-    let finalPath: string | null = null;
-    try {
-      const pkgPath = require.resolve("@php-wasm/web/package.json");
-      const resolved = path.join(path.dirname(pkgPath), "shared", "icu.dat");
-      if (fs.existsSync(resolved)) finalPath = resolved;
-    } catch {}
-
-    if (!finalPath) {
-      const candidates = [
-        path.resolve(__dirname, "../../node_modules/.pnpm/@php-wasm+web@3.1.1/node_modules/@php-wasm/web/shared/icu.dat"),
-        path.resolve(__dirname, "node_modules/@php-wasm/web/shared/icu.dat")
-      ];
-      finalPath = candidates.find(c => fs.existsSync(c)) || null;
-    }
+    const finalPath = findIcuDat();
 
     if (!finalPath) {
       res.statusCode = 404;
@@ -417,7 +563,7 @@ export default defineConfig(({ command }) => {
     worker: {
       format: "es",
       plugins: () => [
-        phpWasmIcuDataPlugin({ isBuild, icuUrl }),
+        phpWasmIcuDataPlugin({ isBuild, icuUrl, isWorker: true }),
         phpWasmAssetUrlFix()
       ]
     }

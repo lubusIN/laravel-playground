@@ -137,6 +137,14 @@ if (hasPhpWorker) {
   hasErrors = true;
 }
 
+const hasIcuSplit1 = files.some((f) => f.relPath.includes("icu-74l") && f.relPath.includes("part1"));
+const hasIcuSplit2 = files.some((f) => f.relPath.includes("icu-74l") && f.relPath.includes("part2"));
+if (hasIcuSplit1 && hasIcuSplit2) {
+  console.log("  ✅ Same-origin ICU 74 data split parts bundled (< 25 MiB each)");
+} else {
+  console.log("  ℹ️ Same-origin ICU split parts omitted; CDN / R2 delivery active");
+}
+
 // 5. Check Cloudflare Pages 25 MiB File Limit
 console.log("\n--- Cloudflare Pages Static Asset Limit Audit (Max 25 MiB / file) ---");
 const exceeding = files.filter((f) => f.size > CLOUDFLARE_PAGES_MAX_FILE_BYTES);
