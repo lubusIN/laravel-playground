@@ -5,6 +5,7 @@ export interface PreviewErrorCardProps {
   onBackToEditor?: () => void;
   onRestoreDependencies?: () => Promise<void> | void;
   onInstallDependencies?: () => void;
+  onBuildAssets?: () => Promise<void> | void;
   onOpenInNewTab?: () => void;
   onDismiss?: () => void;
 }
@@ -14,16 +15,26 @@ export function PreviewErrorCard({
   onBackToEditor,
   onRestoreDependencies,
   onInstallDependencies,
+  onBuildAssets,
   onOpenInNewTab,
   onDismiss
 }: PreviewErrorCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
+  const [isBuilding, setIsBuilding] = useState(false);
+
+  const isMissingViteAssets =
+    /ViteManifestNotFoundException/i.test(errorText) ||
+    /Vite manifest not found/i.test(errorText);
 
   // Extract a clean one-line summary from the error text
   const cleanSummary = (() => {
     if (!errorText) return "Application encountered an unhandled exception.";
+    if (isMissingViteAssets) {
+      const match = errorText.match(/Vite manifest not found at:\s*([^\s\n]+)/i);
+      return match ? `Vite manifest not found at: ${match[1]}` : "Vite manifest not found at /workspace/public/build/manifest.json";
+    }
     const lines = errorText
       .split("\n")
       .map((l) => l.trim())
@@ -40,10 +51,11 @@ export function PreviewErrorCard({
   })();
 
   const isMissingDependency =
-    /class ['"]?[^'"]+['"]? not found/i.test(errorText) ||
-    /failed opening required/i.test(errorText) ||
-    /class "view" does not exist/i.test(errorText) ||
-    /composer detected issues/i.test(errorText);
+    !isMissingViteAssets &&
+    (/class ['"]?[^'"]+['"]? not found/i.test(errorText) ||
+      /failed opening required/i.test(errorText) ||
+      /class "view" does not exist/i.test(errorText) ||
+      /composer detected issues/i.test(errorText));
 
   const handleCopy = async () => {
     try {
@@ -69,14 +81,28 @@ export function PreviewErrorCard({
     }
   };
 
+  const handleBuild = async () => {
+    if (isBuilding) return;
+    setIsBuilding(true);
+    try {
+      if (onBuildAssets) {
+        await onBuildAssets();
+      }
+    } finally {
+      setIsBuilding(false);
+    }
+  };
+
   return (
     <div className="w-[500px] max-w-[90vw] rounded-[12px] border border-[#E5E7EB] bg-white p-6 shadow-[0_1px_3px_rgba(0,0,0,0.05)] text-left font-sans">
       <h2 className="text-[18px] font-semibold text-[#171717] tracking-tight leading-snug">
-        Application error
+        {isMissingViteAssets ? "Frontend assets required" : "Application error"}
       </h2>
 
       <p className="mt-2 text-[14px] font-normal text-[#6B6B6B] leading-relaxed">
-        An unhandled error occurred while rendering the Laravel preview.
+        {isMissingViteAssets
+          ? "Vite build assets are missing. Build frontend assets to view and interact with this application."
+          : "An unhandled error occurred while rendering the Laravel preview."}
       </p>
 
       {/* Concise Error Banner */}
@@ -128,24 +154,46 @@ export function PreviewErrorCard({
       {/* Action Buttons */}
       <div className="mt-6 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => onBackToEditor?.()}
-            className="inline-flex items-center justify-center rounded-lg bg-[#FF2D20] px-4 py-2 text-[13px] font-semibold text-white shadow-2xs hover:bg-[#E02619] transition active:scale-[0.99]"
-          >
-            Back to Editor
-          </button>
+          {isMissingViteAssets ? (
+            <>
+              <button
+                type="button"
+                disabled={isBuilding}
+                onClick={handleBuild}
+                className="inline-flex items-center justify-center rounded-lg bg-[#FF2D20] px-4 py-2 text-[13px] font-semibold text-white shadow-2xs hover:bg-[#E02619] transition active:scale-[0.99] disabled:opacity-50"
+              >
+                {isBuilding ? "Building…" : "Build Assets"}
+              </button>
+              <button
+                type="button"
+                onClick={() => onBackToEditor?.()}
+                className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-semibold text-[#171717] hover:bg-[#F9FAFB] transition"
+              >
+                Back to Editor
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onBackToEditor?.()}
+                className="inline-flex items-center justify-center rounded-lg bg-[#FF2D20] px-4 py-2 text-[13px] font-semibold text-white shadow-2xs hover:bg-[#E02619] transition active:scale-[0.99]"
+              >
+                Back to Editor
+              </button>
 
-          {isMissingDependency ? (
-            <button
-              type="button"
-              disabled={isRestoring}
-              onClick={handleRestore}
-              className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-semibold text-[#171717] hover:bg-[#F9FAFB] transition disabled:opacity-50"
-            >
-              {isRestoring ? "Restoring…" : "Restore Dependencies"}
-            </button>
-          ) : null}
+              {isMissingDependency ? (
+                <button
+                  type="button"
+                  disabled={isRestoring}
+                  onClick={handleRestore}
+                  className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-semibold text-[#171717] hover:bg-[#F9FAFB] transition disabled:opacity-50"
+                >
+                  {isRestoring ? "Restoring…" : "Restore Dependencies"}
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2">

@@ -141,6 +141,7 @@ export type PlaygroundApi = {
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies?(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
+  persistOverlayNow?(): Promise<void>;
   request(req: unknown): Promise<unknown>;
   ensureAdminerTools?(): Promise<boolean>;
 };

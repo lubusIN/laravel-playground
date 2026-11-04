@@ -49,5 +49,19 @@ describe("PreviewErrorCard", () => {
 
     expect(html).toContain("Class &quot;view&quot; does not exist");
   });
+
+  it("detects Vite manifest missing error and offers Build Assets action", () => {
+    const html = renderToString(
+      React.createElement(PreviewErrorCard, {
+        errorText: 'Illuminate\\Foundation\\ViteManifestNotFoundException: Vite manifest not found at: /workspace/public/build/manifest.json',
+        onBackToEditor: vi.fn(),
+        onBuildAssets: vi.fn()
+      })
+    );
+
+    expect(html).toContain("Frontend assets required");
+    expect(html).toContain("Build Assets");
+    expect(html).toContain("Vite manifest not found");
+  });
 });
 

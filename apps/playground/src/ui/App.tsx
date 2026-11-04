@@ -1096,6 +1096,16 @@ export function App() {
       });
 
       if (result.success) {
+        const currentRec = projectRecords.find((p) => p.id === activeProjectId);
+        const snapName = currentRec?.snapshotName || (activeProjectId ? `proj-snap-${activeProjectId}` : undefined);
+        if (snapName && api?.saveSnapshot) {
+          try {
+            await api.saveSnapshot(snapName);
+          } catch (snapErr) {
+            console.warn("Failed to update snapshot after build:", snapErr);
+          }
+        }
+
         setBuildState("completed");
         setAssetsStale(false);
         emitLog(`${prefix} Frontend build completed successfully. Refreshing preview...\r\n`);
@@ -3366,6 +3376,10 @@ export function App() {
                           errorText={previewError}
                           onBackToEditor={() => setView("code")}
                           onDismiss={() => setPreviewError(null)}
+                          onBuildAssets={async () => {
+                            setPreviewError(null);
+                            await handleBuildAssets();
+                          }}
                           onOpenInNewTab={() => {
                             const href = toPreviewHref(previewPath);
                             if (!href) return;

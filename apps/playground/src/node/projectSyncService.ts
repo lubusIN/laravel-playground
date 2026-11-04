@@ -971,10 +971,36 @@ export class ProjectSyncService {
 
     // 2. Validate Vite manifest
     let manifestPath: string | null = null;
+    let buildDir = "/project/public/build";
+    let wsBuildDir = "/workspace/public/build";
+
     if (await fs.exists("/project/public/build/manifest.json")) {
       manifestPath = "/project/public/build/manifest.json";
     } else if (await fs.exists("/project/public/build/.vite/manifest.json")) {
       manifestPath = "/project/public/build/.vite/manifest.json";
+    } else {
+      // Check for custom build directories under /project/public
+      try {
+        const publicEntries = await fs.readdir("/project/public");
+        for (const entry of publicEntries) {
+          if (entry === "." || entry === ".." || entry === "__tools__" || entry === "hot") continue;
+          const candidate1 = `/project/public/${entry}/manifest.json`;
+          const candidate2 = `/project/public/${entry}/.vite/manifest.json`;
+          if (await fs.exists(candidate1)) {
+            manifestPath = candidate1;
+            buildDir = `/project/public/${entry}`;
+            wsBuildDir = `/workspace/public/${entry}`;
+            break;
+          } else if (await fs.exists(candidate2)) {
+            manifestPath = candidate2;
+            buildDir = `/project/public/${entry}`;
+            wsBuildDir = `/workspace/public/${entry}`;
+            break;
+          }
+        }
+      } catch {
+        // ignore readdir failure
+      }
     }
 
     if (!manifestPath) {
@@ -1007,7 +1033,7 @@ export class ProjectSyncService {
       if (!entry.file) {
         throw new Error(`Manifest entry '${key}' is missing required 'file' property`);
       }
-      const assetPath = `/project/public/build/${entry.file}`;
+      const assetPath = `${buildDir}/${entry.file}`;
       if (!(await fs.exists(assetPath))) {
         throw new Error(
           `Manifest entry '${key}' references file '${entry.file}' which does not exist in build output`
@@ -1016,15 +1042,15 @@ export class ProjectSyncService {
     }
 
     // 3. Transactionally copy assets to PHP-WASM
-    await this.api.mkdir("/workspace/public/build").catch(() => {});
-    await this.api.mkdir("/workspace/public/build/assets").catch(() => {});
-    await this.api.mkdir("/workspace/public/build/.vite").catch(() => {});
+    await this.api.mkdir(wsBuildDir).catch(() => {});
+    await this.api.mkdir(`${wsBuildDir}/assets`).catch(() => {});
+    await this.api.mkdir(`${wsBuildDir}/.vite`).catch(() => {});
 
     // Copy manifest(s)
-    await this.api.writeText("/workspace/public/build/manifest.json", manifestText);
-    await this.api.writeText("/workspace/public/build/.vite/manifest.json", manifestText);
+    await this.api.writeText(`${wsBuildDir}/manifest.json`, manifestText);
+    await this.api.writeText(`${wsBuildDir}/.vite/manifest.json`, manifestText);
 
-    // Recursively copy all files under /project/public/build to /workspace/public/build
+    // Recursively copy all files under buildDir to wsBuildDir
     const copiedAssets: string[] = [];
 
     const copyBuildDir = async (vfsDir: string, wsDir: string) => {
@@ -1036,7 +1062,7 @@ export class ProjectSyncService {
       }
 
       for (const entry of entries) {
-        if (vfsDir === "/project/public/build" && (entry === "manifest.json" || entry === ".vite")) {
+        if (vfsDir === buildDir && (entry === "manifest.json" || entry === ".vite")) {
           continue;
         }
 
@@ -1057,13 +1083,22 @@ export class ProjectSyncService {
       }
     };
 
-    await copyBuildDir("/project/public/build", "/workspace/public/build");
+    await copyBuildDir(buildDir, wsBuildDir);
 
     // 4. Remove /workspace/public/hot so Laravel does not attempt dev server routing
     try {
       await this.api.deletePath("/workspace/public/hot");
     } catch {
       // hot file was not present, which is normal
+    }
+
+    // 5. Persist build output durably into IndexedDB workspace overlay
+    if (typeof (this.api as any).persistOverlayNow === "function") {
+      try {
+        await (this.api as any).persistOverlayNow();
+      } catch (persistErr) {
+        console.warn("[ProjectSync] Failed to persist build overlay to IndexedDB:", persistErr);
+      }
     }
 
     return {
@@ -1200,12 +1235,26 @@ export class ProjectSyncService {
       const syncResult = await this.syncFromNode();
 
       appendOutput(
-        `[build] Assets synchronized (${syncResult.copiedAssets.length} asset files). Build completed successfully!\n`
+        `[build] Assets synchronized and saved (${syncResult.copiedAssets.length} asset files). Build completed successfully!\n`
       );
 
       // Read final manifest for return value
-      const manifestText = await this.api.readText("/workspace/public/build/manifest.json");
-      const manifest = JSON.parse(manifestText);
+      let manifestText = "";
+      try {
+        manifestText = await this.api.readText("/workspace/public/build/manifest.json");
+      } catch {
+        try {
+          manifestText = await this.api.readText("/workspace/public/build/.vite/manifest.json");
+        } catch {
+          // ignore
+        }
+      }
+      let manifest: any = {};
+      try {
+        if (manifestText) manifest = JSON.parse(manifestText);
+      } catch {
+        // ignore
+      }
 
       return {
         success: true,

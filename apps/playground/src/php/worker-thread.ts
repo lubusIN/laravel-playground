@@ -803,6 +803,7 @@ type ExposedApi = {
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
+  persistOverlayNow(): Promise<void>;
   request: (req: any) => Promise<any>;
   ensureAdminerTools(): Promise<boolean>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
@@ -1013,6 +1014,10 @@ async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: b
     // If the project already has an active persistent vendor layer,
     // do not overwrite /workspace/vendor/ with base starter files
     if (options?.skipVendor && cleanPath.startsWith("vendor/")) {
+      continue;
+    }
+    // Base starter rootfs.zip must never install or overwrite public/build or public/hot
+    if (cleanPath.startsWith("public/build/") || cleanPath === "public/hot") {
       continue;
     }
 
@@ -1492,6 +1497,10 @@ function shouldSkipImportPath(absPath: string, includeVendor: boolean = false): 
   if (norm === "database/database.sqlite" || norm.startsWith("database/database.sqlite")) {
     return false;
   }
+  // Vite build assets (manifest, compiled css/js, chunks) must be preserved across snapshots and workspace overlays
+  if (norm === "public/build" || norm.startsWith("public/build/")) {
+    return false;
+  }
   return isExcludedFromTracking(absPath, { includeVendor });
 }
 
@@ -1960,21 +1969,23 @@ async function init(): Promise<void> {
           // ignore
         }
       }
-      // Check if persistent vendor exists in IDB overlay or settings before base unpack
+      // Check if persistent vendor or build assets exist in IDB overlay before base unpack
       let hasVendorInIdb = persistVendor;
-      if (!hasVendorInIdb) {
-        try {
-          const snap = await idbGetSnapshot();
-          if (snap?.zip) {
-            const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
-            if (rawBytes && rawBytes.byteLength > 0) {
-              const unzipped = unzipSync(rawBytes);
+      let hasBuildInIdb = false;
+      try {
+        const snap = await idbGetSnapshot();
+        if (snap?.zip) {
+          const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
+          if (rawBytes && rawBytes.byteLength > 0) {
+            const unzipped = unzipSync(rawBytes);
+            if (!hasVendorInIdb) {
               hasVendorInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
             }
+            hasBuildInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("public/build/"));
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore
       }
 
       await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb });
@@ -1982,6 +1993,13 @@ async function init(): Promise<void> {
       await restoreOverlayFromIdb();
       clearLaravelBootstrapCachePhp();
       sanitizeComposerAutoloader();
+      if (safeIsFile("/workspace/public/hot")) {
+        try {
+          php.unlink("/workspace/public/hot");
+        } catch {
+          // ignore
+        }
+      }
       ensurePlaygroundEarlyExceptionGuard();
       // Recompute status and emit ready after overlay restore.
       await ensureBootstrapped(ORIGIN, { emitReady: true });
@@ -4541,6 +4559,7 @@ if (!function_exists('svg')) {
   clearSetupState,
   exportZip,
   restoreDependencies,
+  persistOverlayNow,
   ensureAdminerTools,
   submitTerminalInput,
   cancelTerminalInput,
