@@ -36,6 +36,7 @@ type PersistedSnapshot = {
 type PersistedSettings = {
   version: 1;
   persistVendor: boolean;
+  dependenciesInstalledOnce?: boolean;
   memoryLimit?: string;
   updatedAt: string;
 };
@@ -673,6 +674,8 @@ type BootstrapStatus = {
   installedLaravel: boolean;
   dependenciesComplete?: boolean;
   missingPackages?: string[];
+  dependenciesInstalledOnce?: boolean;
+  hasLocalSnapshot?: boolean;
   hasProject?: boolean;
   rootfsZipAvailable: boolean;
   boot?: { phase: string; message: string; progress: number | null };
@@ -730,6 +733,7 @@ type ExposedApi = {
   saveSetupState(state: any): Promise<void>;
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
+  restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
   request: (req: any) => Promise<any>;
   ensureAdminerTools(): Promise<boolean>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
@@ -757,6 +761,7 @@ let initPromise: Promise<void> | null = null;
 let persistTimer: number | null = null;
 let persistInFlight: Promise<void> | null = null;
 let persistVendor = false;
+let dependenciesInstalledOnce = false;
 let playgroundMemoryLimit = DEFAULT_PHP_MEMORY_LIMIT;
 let persistSuspended = false;
 let boot: BootstrapStatus["boot"] | undefined = undefined;
@@ -1021,20 +1026,71 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
     return { complete: false, missingPackages: missing.length > 0 ? missing : ["vendor/autoload.php"] };
   }
 
-  // autoload.php exists: verify that declared packages exist on disk
+  // autoload.php exists: verify Composer metadata integrity
+  const hasAutoloadReal = safeIsFile("/workspace/vendor/composer/autoload_real.php");
+  const hasInstalledPhp = safeIsFile("/workspace/vendor/composer/installed.php");
+  const hasInstalledJson = safeIsFile("/workspace/vendor/composer/installed.json");
+  if (!hasAutoloadReal && !hasInstalledPhp && !hasInstalledJson) {
+    return { complete: false, missingPackages: ["vendor/composer autoload metadata missing"] };
+  }
+
+  // Check which packages are expected based on lock file / json and installed manifest
   if (hasLock) {
     try {
       const rawLock = php.readFileAsText("/workspace/composer.lock");
-      const parsed = JSON.parse(rawLock);
-      const pkgs: Array<{ name?: string }> = Array.isArray(parsed?.packages) ? parsed.packages : [];
-      const missing: string[] = [];
-      for (const p of pkgs) {
-        if (!p?.name) continue;
-        const dir = `/workspace/vendor/${p.name}`;
-        if (!safeIsDir(dir)) {
-          missing.push(p.name);
+      const parsedLock = JSON.parse(rawLock);
+      const prodPkgs: Array<{ name?: string }> = Array.isArray(parsedLock?.packages) ? parsedLock.packages : [];
+
+      // Check installed.json to see if dev packages were installed or intentionally excluded
+      let checkDevPackages = false;
+      const installedDevNames = new Set<string>();
+      if (hasInstalledJson) {
+        try {
+          const rawInstalled = php.readFileAsText("/workspace/vendor/composer/installed.json");
+          const parsedInstalled = JSON.parse(rawInstalled);
+          if (parsedInstalled?.dev === true) {
+            checkDevPackages = true;
+          }
+          if (Array.isArray(parsedInstalled?.["dev-package-names"])) {
+            for (const dn of parsedInstalled["dev-package-names"]) {
+              installedDevNames.add(dn);
+            }
+          }
+        } catch {
+          // ignore
         }
       }
+
+      const expectedPackages: string[] = [];
+      for (const p of prodPkgs) {
+        if (p?.name) expectedPackages.push(p.name);
+      }
+
+      // Only check dev packages if installed manifest indicates they were installed
+      if (checkDevPackages && Array.isArray(parsedLock?.["packages-dev"])) {
+        for (const dp of parsedLock["packages-dev"]) {
+          if (dp?.name && (installedDevNames.size === 0 || installedDevNames.has(dp.name))) {
+            expectedPackages.push(dp.name);
+          }
+        }
+      }
+
+      const missing: string[] = [];
+      for (const pkgName of expectedPackages) {
+        const dir = `/workspace/vendor/${pkgName}`;
+        if (!safeIsDir(dir)) {
+          missing.push(pkgName);
+          continue;
+        }
+        const hasPkgJson = safeIsFile(`${dir}/composer.json`);
+        if (!hasPkgJson) {
+          const entries = php.listFiles(dir).filter((f) => f !== "." && f !== "..");
+          if (entries.length === 0) {
+            missing.push(pkgName);
+          }
+        }
+      }
+
       return {
         complete: missing.length === 0,
         missingPackages: missing
@@ -1055,6 +1111,14 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
         const dir = `/workspace/vendor/${r}`;
         if (!safeIsDir(dir)) {
           missing.push(r);
+          continue;
+        }
+        const hasPkgJson = safeIsFile(`${dir}/composer.json`);
+        if (!hasPkgJson) {
+          const entries = php.listFiles(dir).filter((f) => f !== "." && f !== "..");
+          if (entries.length === 0) {
+            missing.push(r);
+          }
         }
       }
       return {
@@ -1241,7 +1305,18 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
 
   sanitizeComposerAutoloader();
 
-  const depCheck = validateDependenciesInstalled();
+  let depCheck = validateDependenciesInstalled();
+  if (!depCheck.complete && dependenciesInstalledOnce) {
+    try {
+      const autoRes = await restoreDependencies();
+      if (autoRes.ok) {
+        depCheck = validateDependenciesInstalled();
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
   mode = installedLaravel ? "laravel" : "stub";
   const hasProject = checkHasProject();
@@ -1253,6 +1328,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       installedLaravel,
       dependenciesComplete: depCheck.complete,
       missingPackages: depCheck.missingPackages,
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce,
       hasProject,
       rootfsZipAvailable,
       boot: { phase: "ready", message: "Ready", progress: 1 },
@@ -1266,6 +1342,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
       installedLaravel,
       dependenciesComplete: depCheck.complete,
       missingPackages: depCheck.missingPackages,
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce,
       hasProject,
       rootfsZipAvailable,
       boot: { phase: "booting-runtime", message: "Restoring workspace…", progress: null },
@@ -1338,7 +1415,16 @@ function exportWorkspaceZipBytes(options: { includeVendor: boolean }): Uint8Arra
 
 function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Array {
   const files: Record<string, Uint8Array> = {};
-  const shouldIncludeVendor = options?.includeVendor !== undefined ? !!options.includeVendor : persistVendor;
+  const hasVendorOnDisk = safeIsFile("/workspace/vendor/autoload.php") && safeIsDir("/workspace/vendor");
+  const shouldIncludeVendor = options?.includeVendor !== undefined
+    ? !!options.includeVendor
+    : (persistVendor || hasVendorOnDisk);
+
+  if (hasVendorOnDisk && !persistVendor && options?.includeVendor !== false) {
+    persistVendor = true;
+    dependenciesInstalledOnce = true;
+    setPersistVendor(true, true).catch(() => {});
+  }
 
   const walk = (abs: string) => {
     try {
@@ -1494,6 +1580,7 @@ async function loadSettingsFromIdb(): Promise<void> {
     const s = await idbGetSettings();
     if (s && s.version === 1) {
       persistVendor = !!s.persistVendor;
+      dependenciesInstalledOnce = !!s.dependenciesInstalledOnce;
       if (s.memoryLimit) {
         const norm = normalizeMemoryLimit(s.memoryLimit);
         if (norm) {
@@ -1506,11 +1593,15 @@ async function loadSettingsFromIdb(): Promise<void> {
   }
 }
 
-async function setPersistVendor(next: boolean): Promise<void> {
+async function setPersistVendor(next: boolean, installedOnce?: boolean): Promise<void> {
   persistVendor = !!next;
+  if (installedOnce !== undefined) {
+    dependenciesInstalledOnce = !!installedOnce;
+  }
   await idbPutSettings({
     version: 1,
     persistVendor,
+    dependenciesInstalledOnce,
     memoryLimit: playgroundMemoryLimit,
     updatedAt: new Date().toISOString()
   });
@@ -1530,6 +1621,7 @@ async function setMemoryLimit(limit: string): Promise<SetMemoryResult> {
     await idbPutSettings({
       version: 1,
       persistVendor,
+      dependenciesInstalledOnce,
       memoryLimit: norm,
       updatedAt: new Date().toISOString()
     });
@@ -1623,6 +1715,7 @@ async function rebootWorkspace({ clearOverlay, clearSettings }: { clearOverlay: 
     await idbDeleteSettings();
     await idbDeleteSetupState();
     persistVendor = false;
+    dependenciesInstalledOnce = false;
   }
 
   // Best-effort: wipe the entire workspace tree in one go. This is both faster and more reliable
@@ -2189,6 +2282,78 @@ async function exportSnapshot(name: string): Promise<ArrayBuffer> {
   return snap.zip;
 }
 
+async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }> {
+  await init();
+  const candidates: Array<{ name: string; zip: ArrayBuffer }> = [];
+
+  if (snapshotName) {
+    const sName = sanitizeSnapshotName(snapshotName);
+    if (sName) {
+      const snap = await idbGetNamedSnapshot(sName);
+      if (snap?.zip) candidates.push({ name: sName, zip: snap.zip });
+    }
+  }
+
+  const activeSnap = await idbGetSnapshot();
+  if (activeSnap?.zip) {
+    candidates.push({ name: "active-overlay", zip: activeSnap.zip });
+  }
+
+  try {
+    const allNamed = await idbListNamedSnapshots();
+    for (const item of allNamed) {
+      if (snapshotName && item.name === sanitizeSnapshotName(snapshotName)) continue;
+      const snap = await idbGetNamedSnapshot(item.name);
+      if (snap?.zip) candidates.push({ name: item.name, zip: snap.zip });
+    }
+  } catch {
+    // ignore
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const rawBytes = candidate.zip instanceof ArrayBuffer ? new Uint8Array(candidate.zip) : (candidate.zip as Uint8Array);
+      if (!rawBytes || rawBytes.byteLength === 0) continue;
+      const unzipped = unzipSync(rawBytes);
+      const entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
+      const vendorEntries = entries.filter(([p]) => {
+        const clean = p.replace(/^\/+/, "");
+        return clean.startsWith("vendor/") || clean === "composer.lock" || clean === "composer.json";
+      });
+
+      if (vendorEntries.length === 0) continue;
+
+      emitWorkerLog("info", `Restoring dependencies from snapshot "${candidate.name}" (${vendorEntries.length} files)...`);
+      for (const [rel, data] of vendorEntries) {
+        const cleanRel = rel.replace(/^\/+/, "");
+        const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
+        const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
+        if (dir && !php.isDir(dir)) php.mkdirTree(dir);
+        php.writeFile(fullPath, data);
+      }
+
+      persistVendor = true;
+      dependenciesInstalledOnce = true;
+      await setPersistVendor(true, true);
+      sanitizeComposerAutoloader();
+      clearLaravelBootstrapCachePhp();
+
+      const depCheck = validateDependenciesInstalled();
+      if (depCheck.complete) {
+        await persistOverlayNow();
+        await rotatePhpRuntime("dependencies-restored");
+        await ensureBootstrapped(ORIGIN, { emitReady: true });
+        emitWorkerLog("info", `Successfully restored dependencies from "${candidate.name}"`);
+        return { ok: true };
+      }
+    } catch (err) {
+      emitWorkerLog("warn", `Failed restoring dependencies from candidate "${candidate.name}"`, { error: String(err) });
+    }
+  }
+
+  return { ok: false, error: "No local snapshot found with complete dependencies." };
+}
+
 async function reset(): Promise<void> {
   await rebootWorkspace({ clearOverlay: true, clearSettings: true });
 }
@@ -2588,8 +2753,9 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     ? !!options.persistVendor
     : hasVendorInZip;
 
+  dependenciesInstalledOnce = hasVendorInZip;
   // Update settings first so persistence behavior matches the imported workspace.
-  await setPersistVendor(shouldPersistVendor);
+  await setPersistVendor(shouldPersistVendor, dependenciesInstalledOnce);
   if (mode === "replace") {
     await idbDeleteSnapshot();
     await clearWorkspaceContents({ keepMarker: true });
@@ -3772,7 +3938,8 @@ try {
           }
         }
 
-        await setPersistVendor(true);
+        dependenciesInstalledOnce = true;
+        await setPersistVendor(true, true);
         await persistOverlayNow();
         await rotatePhpRuntime("composer-package-change");
         await ensureBootstrapped(ORIGIN, { emitReady: true });
@@ -3933,6 +4100,17 @@ async function writeText(path: string, text: string): Promise<void> {
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, textEncoder.encode(text));
   schedulePersistOverlay();
+  if (status && (abs.endsWith("/composer.json") || abs.endsWith("/composer.lock"))) {
+    const depCheck = validateDependenciesInstalled();
+    const installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
+    emitStatus({
+      ...status,
+      installedLaravel,
+      dependenciesComplete: depCheck.complete,
+      missingPackages: depCheck.missingPackages,
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce
+    });
+  }
 }
 
 async function writeBinary(path: string, bytes: Uint8Array): Promise<void> {
@@ -3942,6 +4120,17 @@ async function writeBinary(path: string, bytes: Uint8Array): Promise<void> {
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, bytes);
   schedulePersistOverlay();
+  if (status && (abs.endsWith("/composer.json") || abs.endsWith("/composer.lock"))) {
+    const depCheck = validateDependenciesInstalled();
+    const installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
+    emitStatus({
+      ...status,
+      installedLaravel,
+      dependenciesComplete: depCheck.complete,
+      missingPackages: depCheck.missingPackages,
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce
+    });
+  }
 }
 
 async function getStatus(): Promise<BootstrapStatus> {
@@ -3956,7 +4145,8 @@ async function getStatus(): Promise<BootstrapStatus> {
       hasProject: checkHasProject(),
       installedLaravel,
       dependenciesComplete: depCheck.complete,
-      missingPackages: depCheck.missingPackages
+      missingPackages: depCheck.missingPackages,
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce
     };
   }
   return {
@@ -3965,6 +4155,7 @@ async function getStatus(): Promise<BootstrapStatus> {
     installedLaravel: false,
     dependenciesComplete: false,
     missingPackages: [],
+    dependenciesInstalledOnce: !!dependenciesInstalledOnce,
     hasProject: checkHasProject(),
     rootfsZipAvailable: await isRootfsZipAvailable(),
     scope: SCOPE,
@@ -4073,46 +4264,15 @@ const api: ExposedApi = {
 
     const depCheck = validateDependenciesInstalled();
     if (!depCheck.complete && !pathname.startsWith("/__tools__/")) {
-      const missingList = depCheck.missingPackages.slice(0, 10).map((p) => `<li>${p}</li>`).join("");
-      const moreCount = depCheck.missingPackages.length > 10 ? `<li>...and ${depCheck.missingPackages.length - 10} more</li>` : "";
-      const bodyHtml = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Composer Dependencies Required</title>
-  <style>
-    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; box-sizing: border-box; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 1rem; max-width: 560px; width: 100%; padding: 2rem; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5); }
-    h1 { font-size: 1.25rem; font-weight: 700; color: #f59e0b; margin-top: 0; display: flex; align-items: center; gap: 0.5rem; }
-    p { font-size: 0.875rem; color: #94a3b8; line-height: 1.5; margin: 0.75rem 0; }
-    .pkg-box { background: #0f172a; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem 1rem; margin: 1rem 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.8rem; color: #cbd5e1; }
-    ul { margin: 0.5rem 0 0 1.25rem; padding: 0; }
-    li { margin: 0.25rem 0; }
-    .action { font-size: 0.875rem; color: #38bdf8; font-weight: 500; }
-    code { background: #334155; padding: 0.15rem 0.35rem; border-radius: 0.25rem; font-family: monospace; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Composer Dependencies Required</h1>
-    <p>This project has declared Composer dependencies that are not currently installed in the playground runtime.</p>
-    <div class="pkg-box">
-      <strong>Missing packages (${depCheck.missingPackages.length}):</strong>
-      <ul>${missingList}${moreCount}</ul>
-    </div>
-    <p class="action">Run <code>composer install</code> in the Terminal or click <strong>Install Dependencies</strong> in the playground banner.</p>
-  </div>
-</body>
-</html>`;
       return {
         httpStatusCode: 503,
         headers: {
-          "content-type": ["text/html; charset=utf-8"],
+          "content-type": ["text/plain; charset=utf-8"],
           "cache-control": ["no-cache"],
           "access-control-allow-origin": ["*"]
         },
-        bytes: textEncoder.encode(bodyHtml),
-        errors: ""
+        bytes: textEncoder.encode("503 Service Unavailable: Dependencies missing or incomplete."),
+        errors: "Dependencies missing or incomplete."
       };
     }
 
@@ -4219,6 +4379,7 @@ if (!function_exists('svg')) {
   saveSetupState,
   clearSetupState,
   exportZip,
+  restoreDependencies,
   ensureAdminerTools,
   submitTerminalInput,
   cancelTerminalInput,

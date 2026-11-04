@@ -53,15 +53,22 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(workerContent).toContain('safeIsFile("/workspace/composer.json")');
     });
 
-    it("returns HTTP 503 from api.request when dependencies are incomplete", () => {
+    it("returns HTTP 503 from api.request when dependencies are incomplete without injecting dark-blue HTML", () => {
       expect(workerContent).toContain("const depCheck = validateDependenciesInstalled();");
       expect(workerContent).toContain("httpStatusCode: 503");
-      expect(workerContent).toContain("Composer Dependencies Required");
+      expect(workerContent).toContain("503 Service Unavailable: Dependencies missing or incomplete.");
+      expect(workerContent).not.toContain("Composer Dependencies Required");
     });
 
-    it("emits dependenciesComplete and missingPackages in BootstrapStatus", () => {
+    it("emits dependenciesComplete, missingPackages, and dependenciesInstalledOnce in BootstrapStatus", () => {
       expect(workerContent).toContain("dependenciesComplete: depCheck.complete");
       expect(workerContent).toContain("missingPackages: depCheck.missingPackages");
+      expect(workerContent).toContain("dependenciesInstalledOnce: !!dependenciesInstalledOnce");
+    });
+
+    it("exposes restoreDependencies for durable local snapshot recovery", () => {
+      expect(workerContent).toContain("async function restoreDependencies(snapshotName?: string)");
+      expect(workerContent).toContain("restoreDependencies,");
     });
 
     it("triggers ensureBootstrapped after modifying composer operations", () => {
@@ -70,15 +77,23 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
     });
   });
 
-  describe("App.tsx banner integration", () => {
+  describe("Dependency Recovery UI & Preview Integration", () => {
     const appPath = path.resolve(__dirname, "../ui/App.tsx");
     const appContent = fs.readFileSync(appPath, "utf-8");
 
-    it("updates missingDepsBanner when status changes", () => {
+    it("does not render redundant top banner", () => {
+      expect(appContent).not.toContain("missingDepsBanner");
+    });
+
+    it("renders DependencyRecoveryCard in the preview container when dependencies are unavailable", () => {
+      expect(appContent).toContain("<DependencyRecoveryCard");
+      expect(appContent).toContain("dependenciesUnavailable");
       expect(appContent).toContain("status.dependenciesComplete === false");
-      expect(appContent).toContain("setMissingDepsBanner(true)");
-      expect(appContent).toContain("status.dependenciesComplete === true && status.installedLaravel");
-      expect(appContent).toContain("setMissingDepsBanner(false)");
+    });
+
+    it("wires Back to Editor to switch view preserving project state", () => {
+      expect(appContent).toContain('onBackToEditor={() => {');
+      expect(appContent).toContain('setView("code");');
     });
   });
 });

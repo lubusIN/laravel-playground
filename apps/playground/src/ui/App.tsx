@@ -58,6 +58,7 @@ import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { BlueprintModal } from "./components/BlueprintModal";
 import { EmailModal } from "./components/EmailModal";
 import { SiteSettingsModal } from "./components/SiteSettingsModal";
+import { DependencyRecoveryCard } from "./components/DependencyRecoveryCard";
 import { ExportModal } from "./components/ExportModal";
 import {
   ComposerPackagesModal,
@@ -136,7 +137,6 @@ export function App() {
   const [terminalHeight, setTerminalHeight] = useState(220);
   const [bottomTab, setBottomTab] = useState<"terminal" | "logs" | "db">("terminal");
   const [terminalInitialCommand, setTerminalInitialCommand] = useState<string>("php artisan route:list");
-  const [missingDepsBanner, setMissingDepsBanner] = useState<boolean>(false);
   const [logs, setLogs] = useState<Array<import("../php/client").LogEntry>>([]);
   const [logsErrorsOnly, setLogsErrorsOnly] = useState(false);
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
@@ -839,6 +839,20 @@ export function App() {
               console.warn("Snapshot restore failed, continuing with active workspace:", snapErr);
             }
           }
+
+          // On refresh/startup, if dependencies are incomplete, attempt local restoration from snapshot
+          try {
+            const initStatus = await a.getStatus();
+            if (!initStatus.dependenciesComplete && proj.snapshotName && a.restoreDependencies) {
+              const res = await a.restoreDependencies(proj.snapshotName);
+              if (res.ok) {
+                setStatus(await a.getStatus());
+                schedulePreviewReload();
+              }
+            }
+          } catch (autoErr) {
+            console.warn("Initial dependency restoration failed:", autoErr);
+          }
           const freshList = loadProjectRecords();
           const updated = freshList.map((r) => (r.id === proj.id ? { ...r, lastOpenedAt: Date.now() } : r));
           setProjectRecords(updated);
@@ -1343,26 +1357,6 @@ export function App() {
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
       schedulePreviewReload();
-
-      // Check whether Composer dependencies are missing after project import
-      let hasComposerFile = false;
-      try {
-        await api.readText("/workspace/composer.lock");
-        hasComposerFile = true;
-      } catch {
-        try {
-          await api.readText("/workspace/composer.json");
-          hasComposerFile = true;
-        } catch {
-          // neither exists
-        }
-      }
-
-      if (hasComposerFile && !newStatus.installedLaravel) {
-        setMissingDepsBanner(true);
-      } else {
-        setMissingDepsBanner(false);
-      }
 
       if (options.mode === "replace") {
         setDirty(false);
@@ -2306,15 +2300,6 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!status) return;
-    if (status.dependenciesComplete === false || (!status.installedLaravel && (status.hasProject || status.mode === "laravel"))) {
-      setMissingDepsBanner(true);
-    } else if (status.dependenciesComplete === true && status.installedLaravel) {
-      setMissingDepsBanner(false);
-    }
-  }, [status]);
-
-  useEffect(() => {
     if (!workspaceMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       const el = workspaceMenuRef.current;
@@ -2864,7 +2849,6 @@ export function App() {
               setSearchResults(null);
               setExplorerKey((k) => k + 1);
               schedulePreviewReload();
-              setMissingDepsBanner(false);
               setImportOpen(false);
               setImportInitialFile(null);
               setAppScreen("workspace");
@@ -2915,43 +2899,6 @@ export function App() {
           >
             Reload
           </button>
-        </div>
-      ) : null}
-
-      {/* Missing Composer Dependencies Banner */}
-      {missingDepsBanner ? (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center justify-between gap-4 rounded-2xl border border-amber-300 bg-amber-50/95 px-5 py-3 text-xs text-amber-950 shadow-2xl backdrop-blur-md animate-in fade-in slide-in-from-top-4 duration-200 ring-1 ring-black/5 max-w-[90vw] w-[620px]">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 border border-amber-200">
-              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-              </svg>
-            </div>
-            <div>
-              <p className="font-bold text-slate-900 text-xs">Project imported</p>
-              <p className="text-slate-600 text-[11px] mt-0.5">Composer dependencies are not installed.</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              className="rounded-xl bg-[#ff2d20] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#e02619] transition active:scale-[0.98]"
-              onClick={() => {
-                setMissingDepsBanner(false);
-                setTerminalInitialCommand("composer install");
-                setActiveFloatingPanel("terminal");
-              }}
-            >
-              Install Dependencies
-            </button>
-            <button
-              type="button"
-              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
-              onClick={() => setMissingDepsBanner(false)}
-            >
-              Not Now
-            </button>
-          </div>
         </div>
       ) : null}
 
@@ -3257,96 +3204,142 @@ export function App() {
             </div>
           ) : null}
 
-          {/* Preview Iframe (shown if view is "preview" or "split") */}
-          {view !== "code" ? (
-            <div className={`relative min-h-0 min-w-0 bg-white select-auto ${view === "split" ? "w-1/2" : "flex-1"}`}>
-              <iframe
-                key={iframeKey}
-                ref={iframeRef}
-                className="h-full w-full bg-white border-0"
-                src={swControlled && toPreviewHref(previewPath) ? toPreviewHref(previewPath)! : (previewUrl ?? "about:blank")}
-                title="preview"
-                onLoad={() => {
-                  try {
-                    const w = iframeRef.current?.contentWindow;
-                    if (!w) return;
-                    const loc = w.location;
-                    const path = loc.pathname + loc.search + loc.hash;
-                    const basePath = previewBasePath.current;
-                    if (basePath && path.startsWith(basePath)) {
-                      const rel = path.slice(basePath.length) || "/";
-                      setPreviewPath(rel.startsWith("/") ? rel : `/${rel}`);
-                    }
-                    const doc = iframeRef.current?.contentDocument;
-                    if (doc) {
-                      const recordInteraction = () => {
-                        lastPreviewInteractionRef.current = Date.now();
-                      };
-                      doc.addEventListener("input", recordInteraction, { passive: true });
-                      doc.addEventListener("keydown", recordInteraction, { passive: true });
-                      doc.addEventListener("pointerdown", recordInteraction, { passive: true });
-                    }
-                  } catch {
-                    // ignore
-                  } finally {
-                    detectPreviewError();
-                  }
-                }}
-              />
-              {!swControlled ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/40 text-slate-700 backdrop-blur-[2px] z-10 transition-opacity">
-                  <div className="flex items-center gap-2.5 rounded-full bg-white/95 px-4 py-2 shadow-lg ring-1 ring-black/5 text-xs font-medium text-slate-800">
-                    <div className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
-                    <span>Connecting Service Worker runtime…</span>
-                  </div>
-                </div>
-              ) : null}
-              {previewError ? (
-                <div className="absolute inset-0 flex flex-col bg-white/95 p-4 text-slate-900 backdrop-blur z-20">
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="text-sm font-semibold">Preview error</div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        className="rounded-lg border border-red-300 bg-red-50 text-red-700 px-2.5 py-1 text-xs hover:bg-red-100 font-medium"
-                        onClick={() => {
-                          setPreviewError(null);
-                          reset().catch(() => {});
-                        }}
-                        title="Reset the workspace to fresh base image"
-                      >
-                        Reset Playground
-                      </button>
-                      <button
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
-                        onClick={() => {
-                          const href = toPreviewHref(previewPath);
-                          if (!href) return;
-                          window.open(href, "_blank", "noopener,noreferrer");
-                        }}
-                      >
-                        Open
-                      </button>
-                      <button
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
-                        onClick={() => setPreviewError(null)}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </div>
-                  <pre className="mono min-h-0 flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-800">
-                    {previewError}
-                  </pre>
-                </div>
-              ) : null}
-              {buildState === "building" || buildState === "installing" ? (
-                <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 rounded-full bg-slate-900/80 px-3 py-1.5 text-xs text-white shadow-lg backdrop-blur pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150">
-                  <div className="h-3 w-3 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  <span>{buildState === "installing" ? "Compiling & installing assets…" : "Compiling assets with Vite…"}</span>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+          {/* Preview Container (shown if view is "preview" or "split") */}
+          {view !== "code" ? (() => {
+            const dependenciesUnavailable = Boolean(
+              status?.ready && (status.dependenciesComplete === false || (!status.installedLaravel && (status.hasProject || status.mode === "laravel")))
+            );
+            return (
+              <div
+                className={`relative min-h-0 min-w-0 select-auto ${
+                  dependenciesUnavailable
+                    ? "bg-[#FAFAFA] flex items-center justify-center p-6 overflow-y-auto"
+                    : "bg-white"
+                } ${view === "split" ? "w-1/2" : "flex-1"}`}
+              >
+                {dependenciesUnavailable ? (
+                  <DependencyRecoveryCard
+                    status={status}
+                    missingPackages={status?.missingPackages || []}
+                    isScenarioA={!status?.dependenciesInstalledOnce}
+                    hasLocalSnapshot={Boolean(
+                      status?.hasLocalSnapshot ||
+                      projectRecords.find((p) => p.id === activeProjectId)?.snapshotName
+                    )}
+                    onRestoreDependencies={async () => {
+                      const currentRec = projectRecords.find((p) => p.id === activeProjectId);
+                      const snapName = currentRec?.snapshotName || (activeProjectId ? `proj-snap-${activeProjectId}` : undefined);
+                      if (!api?.restoreDependencies) {
+                        return { ok: false, error: "Restore API unavailable" };
+                      }
+                      const res = await api.restoreDependencies(snapName);
+                      if (res.ok) {
+                        const updatedStatus = await api.getStatus();
+                        setStatus(updatedStatus);
+                        schedulePreviewReload();
+                      }
+                      return res;
+                    }}
+                    onInstallDependencies={() => {
+                      setTerminalInitialCommand("composer install");
+                      setActiveFloatingPanel("terminal");
+                    }}
+                    onBackToEditor={() => {
+                      setView("code");
+                    }}
+                  />
+                ) : (
+                  <>
+                    <iframe
+                      key={iframeKey}
+                      ref={iframeRef}
+                      className="h-full w-full bg-white border-0"
+                      src={swControlled && toPreviewHref(previewPath) ? toPreviewHref(previewPath)! : (previewUrl ?? "about:blank")}
+                      title="preview"
+                      onLoad={() => {
+                        try {
+                          const w = iframeRef.current?.contentWindow;
+                          if (!w) return;
+                          const loc = w.location;
+                          const path = loc.pathname + loc.search + loc.hash;
+                          const basePath = previewBasePath.current;
+                          if (basePath && path.startsWith(basePath)) {
+                            const rel = path.slice(basePath.length) || "/";
+                            setPreviewPath(rel.startsWith("/") ? rel : `/${rel}`);
+                          }
+                          const doc = iframeRef.current?.contentDocument;
+                          if (doc) {
+                            const recordInteraction = () => {
+                              lastPreviewInteractionRef.current = Date.now();
+                            };
+                            doc.addEventListener("input", recordInteraction, { passive: true });
+                            doc.addEventListener("keydown", recordInteraction, { passive: true });
+                            doc.addEventListener("pointerdown", recordInteraction, { passive: true });
+                          }
+                        } catch {
+                          // ignore
+                        } finally {
+                          detectPreviewError();
+                        }
+                      }}
+                    />
+                    {!swControlled ? (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/40 text-slate-700 backdrop-blur-[2px] z-10 transition-opacity">
+                        <div className="flex items-center gap-2.5 rounded-full bg-white/95 px-4 py-2 shadow-lg ring-1 ring-black/5 text-xs font-medium text-slate-800">
+                          <div className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
+                          <span>Connecting Service Worker runtime…</span>
+                        </div>
+                      </div>
+                    ) : null}
+                    {previewError ? (
+                      <div className="absolute inset-0 flex flex-col bg-white/95 p-4 text-slate-900 backdrop-blur z-20">
+                        <div className="mb-2 flex items-center justify-between">
+                          <div className="text-sm font-semibold">Preview error</div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              className="rounded-lg border border-red-300 bg-red-50 text-red-700 px-2.5 py-1 text-xs hover:bg-red-100 font-medium"
+                              onClick={() => {
+                                setPreviewError(null);
+                                reset().catch(() => {});
+                              }}
+                              title="Reset the workspace to fresh base image"
+                            >
+                              Reset Playground
+                            </button>
+                            <button
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
+                              onClick={() => {
+                                const href = toPreviewHref(previewPath);
+                                if (!href) return;
+                                window.open(href, "_blank", "noopener,noreferrer");
+                              }}
+                            >
+                              Open
+                            </button>
+                            <button
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs hover:bg-slate-50"
+                              onClick={() => setPreviewError(null)}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                        <pre className="mono min-h-0 flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-800">
+                          {previewError}
+                        </pre>
+                      </div>
+                    ) : null}
+                    {buildState === "building" || buildState === "installing" ? (
+                      <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 rounded-full bg-slate-900/80 px-3 py-1.5 text-xs text-white shadow-lg backdrop-blur pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150">
+                        <div className="h-3 w-3 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+                        <span>{buildState === "installing" ? "Compiling & installing assets…" : "Compiling assets with Vite…"}</span>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            );
+          })() : null}
         </div>
       </div>
 
@@ -3732,7 +3725,6 @@ export function App() {
         setSearchResults(null);
         setExplorerKey((k) => k + 1);
         schedulePreviewReload();
-        setMissingDepsBanner(false);
         setImportOpen(false);
         setImportInitialFile(null);
         setAppScreen("workspace");

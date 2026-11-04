@@ -6,6 +6,8 @@ export type PlaygroundStatus = {
   installedLaravel: boolean;
   dependenciesComplete?: boolean;
   missingPackages?: string[];
+  dependenciesInstalledOnce?: boolean;
+  hasLocalSnapshot?: boolean;
   hasProject?: boolean;
   rootfsZipAvailable: boolean;
   boot?: { phase: string; message: string; progress: number | null };
@@ -138,6 +140,7 @@ export type PlaygroundApi = {
   saveSetupState(state: any): Promise<void>;
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
+  restoreDependencies?(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
   request(req: unknown): Promise<unknown>;
   ensureAdminerTools?(): Promise<boolean>;
 };

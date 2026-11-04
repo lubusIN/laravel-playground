@@ -88,8 +88,8 @@ async function runVendorPersistenceTest() {
   }
   console.log("✅ Dependency validation correctly detected missing laravel/sanctum.\n");
 
-  // Verify preview returns 503 with friendly HTML
-  console.log("--- Step 2: Testing HTTP 503 response for missing dependencies ---");
+  // Verify preview returns 503 and preview DOM renders DependencyRecoveryCard
+  console.log("--- Step 2: Testing HTTP 503 response & DependencyRecoveryCard in Preview ---");
   const reqRes = await page.evaluate(async () => {
     const previewUrl = await window.__lpApi.getPreviewUrl();
     return await window.__lpApi.request({ url: previewUrl });
@@ -97,13 +97,37 @@ async function runVendorPersistenceTest() {
 
   console.log("Preview response status:", reqRes.httpStatusCode);
   const textBody = new TextDecoder().decode(reqRes.bytes);
-  console.log("Contains 'Composer Dependencies Required':", textBody.includes("Composer Dependencies Required"));
-  console.log("Contains 'laravel/sanctum':", textBody.includes("laravel/sanctum"));
+  console.log("Plain 503 text:", textBody.trim());
 
-  if (reqRes.httpStatusCode !== 503 || !textBody.includes("laravel/sanctum")) {
-    throw new Error("Failed: expected HTTP 503 with missing dependency information");
+  if (reqRes.httpStatusCode !== 503 || textBody.includes("<html") || textBody.includes("Composer Dependencies Required")) {
+    throw new Error("Failed: expected HTTP 503 without injected HTML error page");
   }
-  console.log("✅ HTTP 503 boundary correctly prevented crash on missing dependencies.\n");
+
+  // Verify DOM contains DependencyRecoveryCard and no duplicate yellow banner
+  const hasYellowBanner = await page.$eval(
+    "body",
+    (b) => b.innerText.includes("Project imported") && b.innerText.includes("Composer dependencies are not installed.")
+  ).catch(() => false);
+
+  if (hasYellowBanner) {
+    throw new Error("Failed: duplicate top yellow banner should not be displayed");
+  }
+
+  const recoveryCardVisible = await page.waitForSelector("text=Project setup required", { timeout: 5000 }).catch(() => null);
+  if (!recoveryCardVisible) {
+    throw new Error("Failed: DependencyRecoveryCard with 'Project setup required' was not rendered in preview area");
+  }
+  console.log("✅ DependencyRecoveryCard is visible with 'Project setup required' and no duplicate banner.");
+
+  // Test expanding missing packages disclosure
+  await page.click("text=View missing packages");
+  await page.waitForSelector("text=laravel/sanctum", { timeout: 3000 });
+  console.log("✅ Expanded missing packages disclosure and confirmed 'laravel/sanctum' is listed.");
+
+  // Test 'Back to Editor' action
+  await page.click("text=Back to Editor");
+  await page.waitForTimeout(300);
+  console.log("✅ Clicked 'Back to Editor' successfully.\n");
 
   // Step 3: Simulate composer installation of Sanctum and autoloader entry
   console.log("--- Step 3: Installing laravel/sanctum and persisting overlay ---");
@@ -182,6 +206,10 @@ echo "Sanctum restored successfully: " . \\Laravel\\Sanctum\\Sanctum::currentAcc
   console.log("--- Step 4: Browser Refresh (Persistence Verification) ---");
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__lpApi, undefined, { timeout: 60_000 });
+  await page.waitForFunction(async () => {
+    const st = await window.__lpApi.getStatus();
+    return st && st.ready;
+  }, undefined, { timeout: 60_000 });
 
   const statusAfterRefresh = await page.evaluate(async () => {
     return await window.__lpApi.getStatus();
@@ -190,6 +218,21 @@ echo "Sanctum restored successfully: " . \\Laravel\\Sanctum\\Sanctum::currentAcc
   console.log("Status after refresh:");
   console.log("  installedLaravel:", statusAfterRefresh.installedLaravel);
   console.log("  dependenciesComplete:", statusAfterRefresh.dependenciesComplete);
+  console.log("  missingPackages:", statusAfterRefresh.missingPackages);
+
+  if (!statusAfterRefresh.dependenciesComplete) {
+    throw new Error("Failed: dependenciesComplete should be true after refresh");
+  }
+
+  const hasRecoveryCardAfterRefresh = await page.$eval(
+    "body",
+    (b) => b.innerText.includes("Project setup required") || b.innerText.includes("Project dependencies unavailable")
+  ).catch(() => false);
+
+  if (hasRecoveryCardAfterRefresh) {
+    throw new Error("Failed: recovery card should not be visible when dependencies are restored");
+  }
+  console.log("✅ Verified recovery card is NOT displayed after refresh; Preview starts normally.");
 
   const run2 = await page.evaluate(async (code) => {
     return await window.__lpApi.runPhp(["-r", code]);
