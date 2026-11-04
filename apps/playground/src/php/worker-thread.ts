@@ -465,6 +465,14 @@ function ensurePlaygroundEarlyExceptionGuard(): void {
     let content = php.readFileAsText(indexPath);
     if (content.includes("Playground Early Exception Guard")) return;
 
+    const inlineTarget1 = "(require_once __DIR__.'/../bootstrap/app.php')->handleRequest(Request::capture());";
+    const inlineTarget2 = "(require_once __DIR__ . '/../bootstrap/app.php')->handleRequest(Request::capture());";
+    if (content.includes(inlineTarget1)) {
+      content = content.replace(inlineTarget1, "$app = require_once __DIR__.'/../bootstrap/app.php';\n$app->handleRequest(Request::capture());");
+    } else if (content.includes(inlineTarget2)) {
+      content = content.replace(inlineTarget2, "$app = require_once __DIR__ . '/../bootstrap/app.php';\n$app->handleRequest(Request::capture());");
+    }
+
     const target = "$app->handleRequest(Request::capture());";
     const guardCode = `// Playground Early Exception Guard:
 // If an exception occurs before ViewServiceProvider is booted, Laravel's exception handler
@@ -825,6 +833,7 @@ let persistVendor = false;
 let dependenciesInstalledOnce = false;
 let playgroundMemoryLimit = DEFAULT_PHP_MEMORY_LIMIT;
 let persistSuspended = false;
+let workspaceRestored = false;
 let boot: BootstrapStatus["boot"] | undefined = undefined;
 let phpLoaderModule: any | null = null;
 let missingViewHealAttempted = false;
@@ -1352,6 +1361,31 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
 		      const env = upsertEnvText(prevEnv, getPlaygroundEnvOverrides(baseUrl ?? origin));
 		      php.writeFile(envPath, textEncoder.encode(env));
 		      clearLaravelBootstrapCachePhp();
+
+      const indexPath = "/workspace/public/index.php";
+      if (!safeIsFile(indexPath)) {
+        const dir = "/workspace/public";
+        if (!safeIsDir(dir)) php.mkdirTree(dir);
+        php.writeFile(indexPath, textEncoder.encode(`<?php
+use Illuminate\\Foundation\\Application;
+use Illuminate\\Http\\Request;
+
+define('LARAVEL_START', microtime(true));
+
+if (file_exists($maintenance = __DIR__.'/../storage/framework/maintenance.php')) {
+    require $maintenance;
+}
+
+if (file_exists(__DIR__.'/../vendor/autoload.php')) {
+    require __DIR__.'/../vendor/autoload.php';
+}
+
+if (file_exists(__DIR__.'/../bootstrap/app.php')) {
+    $app = require_once __DIR__.'/../bootstrap/app.php';
+    $app->handleRequest(Request::capture());
+}
+`));
+      }
 		      ensurePlaygroundEarlyExceptionGuard();
 
       const dbPath = "/workspace/database/database.sqlite";
@@ -1382,7 +1416,7 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
   ensurePlaygroundEarlyExceptionGuard();
 
   let depCheck = validateDependenciesInstalled();
-  if (!depCheck.complete && dependenciesInstalledOnce) {
+  if (!depCheck.complete && dependenciesInstalledOnce && options?.emitReady !== false) {
     try {
       const autoRes = await restoreDependencies();
       if (autoRes.ok) {
@@ -1544,12 +1578,11 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
 
   const hasApp = !!files["vendor/laravel/framework/src/Illuminate/Foundation/Application.php"];
   emitWorkerLog("info", `exportOverlayZip: collected ${Object.keys(files).length} files (vendor=${shouldIncludeVendor}, hasApp=${hasApp})`);
-  console.log(`[Worker Persistence] exportOverlayZip: collected ${Object.keys(files).length} files (vendor=${shouldIncludeVendor}, hasApp=${hasApp})`);
   return zipSync(files, { level: 0 });
 }
 
 async function persistOverlayNow(): Promise<void> {
-  if (persistSuspended) return;
+  if (persistSuspended || !workspaceRestored) return;
   if (!php) return;
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -1565,6 +1598,7 @@ async function persistOverlayNow(): Promise<void> {
   persistInFlight = (async () => {
     try {
       const zip = exportOverlayZipBytes();
+      if (!zip || zip.byteLength === 0) return;
       const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
       await idbPutSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString() });
     } catch (err: any) {
@@ -1585,7 +1619,7 @@ async function persistOverlayNow(): Promise<void> {
 }
 
 function schedulePersistOverlay(): void {
-  if (persistSuspended) return;
+  if (persistSuspended || !workspaceRestored) return;
   if (persistTimer !== null) return;
   persistTimer = self.setTimeout(() => {
     persistTimer = null;
@@ -1595,12 +1629,6 @@ function schedulePersistOverlay(): void {
 
 async function restoreOverlayFromIdb(): Promise<boolean> {
   const snap = await idbGetSnapshot();
-  console.log("[Worker Persistence] restoreOverlay called, snap=", snap ? {
-    version: snap.version,
-    zipType: Object.prototype.toString.call(snap.zip),
-    isAB: snap.zip instanceof ArrayBuffer,
-    byteLen: (snap.zip as any)?.byteLength
-  } : null);
   if (!snap || snap.version !== 1) return false;
   const rawBytes = snap.zip instanceof ArrayBuffer
     ? new Uint8Array(snap.zip)
@@ -1622,7 +1650,6 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   const shouldIncludeVendor = persistVendor || hasVendorInZip;
   emitWorkerLog("info", `restoreOverlay: unzipped ${entries.length} files (persistVendor=${persistVendor}, hasVendorInZip=${hasVendorInZip})`);
   const hasApp = entries.some(([p]) => p.includes("Illuminate/Foundation/Application.php"));
-  console.log(`[Worker Persistence] restoreOverlay: unzipped ${entries.length} files (persistVendor=${persistVendor}, hasApp=${hasApp})`);
   const total = entries.length || 1;
   let i = 0;
   const createdDirs = new Set<string>();
@@ -1870,6 +1897,7 @@ async function init(): Promise<void> {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
+    persistSuspended = true;
     try {
       baseUrl = BASE_URL;
       absoluteUrl = ABSOLUTE_URL;
@@ -1957,9 +1985,12 @@ async function init(): Promise<void> {
       ensurePlaygroundEarlyExceptionGuard();
       // Recompute status and emit ready after overlay restore.
       await ensureBootstrapped(ORIGIN, { emitReady: true });
+      workspaceRestored = true;
     } catch (e) {
       emitWorkerLog("error", "PHP runtime boot failed", { error: String(e), stack: (e as any)?.stack });
       throw e;
+    } finally {
+      persistSuspended = false;
     }
   })();
 
@@ -2416,7 +2447,7 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
       const entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
       const vendorEntries = entries.filter(([p]) => {
         const clean = p.replace(/^\/+/, "");
-        return clean.startsWith("vendor/") || clean === "composer.lock" || clean === "composer.json";
+        return clean.startsWith("vendor/");
       });
 
       if (vendorEntries.length === 0) continue;
@@ -2438,7 +2469,9 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
 
       const depCheck = validateDependenciesInstalled();
       if (depCheck.complete) {
-        await persistOverlayNow();
+        if (!persistSuspended && workspaceRestored) {
+          await persistOverlayNow();
+        }
         await rotatePhpRuntime("dependencies-restored");
         await ensureBootstrapped(ORIGIN, { emitReady: true });
         emitWorkerLog("info", `Successfully restored dependencies from "${candidate.name}"`);

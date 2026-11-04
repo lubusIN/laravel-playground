@@ -1343,6 +1343,86 @@ export function App() {
     }
   }
 
+  async function handleImportComplete(importedFileName?: string) {
+    if (!api) return;
+    try {
+      const records = loadProjectRecords();
+      let discoveredName = importedFileName ? importedFileName.replace(/\.zip$/i, "") : "";
+      try {
+        const envText = await api.readText("/workspace/.env");
+        const match = envText.match(/^APP_NAME\s*=\s*(.*)$/m);
+        if (match && match[1]) {
+          const raw = match[1].trim().replace(/^['"]|['"]$/g, "");
+          if (raw && raw !== "Laravel" && raw !== "Laravel Playground") {
+            discoveredName = raw;
+          }
+        }
+      } catch {}
+
+      if (!discoveredName) {
+        try {
+          const compText = await api.readText("/workspace/composer.json");
+          const parsed = JSON.parse(compText);
+          if (parsed && typeof parsed.name === "string" && parsed.name) {
+            const pkgPart = parsed.name.includes("/") ? parsed.name.split("/")[1] : parsed.name;
+            if (pkgPart && pkgPart !== "laravel") {
+              discoveredName = pkgPart
+                .split(/[-_]/)
+                .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+                .join(" ");
+            }
+          }
+        } catch {}
+      }
+
+      const finalName = discoveredName || "Imported Project";
+      const newId = `project-${Date.now()}`;
+      const snapName = `proj-snap-${newId}`;
+
+      try {
+        await api.saveSnapshot(snapName);
+      } catch (snapErr) {
+        console.warn("Initial snapshot save for imported project failed:", snapErr);
+      }
+
+      const newRecord: ProjectRecord = {
+        id: newId,
+        name: finalName,
+        createdAt: Date.now(),
+        lastOpenedAt: Date.now(),
+        snapshotName: snapName,
+        environment: { laravelVersion: "12.x", phpVersion: "8.3", database: "sqlite" }
+      };
+
+      const updated = [newRecord, ...records.filter((rec) => rec.id !== newId)];
+      setProjectRecords(updated);
+      saveProjectRecords(updated);
+      setActiveProjectId(newId);
+      setActiveProjectIdState(newId);
+      setProjectName(finalName);
+      saveProjectWorkspaceState(newId, {
+        openFiles: ["/workspace/routes/web.php"],
+        activeFile: "/workspace/routes/web.php",
+        previewPath: "/"
+      });
+
+      const newStatus = await api.getStatus();
+      setStatus(newStatus);
+      setPreviewPath("/");
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      schedulePreviewReload();
+      setImportOpen(false);
+      setImportInitialFile(null);
+      setAppScreen("workspace");
+      await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      refreshChanges().catch(() => {});
+    } catch (err) {
+      console.warn("handleImportComplete error:", err);
+    }
+  }
+
   async function importZip(file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) {
     if (!api) return;
     setImportError(null);
@@ -1351,24 +1431,23 @@ export function App() {
       const buffer = await file.arrayBuffer();
       await api.importZip(buffer, { mode: options.mode, persistVendor: options.persistVendor });
 
-      await refreshProjectName(api);
-      const newStatus = await api.getStatus();
-      setStatus(newStatus);
-      setPreviewPath("/");
-      setFilesIndex(null);
-      setSearchResults(null);
-      setExplorerKey((k) => k + 1);
-      schedulePreviewReload();
-
       if (options.mode === "replace") {
-        setDirty(false);
-        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
-      refreshChanges().catch(() => {});
+        await handleImportComplete(file.name);
       } else {
+        await refreshProjectName(api);
+        const newStatus = await api.getStatus();
+        setStatus(newStatus);
+        setPreviewPath("/");
+        setFilesIndex(null);
+        setSearchResults(null);
+        setExplorerKey((k) => k + 1);
+        schedulePreviewReload();
         await loadFile(api, "/workspace/routes/web.php");
+        refreshChanges().catch(() => {});
+        setImportOpen(false);
+        setImportInitialFile(null);
+        setAppScreen("workspace");
       }
-      refreshChanges().catch(() => {});
-      setImportOpen(false);
     } catch (e) {
       setImportError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2843,19 +2922,7 @@ export function App() {
           onImport={(file, options) => importZip(file, options).catch(() => {})}
           onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
           onSetupComplete={() => {
-            if (!api) return;
-            api.getStatus().then((newStatus) => {
-              setStatus(newStatus);
-              setPreviewPath("/");
-              setFilesIndex(null);
-              setSearchResults(null);
-              setExplorerKey((k) => k + 1);
-              schedulePreviewReload();
-              setImportOpen(false);
-              setImportInitialFile(null);
-              setAppScreen("workspace");
-              loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true }).catch(() => {});
-            }).catch(() => {});
+            handleImportComplete(importInitialFile?.name).catch(() => {});
           }}
         />
       </>
@@ -3712,19 +3779,7 @@ export function App() {
     onImport={(file, options) => importZip(file, options).catch(() => {})}
     onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
     onSetupComplete={() => {
-      if (!api) return;
-      api.getStatus().then((newStatus) => {
-        setStatus(newStatus);
-        setPreviewPath("/");
-        setFilesIndex(null);
-        setSearchResults(null);
-        setExplorerKey((k) => k + 1);
-        schedulePreviewReload();
-        setImportOpen(false);
-        setImportInitialFile(null);
-        setAppScreen("workspace");
-        loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true }).catch(() => {});
-      }).catch(() => {});
+      handleImportComplete(importInitialFile?.name).catch(() => {});
     }}
   />
 </>
