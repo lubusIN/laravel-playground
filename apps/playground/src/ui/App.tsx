@@ -19,6 +19,7 @@ import { SnapshotsModal, generateDefaultSnapshotName } from "./components/Snapsh
 import { RenameProjectModal } from "./components/RenameProjectModal";
 import { DeleteProjectModal } from "./components/DeleteProjectModal";
 import { CreateNewProjectModal } from "./components/CreateNewProjectModal";
+import { DuplicateProjectModal } from "./components/DuplicateProjectModal";
 import {
   WelcomeScreen,
   type AdvancedSetupOptions,
@@ -26,7 +27,9 @@ import {
 } from "./components/WelcomeScreen";
 import {
   WorkspaceInitScreen,
-  type LogEntryItem
+  type LogEntryItem,
+  type InitStage,
+  type ProgressState
 } from "./components/WorkspaceInitScreen";
 import {
   loadProjectRecords,
@@ -40,8 +43,13 @@ import {
   removeProjectRecord,
   getProjectWorkspaceState,
   saveProjectWorkspaceState,
+  cloneProjectWorkspaceState,
+  generateProjectSnapshotName,
+  getProjectSnapshotCandidates,
   type ProjectRecord,
-  type ProjectEnvironment
+  type ProjectEnvironment,
+  type ProjectId,
+  type SnapshotId
 } from "./projects/projectService";
 import {
   fileChangeNotifier,
@@ -238,15 +246,25 @@ export function App() {
   );
   const [renameModalOpen, setRenameModalOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [duplicateModalOpen, setDuplicateModalOpen] = useState(false);
+  const [duplicateSourceProject, setDuplicateSourceProject] = useState<ProjectRecord | null>(null);
+  const [duplicateError, setDuplicateError] = useState<string | null>(null);
+  const [switchStages, setSwitchStages] = useState<InitStage[] | null>(null);
+  const [switchProgress, setSwitchProgress] = useState<ProgressState | null>(null);
+  const [switchSourceProjectId, setSwitchSourceProjectId] = useState<string | null>(null);
+  const isSwitchingProjectRef = useRef(false);
   const [createNewProjectModalOpen, setCreateNewProjectModalOpen] = useState(false);
   const [isDuplicatingProject, setIsDuplicatingProject] = useState(false);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [projectToDelete, setProjectToDelete] = useState<ProjectRecord | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const isDeletingProjectRef = useRef(false);
 
   // Screen navigation & startup flow state
   const [appScreen, setAppScreen] = useState<"welcome" | "initializing" | "workspace">(() =>
     initialTargetProject ? "initializing" : "welcome"
   );
-  const [initActionType, setInitActionType] = useState<"new" | "continue" | "import">("continue");
+  const [initActionType, setInitActionType] = useState<"new" | "continue" | "import" | "switch">("continue");
   const [initProjectName, setInitProjectName] = useState<string>(() =>
     initialTargetProject ? initialTargetProject.name : "Laravel"
   );
@@ -692,7 +710,7 @@ export function App() {
   }
 
   async function startInitialization(
-    action: "new" | "continue" | "import",
+    action: "new" | "continue" | "import" | "switch",
     targetProject?: ProjectRecord | null,
     environmentOrOptions?: ProjectEnvironment | AdvancedSetupOptions,
     customName?: string,
@@ -1013,7 +1031,7 @@ export function App() {
   }
 
   async function saveFile() {
-    if (!api) return;
+    if (!api || isDeletingProjectRef.current) return;
     setAutoSaveStatus("saving");
     try {
       await api.writeText(selectedPath, text);
@@ -1996,50 +2014,237 @@ export function App() {
   }
 
   async function duplicateCurrent() {
-    await handleDuplicateProject();
+    handleOpenDuplicateModal();
   }
 
-  async function handleSwitchProject(targetId: string) {
-    if (!api || targetId === activeProjectId) return;
-    const targetProject = projectRecords.find((p) => p.id === targetId);
-    if (!targetProject) return;
+  function handleOpenDuplicateModal(targetProject?: ProjectRecord) {
+    const currentActiveId = activeProjectId || getActiveProjectId();
+    const source = targetProject || projectRecords.find((p) => p.id === currentActiveId) || {
+      id: currentActiveId || `proj-${Date.now()}`,
+      name: projectName,
+      lastOpenedAt: Date.now(),
+      createdAt: Date.now()
+    };
+    setDuplicateSourceProject(source);
+    setDuplicateError(null);
+    setDuplicateModalOpen(true);
+  }
 
-    if (dirty) {
+  async function handleConfirmDuplicate(newName: string): Promise<{ id: string; name: string }> {
+    if (!api) throw new Error("Runtime is not initialized.");
+
+    const source = duplicateSourceProject || projectRecords.find((p) => p.id === activeProjectId);
+    const isCurrentActive = source ? source.id === activeProjectId : true;
+
+    // 1. If duplicating current active project and dirty, save pending file first
+    if (isCurrentActive && dirty) {
       await saveFile();
     }
 
-    setSnapshotsLoading(true);
+    setIsDuplicatingProject(true);
+    setDuplicateError(null);
+
     try {
-      // 1. Persist current active project state
-      const currentRecord = projectRecords.find((p) => p.id === activeProjectId);
-      if (currentRecord) {
-        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
-        await api.saveSnapshot(snapName);
-        currentRecord.snapshotName = snapName;
-        currentRecord.lastOpenedAt = Date.now();
-        saveProjectWorkspaceState(currentRecord.id, {
-          openFiles,
-          activeFile: selectedPath,
-          previewPath
-        });
+      const snapKey = "snap-" + Date.now();
+      const newId = snapKey;
+
+      if (isCurrentActive) {
+        await api.saveSnapshot(snapKey);
+        if (source?.id) {
+          cloneProjectWorkspaceState(source.id, newId);
+        }
+      } else if (source?.snapshotName && api.duplicateSnapshot) {
+        await api.duplicateSnapshot(source.snapshotName, snapKey);
+        cloneProjectWorkspaceState(source.id, newId);
+      } else if (source?.snapshotName) {
+        await api.saveSnapshot(snapKey);
+        cloneProjectWorkspaceState(source.id, newId);
+      } else {
+        await api.saveSnapshot(snapKey);
+        if (source?.id) {
+          cloneProjectWorkspaceState(source.id, newId);
+        }
       }
 
-      // 2. Isolate/clean Node runtime
-      nodeRuntime.cleanProject().catch(() => {});
+      const currentRecords = loadProjectRecords();
+      const newRecord: ProjectRecord = {
+        id: newId,
+        name: newName,
+        snapshotName: snapKey,
+        lastOpenedAt: Date.now(),
+        createdAt: Date.now(),
+        environment: source?.environment
+      };
 
-      // 3. Load target project snapshot
-      const targetSnapName = targetProject.snapshotName || targetProject.id;
-      await api.loadSnapshot(targetSnapName);
+      const updated = [newRecord, ...currentRecords.filter((p) => p.id !== newId)];
+      saveProjectRecords(updated);
+      setProjectRecords(updated);
+      await refreshSnapshots();
 
-      // 4. Update tracking
+      return { id: newRecord.id, name: newName };
+    } catch (err) {
+      console.error("Failed to duplicate project:", err);
+      const msg = err instanceof Error ? err.message : "Failed to duplicate project.";
+      setDuplicateError(msg);
+      throw err;
+    } finally {
+      setIsDuplicatingProject(false);
+    }
+  }
+
+  async function handleSwitchProject(targetId: string) {
+    if (isSwitchingProjectRef.current) return;
+    if (!api) return;
+    if (targetId === activeProjectId && appScreen === "workspace") return;
+
+    const allRecords = loadProjectRecords();
+    const targetProject = allRecords.find((p) => p.id === targetId) || projectRecords.find((p) => p.id === targetId);
+    if (!targetProject) return;
+
+    isSwitchingProjectRef.current = true;
+    const previousProjectId = activeProjectId;
+    setSwitchSourceProjectId(previousProjectId);
+
+    // Save pending changes before switching
+    if (dirty) {
+      try {
+        await saveFile();
+      } catch (saveErr) {
+        console.warn("Could not save dirty file before switching:", saveErr);
+      }
+    }
+
+    // Set screen to initializing with sequential 6 stages
+    const initialStages: InitStage[] = [
+      { id: "metadata", label: "Load project metadata", status: "running" },
+      { id: "runtime", label: "Initialize or prepare PHP runtime when required", status: "pending" },
+      { id: "files", label: "Restore project files and database", status: "pending" },
+      { id: "dependencies", label: "Restore project-specific dependencies and frontend assets when required", status: "pending" },
+      { id: "editor", label: "Prepare Editor and Preview", status: "pending" },
+      { id: "workspace", label: "Open workspace", status: "pending" }
+    ];
+    setSwitchStages(initialStages);
+    setSwitchProgress({ label: "Loading project metadata", pct: null, supportingDetail: null });
+    setInitActionType("switch");
+    setInitProjectName(targetProject.name);
+    setInitError(null);
+    setAppScreen("initializing");
+
+    let currentStageId = "metadata";
+
+    try {
+      // 1. Load project metadata & checkpoint current project
+      currentStageId = "metadata";
+      const currentRecord = allRecords.find((p) => p.id === previousProjectId);
+      if (currentRecord) {
+        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
+        try {
+          await api.saveSnapshot(snapName);
+          currentRecord.snapshotName = snapName;
+          currentRecord.lastOpenedAt = Date.now();
+          saveProjectWorkspaceState(currentRecord.id, {
+            openFiles,
+            activeFile: selectedPath,
+            previewPath
+          });
+          saveProjectRecords(allRecords);
+        } catch (snapErr) {
+          console.warn("Checkpoint before switch warning:", snapErr);
+        }
+      }
+
+      setSwitchStages((prev) =>
+        prev?.map((s) =>
+          s.id === "metadata"
+            ? { ...s, status: "completed" }
+            : s.id === "runtime"
+              ? { ...s, status: "running" }
+              : s
+        ) || null
+      );
+      setSwitchProgress({ label: "Preparing PHP runtime", pct: null, supportingDetail: null });
+
+      // 2. Initialize or prepare PHP runtime when required
+      currentStageId = "runtime";
+      await nodeRuntime.cleanProject().catch(() => {});
+      await api.getStatus();
+
+      setSwitchStages((prev) =>
+        prev?.map((s) =>
+          s.id === "runtime"
+            ? { ...s, status: "completed" }
+            : s.id === "files"
+              ? { ...s, status: "running" }
+              : s
+        ) || null
+      );
+      setSwitchProgress({ label: "Restoring project files and database", pct: null, supportingDetail: null });
+
+      // 3. Restore project files and database
+      currentStageId = "files";
+      const existingSnapshots = await api.listSnapshots().catch(() => []);
+      const targetSnapCandidate = targetProject.snapshotName || generateProjectSnapshotName(targetProject.id);
+      const snapshotExists = existingSnapshots.some((s) => s.name === targetSnapCandidate);
+
+      if (snapshotExists) {
+        await api.loadSnapshot(targetSnapCandidate);
+      } else {
+        // If target snapshot is absent (fresh or deleted), initialize workspace cleanly for target project
+        await api.reset();
+        await api.saveSnapshot(targetSnapCandidate).catch(() => {});
+        targetProject.snapshotName = targetSnapCandidate;
+        saveProjectRecords(allRecords);
+      }
+
+      setSwitchStages((prev) =>
+        prev?.map((s) =>
+          s.id === "files"
+            ? { ...s, status: "completed" }
+            : s.id === "dependencies"
+              ? { ...s, status: "running" }
+              : s
+        ) || null
+      );
+      setSwitchProgress({ label: "Restoring project dependencies and assets", pct: null, supportingDetail: null });
+
+      // 4. Restore project-specific dependencies and frontend assets when required
+      currentStageId = "dependencies";
+      try {
+        const postLoadStatus = await api.getStatus();
+        if (!postLoadStatus.dependenciesComplete && api.restoreDependencies) {
+          const snapCandidate = targetProject.snapshotName || generateProjectSnapshotName(targetProject.id);
+          const res = await api.restoreDependencies(snapCandidate);
+          if (res.ok) {
+            setStatus(await api.getStatus());
+          }
+        }
+      } catch (depErr) {
+        console.warn("Dependency restoration check warning:", depErr);
+      }
+
+      setSwitchStages((prev) =>
+        prev?.map((s) =>
+          s.id === "dependencies"
+            ? { ...s, status: "completed" }
+            : s.id === "editor"
+              ? { ...s, status: "running" }
+              : s
+        ) || null
+      );
+      setSwitchProgress({ label: "Preparing Editor and Preview", pct: null, supportingDetail: null });
+
+      // 5. Prepare Editor and Preview
+      currentStageId = "editor";
       targetProject.lastOpenedAt = Date.now();
       setActiveProjectId(targetProject.id);
       setActiveProjectIdState(targetProject.id);
-      saveProjectRecords(projectRecords);
+      const updatedRecords = allRecords.map((r) =>
+        r.id === targetProject.id ? { ...r, lastOpenedAt: Date.now() } : r
+      );
+      saveProjectRecords(updatedRecords);
+      setProjectRecords(updatedRecords);
       setProjectName(targetProject.name);
 
-      // 5. Reload workspace UI and restore target project tabs & preview
-      setStatus(await api.getStatus());
       const targetWs = getProjectWorkspaceState(targetProject.id);
       const targetFile = targetWs?.activeFile || "/workspace/routes/web.php";
       if (targetWs?.openFiles && targetWs.openFiles.length > 0) {
@@ -2057,12 +2262,39 @@ export function App() {
       setExplorerKey((k) => k + 1);
       setIframeKey((k) => k + 1);
       await loadFile(api, targetFile, { discardCurrentBuffer: true });
+
+      setSwitchStages((prev) =>
+        prev?.map((s) =>
+          s.id === "editor"
+            ? { ...s, status: "completed" }
+            : s.id === "workspace"
+              ? { ...s, status: "running" }
+              : s
+        ) || null
+      );
+      setSwitchProgress({ label: "Opening workspace", pct: 100, supportingDetail: null });
+
+      // 6. Open workspace
+      currentStageId = "workspace";
+      setSwitchStages((prev) =>
+        prev?.map((s) => (s.id === "workspace" ? { ...s, status: "completed" } : s)) || null
+      );
+
+      setStatus(await api.getStatus());
+      setAppScreen("workspace");
+      setSwitchStages(null);
+      setSwitchProgress(null);
+      schedulePreviewReload();
       refreshChanges().catch(() => {});
     } catch (err) {
       console.error("Failed to switch project:", err);
-      alert(err instanceof Error ? err.message : "Failed to switch project.");
+      // Mark failed stage
+      setSwitchStages((prev) =>
+        prev?.map((s) => (s.id === currentStageId ? { ...s, status: "failed" } : s)) || null
+      );
+      setInitError(err instanceof Error ? err.message : "Failed to switch project.");
     } finally {
-      setSnapshotsLoading(false);
+      isSwitchingProjectRef.current = false;
     }
   }
 
@@ -2079,103 +2311,158 @@ export function App() {
   }
 
   async function handleDuplicateProject() {
-    if (!api) return;
-    if (dirty) await saveFile();
+    handleOpenDuplicateModal();
+  }
 
-    setIsDuplicatingProject(true);
+  function handleOpenDeleteModal(targetProject?: ProjectRecord) {
+    const currentActiveId = activeProjectId || getActiveProjectId();
+    const source = targetProject || projectRecords.find((p) => p.id === currentActiveId) || null;
+    setProjectToDelete(source);
+    setDeleteError(null);
+    setDeleteModalOpen(true);
+  }
+
+  async function handleDeleteProject(targetId: string): Promise<void> {
+    if (isDeletingProjectRef.current) return;
+    if (isSwitchingProjectRef.current) return;
+
+    // 1. Prevent background saves or restore operations for this project
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    setAutoSaveStatus("saved");
+
+    const allRecords = loadProjectRecords();
+    const targetRecord = allRecords.find((p) => p.id === targetId) || projectRecords.find((p) => p.id === targetId);
+
+    if (!targetRecord) {
+      const err = new Error("Project not found or already deleted.");
+      setDeleteError(err.message);
+      throw err;
+    }
+
+    const wasActive = targetRecord.id === activeProjectId;
+    if (wasActive) {
+      setDirty(false);
+    }
+
+    isDeletingProjectRef.current = true;
+    setIsDeletingProject(true);
+    setDeleteError(null);
+
     try {
-      const existingNames = projectRecords.map((p) => p.name);
-      const copyName = generateDuplicateName(projectName, existingNames);
-      const snapKey = "snap-" + Date.now();
+      // 2. Clean up associated snapshots safely & idempotently
+      if (api) {
+        const snapCandidates = getProjectSnapshotCandidates(targetRecord);
 
-      await api.saveSnapshot(snapKey);
-
-      const currentRecords = loadProjectRecords();
-      const newRecord: ProjectRecord = {
-        id: snapKey,
-        name: copyName,
-        snapshotName: snapKey,
-        lastOpenedAt: Date.now(),
-        createdAt: Date.now()
-      };
-      const updated = [newRecord, ...currentRecords];
-      saveProjectRecords(updated);
-      setProjectRecords(updated);
-      await refreshSnapshots();
-
-      const wantSwitch = window.confirm(`Project duplicated as "${copyName}". Switch to this project now?`);
-      if (wantSwitch) {
-        await handleSwitchProject(newRecord.id);
+        for (const snapName of snapCandidates) {
+          try {
+            await api.deleteSnapshot(snapName);
+          } catch (snapErr) {
+            console.warn(`[DeleteProject] Snapshot cleanup notice for "${snapName}":`, snapErr);
+          }
+        }
       }
+
+      // 3. Clean up project-specific workspace state and notification state
+      removeProjectWorkspaceState(targetRecord.id);
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.removeItem(`lp_auto_refresh_${targetRecord.id}`);
+        window.localStorage.removeItem(`lp_auto_build_${targetRecord.id}`);
+      }
+      fileChangeNotifier.clearProject(targetRecord.id);
+
+      // 4. Update the project list
+      const remaining = removeProjectRecord(allRecords, targetRecord.id);
+      setProjectRecords(remaining);
+
+      // 5. Active project handling
+      if (wasActive) {
+        if (remaining.length > 0) {
+          // Switch to the next most recently opened project
+          const nextProject = [...remaining].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+          setActiveProjectId(nextProject.id);
+          setActiveProjectIdState(nextProject.id);
+          setProjectName(nextProject.name);
+
+          if (api) {
+            const existingSnapshots = await api.listSnapshots().catch(() => []);
+            const nextSnapCandidate = nextProject.snapshotName || generateProjectSnapshotName(nextProject.id);
+            const snapExists = existingSnapshots.some((s) => s.name === nextSnapCandidate);
+
+            if (snapExists) {
+              await api.loadSnapshot(nextSnapCandidate);
+            } else {
+              // Safe fallback: reset cleanly for next project and checkpoint fresh
+              await api.reset();
+              await api.saveSnapshot(nextSnapCandidate).catch(() => {});
+              nextProject.snapshotName = nextSnapCandidate;
+              saveProjectRecords(remaining);
+            }
+
+            await nodeRuntime.cleanProject().catch(() => {});
+            setStatus(await api.getStatus());
+            const targetWs = getProjectWorkspaceState(nextProject.id);
+            const targetFile = targetWs?.activeFile || "/workspace/routes/web.php";
+            setOpenFiles(targetWs?.openFiles && targetWs.openFiles.length > 0 ? targetWs.openFiles : [targetFile]);
+            setPreviewPath(targetWs?.previewPath || "/");
+            setFilesIndex(null);
+            setSearchResults(null);
+            setExplorerKey((k) => k + 1);
+            setIframeKey((k) => k + 1);
+            await loadFile(api, targetFile, { discardCurrentBuffer: true, setAsOnlyTab: true });
+            refreshChanges().catch(() => {});
+            schedulePreviewReload();
+          }
+        } else {
+          // No remaining projects: clear active references and return to Welcome screen
+          setActiveProjectIdState(null);
+          if (typeof window !== "undefined" && window.localStorage) {
+            window.localStorage.removeItem(STORAGE_KEY_ACTIVE_PROJECT_ID);
+          }
+          if (api) {
+            await api.reset();
+            await nodeRuntime.cleanProject().catch(() => {});
+          }
+          setProjectName("Laravel");
+          setOpenFiles(["/workspace/routes/web.php"]);
+          setSelectedPath("/workspace/routes/web.php");
+          setPreviewPath("/");
+          setFilesIndex(null);
+          setSearchResults(null);
+          setExplorerKey((k) => k + 1);
+          setIframeKey((k) => k + 1);
+          setAppScreen("welcome");
+        }
+      }
+
+      if (api) {
+        await refreshSnapshots().catch(() => {});
+      }
+
+      // 6. Complete and close modal
+      setDeleteModalOpen(false);
+      setProjectToDelete(null);
+      setDeleteError(null);
     } catch (err) {
-      console.error("Failed to duplicate project:", err);
-      alert(err instanceof Error ? err.message : "Failed to duplicate project.");
+      console.error("Failed to delete project:", err);
+      const msg = err instanceof Error ? err.message : "Failed to delete project.";
+      setDeleteError(msg);
+      throw err;
     } finally {
-      setIsDuplicatingProject(false);
+      setIsDeletingProject(false);
+      isDeletingProjectRef.current = false;
     }
   }
 
   async function handleConfirmDeleteProject() {
-    if (!api) return;
-    setIsDeletingProject(true);
+    const targetId = projectToDelete?.id || activeProjectId;
+    if (!targetId) return;
     try {
-      const currentRecord = projectRecords.find((p) => p.id === activeProjectId);
-      const snapNameToDelete = currentRecord?.snapshotName || activeProjectId;
-
-      if (snapNameToDelete) {
-        try {
-          await api.deleteSnapshot(snapNameToDelete);
-        } catch {
-          // ignore
-        }
-      }
-
-      const remaining = removeProjectRecord(projectRecords, activeProjectId || "");
-      setProjectRecords(remaining);
-
-      if (remaining.length > 0) {
-        const nextProject = [...remaining].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
-        setActiveProjectId(nextProject.id);
-        setActiveProjectIdState(nextProject.id);
-        setProjectName(nextProject.name);
-
-        const targetSnap = nextProject.snapshotName || nextProject.id;
-        await api.loadSnapshot(targetSnap);
-        nodeRuntime.cleanProject().catch(() => {});
-        setStatus(await api.getStatus());
-        setPreviewPath("/");
-        setFilesIndex(null);
-        setSearchResults(null);
-        setExplorerKey((k) => k + 1);
-        setIframeKey((k) => k + 1);
-        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
-      refreshChanges().catch(() => {});
-      } else {
-        await api.reset();
-        nodeRuntime.cleanProject().catch(() => {});
-        const defaultName = "Untitled Project";
-        setProjectName(defaultName);
-        const { projects, activeProject } = syncProjectsWithSnapshots([], [], defaultName);
-        setProjectRecords(projects);
-        setActiveProjectId(activeProject.id);
-        setActiveProjectIdState(activeProject.id);
-        setStatus(await api.getStatus());
-        setPreviewPath("/");
-        setFilesIndex(null);
-        setSearchResults(null);
-        setExplorerKey((k) => k + 1);
-        setIframeKey((k) => k + 1);
-        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
-      refreshChanges().catch(() => {});
-      }
-
-      await refreshSnapshots();
-      setDeleteModalOpen(false);
-    } catch (err) {
-      console.error("Failed to delete project:", err);
-      alert(err instanceof Error ? err.message : "Failed to delete project.");
-    } finally {
-      setIsDeletingProject(false);
+      await handleDeleteProject(targetId);
+    } catch {
+      // Handled and displayed inline via deleteError state
     }
   }
 
@@ -2883,37 +3170,14 @@ export function App() {
               alert(err instanceof Error ? err.message : "Failed to rename project.");
             }
           }}
-          onDuplicateProject={async (id) => {
+          onDuplicateProject={(id) => {
             const target = projectRecords.find((p) => p.id === id);
-            if (!target) return;
-            try {
-              const existingNames = projectRecords.map((p) => p.name);
-              const copyName = generateDuplicateName(target.name, existingNames);
-              const snapKey = "snap-" + Date.now();
-              const newRecord: ProjectRecord = {
-                id: snapKey,
-                name: copyName,
-                snapshotName: target.snapshotName ? snapKey : undefined,
-                lastOpenedAt: Date.now(),
-                createdAt: Date.now(),
-                environment: target.environment
-              };
-              const updated = [newRecord, ...projectRecords];
-              saveProjectRecords(updated);
-              setProjectRecords(updated);
-            } catch (err) {
-              alert(err instanceof Error ? err.message : "Failed to duplicate project.");
+            if (target) {
+              handleOpenDuplicateModal(target);
             }
           }}
           onDeleteProject={async (id) => {
-            const target = projectRecords.find((p) => p.id === id);
-            if (target?.snapshotName && api) {
-              try {
-                await api.deleteSnapshot(target.snapshotName);
-              } catch {}
-            }
-            const remaining = removeProjectRecord(projectRecords, id);
-            setProjectRecords(remaining);
+            await handleDeleteProject(id);
           }}
         />
 
@@ -2935,6 +3199,28 @@ export function App() {
             handleImportComplete(importInitialFile?.name).catch(() => {});
           }}
         />
+
+        <DuplicateProjectModal
+          open={duplicateModalOpen}
+          sourceProjectName={duplicateSourceProject?.name || projectName}
+          existingNames={projectRecords.map((p) => p.name)}
+          isDuplicating={isDuplicatingProject}
+          error={duplicateError}
+          onClose={() => {
+            setDuplicateModalOpen(false);
+            setDuplicateError(null);
+          }}
+          onDuplicate={handleConfirmDuplicate}
+          onSwitchToProject={(newProjectId) => {
+            setDuplicateModalOpen(false);
+            const target = projectRecords.find((p) => p.id === newProjectId);
+            if (target) {
+              startInitialization("continue", target);
+            } else {
+              handleSwitchProject(newProjectId);
+            }
+          }}
+        />
       </>
     );
   }
@@ -2947,12 +3233,31 @@ export function App() {
         bootStatus={status?.boot ?? (status?.ready ? { phase: "ready", message: "Ready", progress: 1 } : null)}
         logs={initLogs}
         error={initError || bootError}
+        customStages={switchStages || undefined}
+        customProgressState={switchProgress || undefined}
+        backButtonText={initActionType === "switch" && switchSourceProjectId ? "Return to previous project" : undefined}
         onRetry={() => {
-          startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
+          if (initActionType === "switch") {
+            const target = projectRecords.find((p) => p.name === initProjectName);
+            if (target) {
+              handleSwitchProject(target.id);
+            }
+          } else {
+            startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
+          }
         }}
         onBackToWelcome={() => {
-          setAppScreen("welcome");
-          setInitError(null);
+          if (initActionType === "switch" && switchSourceProjectId) {
+            setInitError(null);
+            setSwitchStages(null);
+            setSwitchProgress(null);
+            handleSwitchProject(switchSourceProjectId);
+          } else {
+            setAppScreen("welcome");
+            setInitError(null);
+            setSwitchStages(null);
+            setSwitchProgress(null);
+          }
         }}
       />
     );
@@ -3000,7 +3305,7 @@ export function App() {
           }}
           onRenameProject={() => setRenameModalOpen(true)}
           onDuplicateProject={() => handleDuplicateProject().catch(() => {})}
-          onDeleteProject={() => setDeleteModalOpen(true)}
+          onDeleteProject={() => handleOpenDeleteModal()}
           onOpenWelcome={() => setAppScreen("welcome")}
           onNewProject={() => setCreateNewProjectModalOpen(true)}
           onReset={() => reset().catch(() => {})}
@@ -3098,13 +3403,13 @@ export function App() {
                     <div className="mono break-words text-[11px] mt-1">{bootError}</div>
                     <div className="mt-2 flex gap-2">
                       <button
-                        className="rounded border border-slate-300 bg-white px-2 py-1 text-xs hover:bg-slate-100"
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs hover:bg-slate-100"
                         onClick={() => window.location.reload()}
                       >
                         Reload
                       </button>
                       <button
-                        className="rounded border border-red-500/40 bg-red-500/20 px-2 py-1 text-xs text-red-700"
+                        className="rounded-lg border border-red-500/40 bg-red-500/20 px-2 py-1 text-xs text-red-700"
                         onClick={() => clearPlaygroundData()}
                       >
                         Clear Data
@@ -3601,10 +3906,34 @@ export function App() {
 
       <DeleteProjectModal
         open={deleteModalOpen}
-        projectName={projectName}
+        projectName={projectToDelete?.name || projectName}
         isDeleting={isDeletingProject}
-        onClose={() => setDeleteModalOpen(false)}
+        error={deleteError}
+        onClose={() => {
+          if (!isDeletingProject) {
+            setDeleteModalOpen(false);
+            setDeleteError(null);
+            setProjectToDelete(null);
+          }
+        }}
         onConfirmDelete={handleConfirmDeleteProject}
+      />
+
+      <DuplicateProjectModal
+        open={duplicateModalOpen}
+        sourceProjectName={duplicateSourceProject?.name || projectName}
+        existingNames={projectRecords.map((p) => p.name)}
+        isDuplicating={isDuplicatingProject}
+        error={duplicateError}
+        onClose={() => {
+          setDuplicateModalOpen(false);
+          setDuplicateError(null);
+        }}
+        onDuplicate={handleConfirmDuplicate}
+        onSwitchToProject={(newProjectId) => {
+          setDuplicateModalOpen(false);
+          handleSwitchProject(newProjectId);
+        }}
       />
 
       <RemoteToolingModal

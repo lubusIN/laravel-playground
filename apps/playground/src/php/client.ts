@@ -134,6 +134,7 @@ export type PlaygroundApi = {
   loadSnapshot(name: string): Promise<void>;
   deleteSnapshot(name: string): Promise<void>;
   renameSnapshot(oldName: string, newName: string): Promise<void>;
+  duplicateSnapshot?(sourceName: string, targetName: string): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
   reset(): Promise<void>;
   getSetupState(): Promise<any | null>;

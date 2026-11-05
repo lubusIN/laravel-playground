@@ -110,7 +110,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
         <div className="text-xs text-muted">Database (SQLite)</div>
         <div className="flex items-center gap-2">
           <button
-            className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
+            className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
             disabled={!previewUrl || adminerState !== "ready"}
             onClick={() => {
               if (api && typeof (api as any).ensureAdminerTools === "function") {
@@ -136,7 +136,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
             Adminer
           </button>
           <button
-            className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
+            className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
             disabled={busy}
             onClick={() => refreshTables().catch(() => {})}
             title="Refresh tables"
@@ -175,7 +175,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
               <div className="text-[11px] font-semibold text-muted">SQL</div>
               <div className="flex items-center gap-2">
                 <button
-                  className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
+                  className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300 disabled:opacity-50"
                   disabled={busy}
                   onClick={() => {
                     const t = "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name;";
@@ -188,7 +188,7 @@ export function DbPanel({ api }: { api: PlaygroundApi }) {
                   Schema
                 </button>
                 <button
-                  className="rounded-md border border-brand/50 bg-brand/10 px-2 py-1 text-xs text-brand hover:border-brand/70 disabled:opacity-50"
+                  className="rounded-lg border border-brand/50 bg-brand/10 px-2 py-1 text-xs text-brand hover:border-brand/70 disabled:opacity-50"
                   disabled={busy || !sql.trim()}
                   onClick={() => runQuery(sql).catch(() => {})}
                 >

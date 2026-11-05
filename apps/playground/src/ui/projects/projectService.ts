@@ -18,10 +18,29 @@ export const DEFAULT_PROJECT_ENVIRONMENT: ProjectEnvironment = {
   database: "sqlite"
 };
 
+export type ProjectId = string & { readonly __brand?: "ProjectId" };
+export type SnapshotId = string & { readonly __brand?: "SnapshotId" };
+
+export function toProjectId(id: string): ProjectId {
+  return id.trim() as ProjectId;
+}
+
+export function toSnapshotId(name: string): SnapshotId {
+  return name.trim() as SnapshotId;
+}
+
+export function generateProjectId(): ProjectId {
+  return `proj-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` as ProjectId;
+}
+
+export function generateProjectSnapshotName(projectId: ProjectId | string): SnapshotId {
+  return `proj-snap-${projectId}` as SnapshotId;
+}
+
 export type ProjectRecord = {
-  id: string;
+  id: ProjectId | string;
   name: string;
-  snapshotName?: string;
+  snapshotName?: SnapshotId | string;
   lastOpenedAt: number;
   createdAt: number;
   environment?: ProjectEnvironment;
@@ -136,9 +155,11 @@ export function syncProjectsWithSnapshots(
     // Check if there is an existing project matching defaultName
     activeProject = updated.find((r) => r.name.toLowerCase() === defaultName.toLowerCase());
     if (!activeProject) {
+      const newProjId = generateProjectId();
       activeProject = {
-        id: `proj-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        id: newProjId,
         name: defaultName,
+        snapshotName: generateProjectSnapshotName(newProjId),
         lastOpenedAt: now,
         createdAt: now
       };
@@ -283,6 +304,36 @@ export function saveProjectWorkspaceState(projectId: string, state: ProjectWorks
 }
 
 /**
+ * Validates project name according to Playground rules:
+ * - Non-empty (after trim)
+ * - Maximum 60 characters
+ * - No illegal filesystem/URL characters: < > : " / \ | ? * or ASCII control characters
+ */
+export function validateProjectName(rawName: string): string | null {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    return "Project name cannot be empty.";
+  }
+  if (trimmed.length > 60) {
+    return "Project name must be 60 characters or less.";
+  }
+  if (/[<>:"/\\|?*\x00-\x1F]/.test(trimmed)) {
+    return 'Project name cannot contain / \\ : * ? " < > |';
+  }
+  return null;
+}
+
+/**
+ * Clones project-specific workspace state from one project to another (e.g. during duplicate).
+ */
+export function cloneProjectWorkspaceState(sourceId: string, targetId: string): void {
+  const state = getProjectWorkspaceState(sourceId);
+  if (state) {
+    saveProjectWorkspaceState(targetId, { ...state });
+  }
+}
+
+/**
  * Remove project-specific workspace state from localStorage.
  */
 export function removeProjectWorkspaceState(projectId: string): void {
@@ -294,6 +345,19 @@ export function removeProjectWorkspaceState(projectId: string): void {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Returns candidate snapshot names for a project.
+ * Guaranteed to NEVER return raw project IDs (e.g. `proj-1793...`), which caused `Snapshot not found` errors.
+ */
+export function getProjectSnapshotCandidates(project: { id: string; snapshotName?: string }): SnapshotId[] {
+  const candidates = new Set<string>();
+  if (project.snapshotName) {
+    candidates.add(project.snapshotName);
+  }
+  candidates.add(generateProjectSnapshotName(project.id));
+  return Array.from(candidates) as SnapshotId[];
 }
 
 /**

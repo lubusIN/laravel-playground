@@ -796,6 +796,7 @@ type ExposedApi = {
   loadSnapshot(name: string): Promise<void>;
   deleteSnapshot(name: string): Promise<void>;
   renameSnapshot(oldName: string, newName: string): Promise<void>;
+  duplicateSnapshot(sourceName: string, targetName: string): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
   reset(): Promise<void>;
   getSetupState(): Promise<any | null>;
@@ -2417,6 +2418,25 @@ async function renameSnapshot(oldName: string, newName: string): Promise<void> {
     zip: snap.zip,
     updatedAt: snap.updatedAt || new Date().toISOString(),
     name: newSanitized
+  });
+}
+
+async function duplicateSnapshot(sourceName: string, targetName: string): Promise<void> {
+  await init();
+  const srcSanitized = sanitizeSnapshotName(sourceName);
+  const tgtSanitized = sanitizeSnapshotName(targetName);
+  if (!srcSanitized) throw new Error("Source snapshot name is required");
+  if (!tgtSanitized) throw new Error("Target snapshot name is required");
+
+  const snap = await idbGetNamedSnapshot(srcSanitized);
+  if (!snap) throw new Error(`Snapshot not found: ${srcSanitized}`);
+
+  const copyZip = snap.zip.slice(0);
+  await idbPutNamedSnapshot({
+    version: 1,
+    zip: copyZip,
+    updatedAt: new Date().toISOString(),
+    name: tgtSanitized
   });
 }
 
@@ -4538,6 +4558,7 @@ if (!function_exists('svg')) {
   loadSnapshot,
   deleteSnapshot,
   renameSnapshot,
+  duplicateSnapshot,
   exportSnapshot,
   readText,
   readBinary,

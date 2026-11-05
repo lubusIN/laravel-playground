@@ -1063,7 +1063,7 @@ export function Terminal({
             <button
               key={ex.label}
               type="button"
-              className="inline-flex shrink-0 items-center rounded-md border border-[#E5E5E5] bg-[#F8F9FA] px-2 py-0.5 font-mono text-[11px] text-[#6B6B6B] hover:border-[#D4D4D4] hover:bg-white hover:text-[#171717] transition cursor-pointer"
+              className="inline-flex shrink-0 items-center rounded-lg border border-[#E5E5E5] bg-[#F8F9FA] px-2 py-0.5 font-mono text-[11px] text-[#6B6B6B] hover:border-[#D4D4D4] hover:bg-white hover:text-[#171717] transition cursor-pointer"
               onClick={() => {
                 setInput(ex.cmd);
                 setTimeout(() => inputRef.current?.focus(), 10);
@@ -1168,7 +1168,7 @@ export function Terminal({
               <div className="flex items-center gap-1.5 shrink-0 font-sans text-xs">
                 <button
                   type="button"
-                  className="rounded px-2 py-0.5 bg-[#171717] text-white hover:bg-[#262626] transition cursor-pointer"
+                  className="rounded-lg px-2 py-0.5 bg-[#171717] text-white hover:bg-[#262626] transition cursor-pointer"
                   onClick={() =>
                     submitPromptAnswer().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))
                   }
@@ -1177,7 +1177,7 @@ export function Terminal({
                 </button>
                 <button
                   type="button"
-                  className="rounded px-2 py-0.5 border border-[#E5E5E5] bg-white text-[#6B6B6B] hover:text-[#171717] transition cursor-pointer"
+                  className="rounded-lg px-2 py-0.5 border border-[#E5E5E5] bg-white text-[#6B6B6B] hover:text-[#171717] transition cursor-pointer"
                   onClick={cancelPrompt}
                 >
                   Cancel
@@ -1189,7 +1189,7 @@ export function Terminal({
             {!busy && !activePrompt && input.trim() && (
               <button
                 type="button"
-                className="hidden sm:inline-flex items-center gap-1 rounded border border-[#E5E5E5] bg-white px-2 py-0.5 text-[11px] font-sans text-[#6B6B6B] hover:text-[#171717] hover:border-[#D4D4D4] transition cursor-pointer shrink-0"
+                className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-[#E5E5E5] bg-white px-2 py-0.5 text-[11px] font-sans text-[#6B6B6B] hover:text-[#171717] hover:border-[#D4D4D4] transition cursor-pointer shrink-0"
                 onClick={() => executeCommand().catch((err) => setLines((prev) => [...prev, `[error] ${String(err)}`]))}
                 title="Execute command (Enter)"
                 aria-label="Execute command"

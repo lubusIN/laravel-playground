@@ -426,7 +426,7 @@ export function ImportZipModal({
 
                 <button
                   type="button"
-                  className="mt-4 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-slate-50 hover:border-slate-300 transition"
+                  className="mt-4 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-slate-50 hover:border-slate-300 transition"
                   onClick={(e) => {
                     e.stopPropagation();
                     inputRef.current?.click();
@@ -983,7 +983,7 @@ export function ImportZipModal({
             <>
               <button
                 type="button"
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={onClose}
               >
                 Cancel
@@ -991,7 +991,7 @@ export function ImportZipModal({
               <button
                 type="button"
                 disabled
-                className="rounded-xl border border-slate-200 bg-slate-100 px-5 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed transition"
+                className="rounded-lg border border-slate-200 bg-slate-100 px-5 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed transition"
               >
                 Import & Set Up
               </button>
@@ -1002,7 +1002,7 @@ export function ImportZipModal({
             <>
               <button
                 type="button"
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={onClose}
               >
                 Cancel
@@ -1010,7 +1010,7 @@ export function ImportZipModal({
               <button
                 type="button"
                 disabled
-                className="rounded-xl border border-red-200 bg-red-50/70 px-5 py-2 text-xs font-semibold text-red-600 cursor-wait transition flex items-center gap-1.5"
+                className="rounded-lg border border-red-200 bg-red-50/70 px-5 py-2 text-xs font-semibold text-red-600 cursor-wait transition flex items-center gap-1.5"
               >
                 <span className="h-3 w-3 animate-spin rounded-full border-2 border-red-600 border-t-transparent" />
                 <span>Analyzing...</span>
@@ -1022,14 +1022,14 @@ export function ImportZipModal({
             <>
               <button
                 type="button"
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={onClose}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="rounded-xl bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition flex items-center gap-1.5"
+                className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition flex items-center gap-1.5"
                 onClick={handleImportAndSetUp}
               >
                 <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1043,7 +1043,7 @@ export function ImportZipModal({
           {stage === "running" && (
             <button
               data-testid="cancel-setup-button"
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
               onClick={() => orchestrator?.cancel()}
             >
               Cancel Setup
@@ -1054,14 +1054,14 @@ export function ImportZipModal({
             <>
               <button
                 type="button"
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={onClose}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={() => setShowLogs(!showLogs)}
               >
                 View Logs
@@ -1071,14 +1071,14 @@ export function ImportZipModal({
                 <>
                   <button
                     type="button"
-                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                     onClick={() => handleSkipStep("database_seed")}
                   >
                     Skip Seeding
                   </button>
                   <button
                     type="button"
-                    className="rounded-xl bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition"
+                    className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition"
                     onClick={() => handleRetrySeeder(Boolean(failedStep?.databaseSnapshotCreated))}
                   >
                     {failedStep?.databaseSnapshotCreated ? "Restore & Retry Seeding" : "Retry Seeding"}
@@ -1088,14 +1088,14 @@ export function ImportZipModal({
                 <>
                   <button
                     type="button"
-                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                     onClick={onClose}
                   >
                     Open Playground
                   </button>
                   <button
                     type="button"
-                    className="rounded-xl bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition"
+                    className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition"
                     onClick={handleRetry}
                   >
                     {isMigrationFailure ? "Retry Migration" : "Retry Step"}
@@ -1108,7 +1108,7 @@ export function ImportZipModal({
           {stage === "completed" && (
             <button
               type="button"
-              className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.98] transition flex items-center gap-1.5"
+              className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.98] transition flex items-center gap-1.5"
               onClick={onClose}
             >
               <span>Open Playground</span>

@@ -683,7 +683,7 @@ export function FloatingLogsCard({
                     <div className="pt-1 flex items-center justify-end">
                       <button
                         type="button"
-                        className="inline-flex items-center gap-1.5 rounded border border-[#E5E5E5] bg-white px-2.5 py-1 text-[12px] font-medium text-[#171717] hover:bg-[#F8F8F8] transition shadow-2xs font-sans cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E5E5] bg-white px-2.5 py-1 text-[12px] font-medium text-[#171717] hover:bg-[#F8F8F8] transition shadow-2xs font-sans cursor-pointer"
                         onClick={() => copyLogItem(item, originalIndex)}
                       >
                         {copiedIndex === originalIndex ? (
@@ -726,7 +726,7 @@ export function FloatingLogsCard({
           <button
             type="button"
             disabled={!filteredLogs.length}
-            className={`text-[13px] font-medium transition px-2 py-1 rounded ${
+            className={`text-[13px] font-medium transition px-2 py-1 rounded-lg ${
               filteredLogs.length
                 ? "text-[#171717] hover:bg-[#F8F8F8] cursor-pointer"
                 : "text-[#71717A]/40 cursor-not-allowed"
@@ -743,7 +743,7 @@ export function FloatingLogsCard({
           <button
             type="button"
             disabled={!logs.length}
-            className={`text-[13px] font-medium transition px-2 py-1 rounded ${
+            className={`text-[13px] font-medium transition px-2 py-1 rounded-lg ${
               logs.length
                 ? "text-[#71717A] hover:text-red-600 hover:bg-[#F8F8F8] cursor-pointer"
                 : "text-[#71717A]/40 cursor-not-allowed"

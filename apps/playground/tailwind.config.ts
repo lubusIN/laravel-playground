@@ -15,6 +15,10 @@ export default {
       fontFamily: {
         sans: ["var(--font-ui)", ...defaultTheme.fontFamily.sans],
         mono: ["var(--font-code)", ...defaultTheme.fontFamily.mono]
+      },
+      borderRadius: {
+        button: "var(--button-radius, 8px)",
+        lg: "var(--button-radius, 8px)"
       }
     }
   },

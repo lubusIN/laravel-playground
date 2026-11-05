@@ -139,7 +139,7 @@ export function PreviewErrorCard({
               <button
                 type="button"
                 onClick={handleCopy}
-                className="rounded border border-[#E5E7EB] bg-white px-2 py-0.5 text-[11px] font-medium text-[#4B5563] hover:text-[#171717] hover:bg-slate-50 transition-colors shadow-2xs"
+                className="rounded-lg border border-[#E5E7EB] bg-white px-2 py-0.5 text-[11px] font-medium text-[#4B5563] hover:text-[#171717] hover:bg-slate-50 transition-colors shadow-2xs"
               >
                 {copied ? "Copied" : "Copy"}
               </button>

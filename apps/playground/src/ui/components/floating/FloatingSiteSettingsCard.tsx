@@ -281,7 +281,7 @@ export function FloatingSiteSettingsCard({
       <div className="mt-6">
         <button
           type="button"
-          className="w-full rounded-md bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2 cursor-pointer"
+          className="w-full rounded-lg bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2 cursor-pointer"
           onClick={handleSaveClick}
         >
           {savedNotice ? "Applied!" : "Apply to this Playground"}

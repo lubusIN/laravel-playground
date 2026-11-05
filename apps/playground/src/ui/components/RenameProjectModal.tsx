@@ -60,28 +60,28 @@ export function RenameProjectModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="rename-project-title"
-        className="flex w-full max-w-[380px] flex-col overflow-hidden rounded-2xl bg-white text-[#171B24] shadow-xl border border-[#E4E7EC] animate-in zoom-in-95 duration-150"
+        className="w-full max-w-[420px] rounded-[16px] border border-[#E5E5E5] bg-white p-6 shadow-xl text-left font-sans animate-in zoom-in-95 duration-150"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <form onSubmit={handleSubmit} className="p-6">
-          <div className="flex items-center justify-between pb-3">
+        <form onSubmit={handleSubmit}>
+          <div className="flex items-center justify-between mb-4">
             <ModalTitle as="h3" id="rename-project-title">
               Rename Project
             </ModalTitle>
             <button
               type="button"
-              className="rounded-full p-1 text-[#667085] hover:bg-[#F5F6F8] hover:text-[#171B24] transition"
+              className="rounded p-1 text-[#71717A] hover:bg-[#F5F5F5] hover:text-[#171717] transition"
               onClick={onClose}
               aria-label="Close"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M18 6L6 18M6 6l12 12" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
           </div>
 
-          <div className="space-y-1.5 pt-1">
-            <label htmlFor="rename-project-input" className="block text-xs font-medium text-[#667085]">
+          <div>
+            <label htmlFor="rename-project-input" className="block text-xs font-medium text-[#171717] mb-1.5">
               Project name
             </label>
             <input
@@ -89,10 +89,10 @@ export function RenameProjectModal({
               ref={inputRef}
               type="text"
               maxLength={60}
-              className={`w-full rounded-xl border bg-white px-3.5 py-2 text-xs text-[#171B24] placeholder-[#667085] outline-none transition ${
+              className={`h-[34px] w-full rounded-lg border bg-white px-3 text-xs text-[#171717] placeholder-[#8C95A6] outline-none transition focus:ring-1 ${
                 error
-                  ? "border-[#F52B26] focus:border-[#F52B26] focus:ring-1 focus:ring-[#F52B26]"
-                  : "border-[#E4E7EC] focus:border-[#F52B26] focus:ring-1 focus:ring-[#F52B26]"
+                  ? "border-red-400 focus:border-red-500 focus:ring-red-500"
+                  : "border-[#E5E5E5] focus:border-[#171717] focus:ring-[#171717]"
               }`}
               value={name}
               onChange={(e) => {
@@ -107,25 +107,25 @@ export function RenameProjectModal({
               }}
             />
             {error ? (
-              <p className="text-[11px] text-[#F52B26] mt-1">{error}</p>
+              <p className="mt-1.5 text-[11px] text-red-600">{error}</p>
             ) : (
-              <p className="text-[11px] text-[#667085] mt-1">
-                Updates the display name in your Playground header.
+              <p className="mt-1.5 text-[11px] text-[#6B6B6B]">
+                Updates the display name in your Playground.
               </p>
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-2.5 pt-6">
+          <div className="flex items-center justify-end gap-2 pt-6">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-[#E4E7EC] bg-white px-3.5 py-1.5 text-xs font-medium text-[#171B24] hover:bg-[#F5F6F8] hover:border-slate-300 transition"
+              className="h-[38px] px-4 rounded-lg border border-[#E5E5E5] bg-white text-[13px] font-medium text-[#171717] hover:bg-[#F5F5F5] hover:border-[#D4D4D4] transition"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-[#F52B26] px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#e02619] active:scale-[0.98] transition"
+              className="h-[38px] px-4 rounded-lg bg-[#EF3028] text-[13px] font-semibold text-white hover:bg-[#DC2626] transition disabled:opacity-50"
             >
               Save
             </button>

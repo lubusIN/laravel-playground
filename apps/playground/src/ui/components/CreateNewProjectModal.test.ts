@@ -28,6 +28,16 @@ describe("CreateNewProjectModal", () => {
     expect(html).toContain("Create New Project");
     expect(html).toContain("text-[16px]");
     expect(html).toContain("font-semibold");
+    expect(html).toContain("leading-[24px]");
+
+    // Container specifications (16px radius, 24px padding, subtle shadow, white background)
+    expect(html).toContain("rounded-[16px]");
+    expect(html).toContain("p-6");
+    expect(html).toContain("border-[#E5E5E5]");
+    expect(html).toContain("bg-white");
+
+    // Header divider removed
+    expect(html).not.toContain("border-b border-[#E5E5E5]");
 
     // Inputs & Defaults
     expect(html).toContain("Project name");
@@ -42,9 +52,12 @@ describe("CreateNewProjectModal", () => {
     expect(html).toContain("Automatic");
     expect(html).toContain("Database setup is handled automatically.");
 
-    // Buttons
+    // Shared standardized action buttons (38px height, 8px radius, 13px font)
     expect(html).toContain("Cancel");
     expect(html).toContain("Create Project");
+    expect(html).toContain("h-[38px]");
+    expect(html).toContain("rounded-lg");
+    expect(html).toContain("text-[13px]");
     expect(html).toContain("bg-[#EF3028]");
   });
 });

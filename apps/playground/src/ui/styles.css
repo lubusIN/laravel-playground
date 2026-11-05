@@ -57,6 +57,7 @@
 :root {
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-code: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  --button-radius: 8px;
 }
 
 @tailwind base;

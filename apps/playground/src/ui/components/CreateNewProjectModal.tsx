@@ -81,11 +81,11 @@ export function CreateNewProjectModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[460px] rounded-xl border border-[#E5E5E5] bg-white p-5 shadow-xl text-left"
+        className="w-full max-w-[460px] rounded-[16px] border border-[#E5E5E5] bg-white p-6 shadow-xl text-left font-sans"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-[#E5E5E5]">
+        <div className="flex items-center justify-between mb-4">
           <ModalTitle>Create New Project</ModalTitle>
           <button
             type="button"
@@ -100,7 +100,7 @@ export function CreateNewProjectModal({
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4">
           {/* Project Name */}
           <div>
             <label className="block text-xs font-medium text-[#171717] mb-1.5">
@@ -117,8 +117,8 @@ export function CreateNewProjectModal({
                 if (nameError) setNameError(null);
               }}
               className={`h-[34px] w-full rounded-lg border bg-white px-3 text-xs text-[#171717] placeholder-[#8C95A6] outline-none transition focus:ring-1 ${nameError
-                  ? "border-red-400 focus:border-red-500 focus:ring-red-500"
-                  : "border-[#E5E5E5] focus:border-[#171717] focus:ring-[#171717]"
+                ? "border-red-400 focus:border-red-500 focus:ring-red-500"
+                : "border-[#E5E5E5] focus:border-[#171717] focus:ring-[#171717]"
                 }`}
             />
             {nameError ? (
@@ -180,18 +180,19 @@ export function CreateNewProjectModal({
           </div>
 
           {/* Footer Actions */}
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E5E5E5]">
+          <div className="flex items-center justify-end gap-2 pt-6">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-[#E5E5E5] bg-white px-3.5 py-1.5 text-[13px] font-medium text-[#171717] hover:bg-[#F5F5F5] transition"
+              disabled={busy}
+              className="h-[38px] px-4 rounded-lg border border-[#E5E5E5] bg-white text-[13px] font-medium text-[#171717] hover:bg-[#F5F5F5] hover:border-[#D4D4D4] transition disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={busy}
-              className="rounded-lg bg-[#EF3028] px-3.5 py-1.5 text-[13px] font-medium text-white shadow-2xs hover:bg-[#DC2626] transition disabled:opacity-50"
+              className="h-[38px] px-4 rounded-lg bg-[#EF3028] text-[13px] font-semibold text-white hover:bg-[#DC2626] transition disabled:opacity-50"
             >
               Create Project
             </button>

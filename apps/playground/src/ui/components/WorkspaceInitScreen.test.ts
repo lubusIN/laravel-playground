@@ -38,12 +38,14 @@ describe("WorkspaceInitScreen component & helpers", () => {
       expect(getWorkspaceInitHeading("continue")).toBe("Opening your workspace");
       expect(getWorkspaceInitHeading("new")).toBe("Creating your project");
       expect(getWorkspaceInitHeading("import")).toBe("Setting up your project");
+      expect(getWorkspaceInitHeading("switch")).toBe("Switching project");
     });
 
     it("formats project subtitle with name and operation type", () => {
       expect(getProjectSubtitle("Testing", "continue")).toBe("Testing · Saved project");
       expect(getProjectSubtitle("My App", "new")).toBe("My App · New project");
       expect(getProjectSubtitle("Demo", "import")).toBe("Demo · Imported project");
+      expect(getProjectSubtitle("Gymie", "switch")).toBe("Gymie · Switching project");
       expect(getProjectSubtitle("", "continue")).toBe("Laravel · Saved project");
     });
 
@@ -132,6 +134,21 @@ describe("WorkspaceInitScreen component & helpers", () => {
           "Initialize runtime",
           "Extract project",
           "Start preview"
+        ]);
+        expect(stages[0].status).toBe("running");
+        expect(stages[1].status).toBe("pending");
+      });
+
+      it("returns sequential 6 stages for switching project", () => {
+        const stages = getWorkspaceInitStages("switch", "booting-runtime");
+        const labels = stages.map((s) => s.label);
+        expect(labels).toEqual([
+          "Load project metadata",
+          "Initialize or prepare PHP runtime when required",
+          "Restore project files and database",
+          "Restore project-specific dependencies and frontend assets when required",
+          "Prepare Editor and Preview",
+          "Open workspace"
         ]);
         expect(stages[0].status).toBe("running");
         expect(stages[1].status).toBe("pending");

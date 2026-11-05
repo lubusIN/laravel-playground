@@ -60,7 +60,7 @@ export function ToolingJobPanel({
         </div>
         {active && job.id ? (
           <button
-            className="shrink-0 rounded-xl border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 hover:border-red-300 transition shadow-xs"
+            className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 hover:border-red-300 transition shadow-xs"
             onClick={onCancel}
           >
             Cancel

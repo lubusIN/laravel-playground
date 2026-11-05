@@ -401,7 +401,7 @@ export function ChangesModal({
                       type="button"
                       disabled={totalHunks <= 0 || currentHunk <= 1}
                       onClick={handlePrevHunk}
-                      className="rounded border border-[#DADDE2] bg-white p-1 text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
+                      className="rounded-lg border border-[#DADDE2] bg-white p-1 text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
                       title="Previous change (↑)"
                     >
                       <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -412,7 +412,7 @@ export function ChangesModal({
                       type="button"
                       disabled={totalHunks <= 0 || currentHunk >= totalHunks}
                       onClick={handleNextHunk}
-                      className="rounded border border-[#DADDE2] bg-white p-1 text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
+                      className="rounded-lg border border-[#DADDE2] bg-white p-1 text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
                       title="Next change (↓)"
                     >
                       <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -429,7 +429,7 @@ export function ChangesModal({
                       type="button"
                       disabled={!hasPrevFile}
                       onClick={handlePrevFile}
-                      className="flex items-center gap-1 rounded-md border border-[#DADDE2] bg-white px-2 py-1 text-[11px] font-medium text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
+                      className="flex items-center gap-1 rounded-lg border border-[#DADDE2] bg-white px-2 py-1 text-[11px] font-medium text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
                       title="Previous changed file"
                     >
                       <span>← Prev</span>
@@ -441,7 +441,7 @@ export function ChangesModal({
                       type="button"
                       disabled={!hasNextFile}
                       onClick={handleNextFile}
-                      className="flex items-center gap-1 rounded-md border border-[#DADDE2] bg-white px-2 py-1 text-[11px] font-medium text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
+                      className="flex items-center gap-1 rounded-lg border border-[#DADDE2] bg-white px-2 py-1 text-[11px] font-medium text-[#171717] hover:bg-[#F6F6F6] disabled:opacity-40 transition"
                       title="Next changed file"
                     >
                       <span>Next →</span>
@@ -715,7 +715,7 @@ export function ChangesModal({
                               <span className="text-[11px] font-medium text-red-700">Revert?</span>
                               <button
                                 type="button"
-                                className="rounded border border-[#DADDE2] bg-white px-2 py-0.5 text-xs text-[#171717] hover:bg-[#F6F6F6] transition"
+                                className="rounded-lg border border-[#DADDE2] bg-white px-2 py-0.5 text-xs text-[#171717] hover:bg-[#F6F6F6] transition"
                                 onClick={() => setConfirmRevertPath(null)}
                               >
                                 No
@@ -723,7 +723,7 @@ export function ChangesModal({
                               <button
                                 type="button"
                                 disabled={busy}
-                                className="rounded bg-[#EF3028] px-2 py-0.5 text-xs font-medium text-white hover:bg-[#DC2626] transition disabled:opacity-50"
+                                className="rounded-lg bg-[#EF3028] px-2 py-0.5 text-xs font-medium text-white hover:bg-[#DC2626] transition disabled:opacity-50"
                                 onClick={() => handleRevertSingle(it.path)}
                               >
                                 Yes

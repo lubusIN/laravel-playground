@@ -10,12 +10,15 @@ export interface LogEntryItem {
 
 export interface WorkspaceInitScreenProps {
   projectName: string;
-  actionType: "new" | "continue" | "import";
+  actionType: "new" | "continue" | "import" | "switch";
   bootStatus?: { phase: string; message: string; progress: number | null } | null;
   logs?: LogEntryItem[];
   error?: string | null;
   onRetry: () => void;
   onBackToWelcome: () => void;
+  backButtonText?: string;
+  customStages?: InitStage[];
+  customProgressState?: ProgressState;
 }
 
 export type StageStatus = "pending" | "running" | "completed" | "failed";
@@ -32,8 +35,10 @@ export interface ProgressState {
   supportingDetail: string | null;
 }
 
-export function getWorkspaceInitHeading(actionType: "new" | "continue" | "import"): string {
+export function getWorkspaceInitHeading(actionType: "new" | "continue" | "import" | "switch"): string {
   switch (actionType) {
+    case "switch":
+      return "Switching project";
     case "continue":
       return "Opening your workspace";
     case "import":
@@ -46,10 +51,12 @@ export function getWorkspaceInitHeading(actionType: "new" | "continue" | "import
 
 export function getProjectSubtitle(
   projectName: string,
-  actionType: "new" | "continue" | "import"
+  actionType: "new" | "continue" | "import" | "switch"
 ): string {
   const name = projectName?.trim() || "Laravel";
   switch (actionType) {
+    case "switch":
+      return `${name} · Switching project`;
     case "continue":
       return `${name} · Saved project`;
     case "import":
@@ -69,7 +76,7 @@ export function parseFileProgress(message: string): string | null {
 }
 
 export function computeProgressState(
-  actionType: "new" | "continue" | "import",
+  actionType: "new" | "continue" | "import" | "switch",
   bootStatus?: { phase: string; message: string; progress: number | null } | null
 ): ProgressState {
   const rawMessage = bootStatus?.message || "";
@@ -112,19 +119,23 @@ export function computeProgressState(
   // Context-aware progress label
   let label = "Initializing runtime";
   if (phase === "booting-runtime" || !phase) {
-    label = "Initializing runtime";
+    label = actionType === "switch" ? "Loading project metadata" : "Initializing runtime";
   } else if (phase === "installing-rootfs") {
     label =
       actionType === "new"
         ? "Preparing Laravel files"
         : actionType === "continue"
           ? "Restoring project files"
-          : "Extracting project files";
+          : actionType === "switch"
+            ? "Restoring project files and database"
+            : "Extracting project files";
   } else if (phase === "restoring-overlay") {
-    label = "Restoring project files";
+    label = actionType === "switch" ? "Restoring project files and database" : "Restoring project files";
   } else if (phase === "ready") {
-    label = "Start preview";
+    label = actionType === "switch" ? "Open workspace" : "Start preview";
     pct = 100;
+  } else if (actionType === "switch") {
+    label = "Restoring project files and database";
   } else if (actionType === "continue") {
     label = "Restoring project files";
   } else if (actionType === "new") {
@@ -141,7 +152,7 @@ export function computeProgressState(
 }
 
 export function getWorkspaceInitStages(
-  actionType: "new" | "continue" | "import",
+  actionType: "new" | "continue" | "import" | "switch",
   phase?: string,
   error?: string | null
 ): InitStage[] {
@@ -150,6 +161,53 @@ export function getWorkspaceInitStages(
   const isInstalling = phase === "installing-rootfs";
   const isRestoring = phase === "restoring-overlay";
   const isBooting = phase === "booting-runtime" || !phase;
+
+  if (actionType === "switch") {
+    return [
+      {
+        id: "metadata",
+        label: "Load project metadata",
+        status: isError && isBooting ? "failed" : isBooting ? "running" : "completed"
+      },
+      {
+        id: "runtime",
+        label: "Initialize or prepare PHP runtime when required",
+        status: isBooting
+          ? "pending"
+          : isError && isInstalling
+            ? "failed"
+            : isInstalling
+              ? "running"
+              : "completed"
+      },
+      {
+        id: "files",
+        label: "Restore project files and database",
+        status: isBooting || isInstalling
+          ? "pending"
+          : isError && isRestoring
+            ? "failed"
+            : isRestoring
+              ? "running"
+              : "completed"
+      },
+      {
+        id: "dependencies",
+        label: "Restore project-specific dependencies and frontend assets when required",
+        status: isReady ? "completed" : "pending"
+      },
+      {
+        id: "editor",
+        label: "Prepare Editor and Preview",
+        status: isReady ? "completed" : "pending"
+      },
+      {
+        id: "workspace",
+        label: "Open workspace",
+        status: isReady ? "completed" : "pending"
+      }
+    ];
+  }
 
   if (actionType === "new") {
     return [
@@ -236,7 +294,10 @@ export function WorkspaceInitScreen({
   logs = [],
   error = null,
   onRetry,
-  onBackToWelcome
+  onBackToWelcome,
+  backButtonText,
+  customStages,
+  customProgressState
 }: WorkspaceInitScreenProps) {
   const [showDetails, setShowDetails] = useState(false);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
@@ -256,12 +317,12 @@ export function WorkspaceInitScreen({
     [projectName, actionType]
   );
   const progressState = useMemo(
-    () => computeProgressState(actionType, bootStatus),
-    [actionType, bootStatus]
+    () => customProgressState || computeProgressState(actionType, bootStatus),
+    [customProgressState, actionType, bootStatus]
   );
   const stages = useMemo(
-    () => getWorkspaceInitStages(actionType, phase, error),
-    [actionType, phase, error]
+    () => customStages || getWorkspaceInitStages(actionType, phase, error),
+    [customStages, actionType, phase, error]
   );
 
   const failedStage = stages.find((s) => s.status === "failed");
@@ -312,7 +373,7 @@ export function WorkspaceInitScreen({
                 onClick={onBackToWelcome}
                 className="rounded-lg border border-[#D6D6D6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#171717] hover:bg-[#F5F5F5] transition shadow-xs cursor-pointer"
               >
-                Back to Welcome Screen
+                {backButtonText || "Back to Welcome Screen"}
               </button>
             </div>
           </div>

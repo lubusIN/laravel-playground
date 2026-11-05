@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   generateDuplicateName,
+  validateProjectName,
+  cloneProjectWorkspaceState,
   getRecentProjects,
   renameProject,
   syncProjectsWithSnapshots,
@@ -155,6 +157,44 @@ describe("projectService", () => {
       expect(remaining[0].id).toBe("proj-2");
       expect(getProjectWorkspaceState("proj-1")).toBeNull();
       expect(getActiveProjectId()).toBe("proj-2");
+    });
+
+    it("clones workspace state from one project to another", () => {
+      const state = {
+        openFiles: ["/workspace/routes/web.php", "/workspace/app/Models/User.php"],
+        activeFile: "/workspace/app/Models/User.php",
+        previewPath: "/dashboard"
+      };
+      saveProjectWorkspaceState("proj-src", state);
+      cloneProjectWorkspaceState("proj-src", "proj-dest");
+
+      const cloned = getProjectWorkspaceState("proj-dest");
+      expect(cloned).toEqual(state);
+    });
+  });
+
+  describe("validateProjectName", () => {
+    it("returns error for empty or whitespace-only name", () => {
+      expect(validateProjectName("")).toBe("Project name cannot be empty.");
+      expect(validateProjectName("   ")).toBe("Project name cannot be empty.");
+    });
+
+    it("returns error for names exceeding 60 characters", () => {
+      const longName = "a".repeat(61);
+      expect(validateProjectName(longName)).toBe("Project name must be 60 characters or less.");
+    });
+
+    it("returns error for names with illegal characters", () => {
+      expect(validateProjectName("Project/One")).toBe('Project name cannot contain / \\ : * ? " < > |');
+      expect(validateProjectName("Project:Demo")).toBe('Project name cannot contain / \\ : * ? " < > |');
+      expect(validateProjectName("Project?Test")).toBe('Project name cannot contain / \\ : * ? " < > |');
+      expect(validateProjectName('Project"Quote')).toBe('Project name cannot contain / \\ : * ? " < > |');
+    });
+
+    it("returns null for valid project names", () => {
+      expect(validateProjectName("Gymie (Copy)")).toBeNull();
+      expect(validateProjectName("My Laravel 12 App")).toBeNull();
+      expect(validateProjectName("project_v1.0-final")).toBeNull();
     });
   });
 });

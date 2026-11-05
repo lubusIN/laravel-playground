@@ -39,10 +39,10 @@ export function LogsPanel({
             <input type="checkbox" checked={errorsOnly} onChange={onToggleErrorsOnly} />
             errors only
           </label>
-          <button className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onCopy}>
+          <button className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onCopy}>
             Copy
           </button>
-          <button className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onClear}>
+          <button className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onClear}>
             Clear
           </button>
         </div>

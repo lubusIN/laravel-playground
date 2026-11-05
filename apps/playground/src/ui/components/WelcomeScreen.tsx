@@ -261,6 +261,8 @@ export function AllProjectsModal({
   const [search, setSearch] = useState("");
   const [projectToRename, setProjectToRename] = useState<ProjectRecord | null>(null);
   const [projectToDelete, setProjectToDelete] = useState<ProjectRecord | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) setSearch("");
@@ -389,12 +391,29 @@ export function AllProjectsModal({
         <DeleteProjectModal
           open={Boolean(projectToDelete)}
           projectName={projectToDelete.name}
-          onClose={() => setProjectToDelete(null)}
-          onConfirmDelete={() => {
-            if (onDeleteProject) {
-              onDeleteProject(projectToDelete.id);
+          isDeleting={isDeleting}
+          error={deleteError}
+          onClose={() => {
+            if (!isDeleting) {
+              setProjectToDelete(null);
+              setDeleteError(null);
             }
-            setProjectToDelete(null);
+          }}
+          onConfirmDelete={async () => {
+            if (onDeleteProject) {
+              setIsDeleting(true);
+              setDeleteError(null);
+              try {
+                await onDeleteProject(projectToDelete.id);
+                setProjectToDelete(null);
+              } catch (err) {
+                setDeleteError(err instanceof Error ? err.message : "Failed to delete project.");
+              } finally {
+                setIsDeleting(false);
+              }
+            } else {
+              setProjectToDelete(null);
+            }
           }}
         />
       ) : null}
@@ -542,7 +561,7 @@ export function WelcomeScreen({
             <button
               type="button"
               onClick={() => setAllProjectsModalOpen(true)}
-              className="inline-flex items-center gap-1.5 text-[13px] sm:text-sm font-medium text-[#171717] hover:text-[#EF3028] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF3028] rounded"
+              className="inline-flex items-center gap-1.5 text-[13px] sm:text-sm font-medium text-[#171717] hover:text-[#EF3028] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF3028] rounded-lg"
             >
               <span>View all projects</span>
               <span aria-hidden="true">→</span>

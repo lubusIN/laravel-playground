@@ -198,7 +198,7 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
           <button
             type="button"
             onClick={copyLogs}
-            className="absolute top-3 right-3 z-10 flex items-center gap-1 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white px-2 py-1 text-[11px] font-mono transition border border-white/5 backdrop-blur-xs"
+            className="absolute top-3 right-3 z-10 flex items-center gap-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white px-2 py-1 text-[11px] font-mono transition border border-white/5 backdrop-blur-xs"
             title="Copy logs"
           >
             {copied ? (
@@ -254,7 +254,7 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
             <button
               type="button"
               onClick={scrollToBottom}
-              className="absolute bottom-3 right-3 flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800/90 px-2.5 py-1 text-xs text-slate-200 hover:text-white hover:bg-slate-700 shadow-md transition"
+              className="absolute bottom-3 right-3 flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-800/90 px-2.5 py-1 text-xs text-slate-200 hover:text-white hover:bg-slate-700 shadow-md transition"
             >
               <span>Scroll to bottom</span>
               <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -305,7 +305,7 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white px-3.5 py-1.5 text-xs font-medium transition shadow-xs"
+                  className="rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white px-3.5 py-1.5 text-xs font-medium transition shadow-xs"
                 >
                   Done
                 </button>
@@ -316,7 +316,7 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
                   <button
                     type="button"
                     onClick={onRetry}
-                    className="rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white px-3.5 py-1.5 text-xs font-medium transition shadow-xs"
+                    className="rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white px-3.5 py-1.5 text-xs font-medium transition shadow-xs"
                   >
                     Retry
                   </button>
@@ -324,7 +324,7 @@ export function ComposerInstallModal(props: ComposerInstallModalProps) {
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-medium transition"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-medium transition"
                 >
                   Close
                 </button>

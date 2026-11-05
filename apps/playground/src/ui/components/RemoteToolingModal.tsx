@@ -153,14 +153,14 @@ export function RemoteToolingModal({
 
             <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/80">
               <button
-                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs disabled:opacity-50"
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs disabled:opacity-50"
                 disabled={busy || cacheBusy}
                 onClick={() => onSave(nextConfig)}
               >
                 Save
               </button>
               <button
-                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs disabled:opacity-50"
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs disabled:opacity-50"
                 disabled={!canTest}
                 onClick={() => onTest(nextConfig)}
               >
@@ -168,7 +168,7 @@ export function RemoteToolingModal({
               </button>
               <div className="flex-1" />
               <button
-                className="rounded-xl bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition disabled:opacity-50"
+                className="rounded-lg bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition disabled:opacity-50"
                 disabled={!canBuild}
                 onClick={() => onBuild(nextConfig)}
               >
@@ -184,21 +184,21 @@ export function RemoteToolingModal({
                 <div className="mt-0.5 text-[11px] text-slate-500" aria-live="polite">
                   {cache
                     ? cache.enabled
-                      ? `${(cache.bytes / 1048576).toFixed(1)} MiB / ${(cache.maxBytes / 1048576).toFixed(0)} MiB retained · Fresh installs every time`
+                    ? `${(cache.bytes / 1048576).toFixed(1)} MiB / ${(cache.maxBytes / 1048576).toFixed(0)} MiB retained · Fresh installs every time`
                       : "Caching is disabled in the companion"
                     : "Refresh to check cache usage"}
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
-                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition shadow-xs disabled:opacity-50"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition shadow-xs disabled:opacity-50"
                   disabled={busy || cacheBusy}
                   onClick={onRefreshCache}
                 >
                   Refresh
                 </button>
                 <button
-                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition shadow-xs disabled:opacity-50"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition shadow-xs disabled:opacity-50"
                   disabled={busy || cacheBusy || cache?.active}
                   onClick={onClearCache}
                 >
@@ -230,7 +230,7 @@ export function RemoteToolingModal({
         {/* Footer */}
         <div className="flex justify-end border-t border-slate-100 bg-slate-50/70 px-6 py-3.5">
           <button
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+            className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
             onClick={onClose}
           >
             Close

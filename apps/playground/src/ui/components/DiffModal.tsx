@@ -54,7 +54,7 @@ export function DiffModal({
             <div className="mt-1 text-xs text-muted">Baseline (left) vs Current (right)</div>
           </div>
           <div className="flex items-center gap-2">
-            <button className="rounded-md border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onClose}>
+            <button className="rounded-lg border border-border bg-black/5 px-2 py-1 text-xs hover:border-slate-300" onClick={onClose}>
               Close
             </button>
           </div>
