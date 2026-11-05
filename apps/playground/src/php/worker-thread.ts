@@ -1172,7 +1172,7 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
         }
         const hasPkgJson = safeIsFile(`${dir}/composer.json`);
         if (!hasPkgJson) {
-          const entries = php.listFiles(dir).filter((f) => f !== "." && f !== "..");
+          const entries = php.listFiles(dir).filter((f: string) => f !== "." && f !== "..");
           if (entries.length === 0) {
             missing.push(pkgName);
           }
@@ -1203,7 +1203,7 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
         }
         const hasPkgJson = safeIsFile(`${dir}/composer.json`);
         if (!hasPkgJson) {
-          const entries = php.listFiles(dir).filter((f) => f !== "." && f !== "..");
+          const entries = php.listFiles(dir).filter((f: string) => f !== "." && f !== "..");
           if (entries.length === 0) {
             missing.push(r);
           }

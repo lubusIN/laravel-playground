@@ -603,7 +603,11 @@ describe("Laravel Playground — Project Deletion and Snapshot Storage Lifecycle
           id: "proj-1602",
           name: "Untouched Proj",
           snapshotName: "snap-untouched",
-          env: "laravel12-standard",
+          environment: {
+            laravelVersion: "12.x",
+            phpVersion: "8.3",
+            database: "sqlite"
+          },
           lastOpenedAt: 500,
           createdAt: 300
         }
@@ -621,7 +625,11 @@ describe("Laravel Playground — Project Deletion and Snapshot Storage Lifecycle
         id: "proj-1602",
         name: "Untouched Proj",
         snapshotName: "snap-untouched",
-        env: "laravel12-standard",
+        environment: {
+          laravelVersion: "12.x",
+          phpVersion: "8.3",
+          database: "sqlite"
+        },
         lastOpenedAt: 500,
         createdAt: 300
       });
