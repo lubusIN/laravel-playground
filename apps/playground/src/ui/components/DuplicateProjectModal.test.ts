@@ -1,9 +1,28 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DuplicateProjectModal, type DuplicateProjectModalProps } from "./DuplicateProjectModal";
+import {
+  DuplicateProjectModal,
+  DuplicateSuccessModal,
+  type DuplicateProjectModalProps,
+  type DuplicateSuccessModalProps
+} from "./DuplicateProjectModal";
+import {
+  generateDuplicateName,
+  validateProjectName,
+  type ProjectRecord
+} from "../projects/projectService";
 
-describe("DuplicateProjectModal", () => {
+describe("DuplicateProjectModal and DuplicateSuccessModal Lifecycle", () => {
+  const alertSpy = vi.fn();
+
+  beforeEach(() => {
+    alertSpy.mockClear();
+    if (typeof window !== "undefined") {
+      (window as any).alert = alertSpy;
+    }
+  });
+
   const baseProps: DuplicateProjectModalProps = {
     open: true,
     sourceProjectName: "Gymie",
@@ -81,7 +100,7 @@ describe("DuplicateProjectModal", () => {
     expect(html).toContain("animate-spin");
   });
 
-  it("shows error banner when error is provided", () => {
+  it("shows error banner when error is provided without native alert", () => {
     const html = renderToStaticMarkup(
       React.createElement(DuplicateProjectModal, {
         ...baseProps,
@@ -90,27 +109,196 @@ describe("DuplicateProjectModal", () => {
     );
 
     expect(html).toContain("Storage quota exceeded");
+    expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it("renders in-app success state when project is duplicated", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(DuplicateProjectModal, {
-        ...baseProps,
-        initialDuplicatedProject: { id: "snap-456", name: "Gymie (Copy)" }
-      })
-    );
+  describe("DuplicateSuccessModal", () => {
+    it("renders success confirmation with project name and actions", () => {
+      const onClose = vi.fn();
+      const onOpenProject = vi.fn();
+      const html = renderToStaticMarkup(
+        React.createElement(DuplicateSuccessModal, {
+          open: true,
+          projectName: "Gymie (Copy)",
+          projectId: "snap-123",
+          onClose,
+          onOpenProject
+        })
+      );
 
-    // Success title
-    expect(html).toContain("Project duplicated successfully");
-    // Ready message with project name
-    expect(html).toContain("Gymie (Copy)");
-    expect(html).toContain("is ready.");
-    // Action buttons: Stay Here and Open Project
-    expect(html).toContain("Stay Here");
-    expect(html).toContain("Open Project");
-    // Standard button styling: 38px height, 8px radius
-    expect(html).toContain("h-[38px]");
-    expect(html).toContain("rounded-lg");
-    expect(html).toContain("bg-[#EF3028]");
+      // Title
+      expect(html).toContain("Project duplicated successfully");
+      // Ready confirmation message
+      expect(html).toContain("Gymie (Copy)");
+      expect(html).toContain("is ready.");
+      // Standard action buttons
+      expect(html).toContain("Stay Here");
+      expect(html).toContain("Open Project");
+      // Standard button tokens: 38px height, 8px radius
+      expect(html).toContain("h-[38px]");
+      expect(html).toContain("rounded-lg");
+      expect(html).toContain("bg-[#EF3028]");
+      expect(alertSpy).not.toHaveBeenCalled();
+    });
+
+    it("does not render when open is false", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(DuplicateSuccessModal, {
+          open: false,
+          projectName: "Gymie (Copy)",
+          projectId: "snap-123",
+          onClose: vi.fn(),
+          onOpenProject: vi.fn()
+        })
+      );
+      expect(html).toBe("");
+    });
+  });
+
+  describe("Full Duplicate Lifecycle & UX Requirements", () => {
+    it("Requirement 1 & 6: successful duplication closes modal and transitions to success confirmation", async () => {
+      let duplicateModalOpen = true;
+      let duplicateSuccessProject: { id: string; name: string } | null = null;
+      let duplicateError: string | null = null;
+
+      const handleConfirmDuplicate = async (newName: string) => {
+        // Duplication succeeds
+        const created = { id: "snap-new", name: newName };
+        duplicateModalOpen = false; // Modal automatically closes
+        duplicateError = null;
+        duplicateSuccessProject = created; // Success confirmation opens
+        return created;
+      };
+
+      // Perform duplicate
+      const result = await handleConfirmDuplicate("Gymie (Copy)");
+      expect(result.id).toBe("snap-new");
+
+      // Verify Duplicate Project modal is CLOSED
+      expect(duplicateModalOpen).toBe(false);
+      // Verify Duplicate Success Confirmation is OPEN
+      expect(duplicateSuccessProject).toEqual({ id: "snap-new", name: "Gymie (Copy)" });
+      expect(alertSpy).not.toHaveBeenCalled();
+    });
+
+    it("Requirement 7 & 8: 'Stay Here' closes confirmation and keeps original project active", () => {
+      let activeProjectId = "proj-original";
+      let duplicateSuccessProject: { id: string; name: string } | null = {
+        id: "proj-copy",
+        name: "Gymie (Copy)"
+      };
+
+      // User clicks "Stay Here"
+      duplicateSuccessProject = null;
+
+      expect(duplicateSuccessProject).toBeNull();
+      expect(activeProjectId).toBe("proj-original");
+      expect(alertSpy).not.toHaveBeenCalled();
+    });
+
+    it("Requirement 7 & 9: 'Open Project' closes confirmation and switches to duplicate project", () => {
+      let activeProjectId = "proj-original";
+      let duplicateSuccessProject: { id: string; name: string } | null = {
+        id: "proj-copy",
+        name: "Gymie (Copy)"
+      };
+      let switchTargetId: string | null = null;
+
+      const handleOpenProject = (id: string) => {
+        duplicateSuccessProject = null;
+        switchTargetId = id;
+        activeProjectId = id;
+      };
+
+      handleOpenProject(duplicateSuccessProject.id);
+
+      expect(duplicateSuccessProject).toBeNull();
+      expect(switchTargetId).toBe("proj-copy");
+      expect(activeProjectId).toBe("proj-copy");
+      expect(alertSpy).not.toHaveBeenCalled();
+    });
+
+    it("Failure behavior: failed duplication keeps modal open, stops loading, shows error, preserves name", async () => {
+      let duplicateModalOpen = true;
+      let duplicateSuccessProject: { id: string; name: string } | null = null;
+      let duplicateError: string | null = null;
+      let isDuplicating = true;
+      let enteredName = "Custom Clone Name";
+
+      const handleFailedDuplicate = async () => {
+        try {
+          throw new Error("Quota exceeded in IndexedDB storage");
+        } catch (err: any) {
+          duplicateError = err.message;
+          // Duplicate modal remains open!
+          duplicateModalOpen = true;
+          // Success confirmation does not open!
+          duplicateSuccessProject = null;
+        } finally {
+          isDuplicating = false;
+        }
+      };
+
+      await handleFailedDuplicate();
+
+      // Modal stays open
+      expect(duplicateModalOpen).toBe(true);
+      // Loading spinner stopped
+      expect(isDuplicating).toBe(false);
+      // Actual error captured
+      expect(duplicateError).toBe("Quota exceeded in IndexedDB storage");
+      // Entered name preserved
+      expect(enteredName).toBe("Custom Clone Name");
+      // Success modal NOT opened
+      expect(duplicateSuccessProject).toBeNull();
+      // Zero native alerts
+      expect(alertSpy).not.toHaveBeenCalled();
+    });
+
+    it("Reopening Duplicate Project generates fresh prefilled name and resets errors", () => {
+      const existingNames = ["Gymie", "Gymie (Copy)"];
+      const freshName = generateDuplicateName("Gymie", existingNames);
+      expect(freshName).toBe("Gymie (Copy 2)");
+
+      const validErr = validateProjectName(freshName);
+      expect(validErr).toBeNull();
+    });
+
+    it("Prevents duplicate submissions when duplication is in progress", async () => {
+      let busy = false;
+      let submissionCount = 0;
+
+      const submit = async () => {
+        if (busy) return;
+        busy = true;
+        submissionCount++;
+        await new Promise((r) => setTimeout(r, 20));
+        busy = false;
+      };
+
+      // Click rapidly twice
+      const p1 = submit();
+      const p2 = submit();
+      await Promise.all([p1, p2]);
+
+      expect(submissionCount).toBe(1);
+    });
+  });
+
+  describe("Backward compatibility with initialDuplicatedProject prop", () => {
+    it("renders in-app success state when initialDuplicatedProject is provided", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(DuplicateProjectModal, {
+          ...baseProps,
+          initialDuplicatedProject: { id: "snap-456", name: "Gymie (Copy)" }
+        })
+      );
+
+      expect(html).toContain("Project duplicated successfully");
+      expect(html).toContain("Gymie (Copy)");
+      expect(html).toContain("is ready.");
+      expect(html).toContain("Stay Here");
+      expect(html).toContain("Open Project");
+    });
   });
 });

@@ -19,7 +19,7 @@ import { SnapshotsModal, generateDefaultSnapshotName } from "./components/Snapsh
 import { RenameProjectModal } from "./components/RenameProjectModal";
 import { DeleteProjectModal } from "./components/DeleteProjectModal";
 import { CreateNewProjectModal } from "./components/CreateNewProjectModal";
-import { DuplicateProjectModal } from "./components/DuplicateProjectModal";
+import { DuplicateProjectModal, DuplicateSuccessModal } from "./components/DuplicateProjectModal";
 import {
   WelcomeScreen,
   type AdvancedSetupOptions,
@@ -251,6 +251,7 @@ export function App() {
   const [duplicateModalOpen, setDuplicateModalOpen] = useState(false);
   const [duplicateSourceProject, setDuplicateSourceProject] = useState<ProjectRecord | null>(null);
   const [duplicateError, setDuplicateError] = useState<string | null>(null);
+  const [duplicateSuccessProject, setDuplicateSuccessProject] = useState<{ id: string; name: string } | null>(null);
   const [switchStages, setSwitchStages] = useState<InitStage[] | null>(null);
   const [switchProgress, setSwitchProgress] = useState<ProgressState | null>(null);
   const [switchSourceProjectId, setSwitchSourceProjectId] = useState<string | null>(null);
@@ -2029,6 +2030,7 @@ export function App() {
     };
     setDuplicateSourceProject(source);
     setDuplicateError(null);
+    setDuplicateSuccessProject(null);
     setDuplicateModalOpen(true);
   }
 
@@ -2083,7 +2085,12 @@ export function App() {
       setProjectRecords(updated);
       await refreshSnapshots();
 
-      return { id: newRecord.id, name: newName };
+      const created = { id: newRecord.id, name: newName };
+      setDuplicateModalOpen(false);
+      setDuplicateError(null);
+      setDuplicateSuccessProject(created);
+
+      return created;
     } catch (err) {
       console.error("Failed to duplicate project:", err);
       const msg = err instanceof Error ? err.message : "Failed to duplicate project.";
@@ -3209,12 +3216,21 @@ export function App() {
           isDuplicating={isDuplicatingProject}
           error={duplicateError}
           onClose={() => {
-            setDuplicateModalOpen(false);
-            setDuplicateError(null);
+            if (!isDuplicatingProject) {
+              setDuplicateModalOpen(false);
+              setDuplicateError(null);
+            }
           }}
           onDuplicate={handleConfirmDuplicate}
-          onSwitchToProject={(newProjectId) => {
-            setDuplicateModalOpen(false);
+        />
+
+        <DuplicateSuccessModal
+          open={Boolean(duplicateSuccessProject)}
+          projectName={duplicateSuccessProject?.name || ""}
+          projectId={duplicateSuccessProject?.id || ""}
+          onClose={() => setDuplicateSuccessProject(null)}
+          onOpenProject={(newProjectId) => {
+            setDuplicateSuccessProject(null);
             const target = projectRecords.find((p) => p.id === newProjectId);
             if (target) {
               startInitialization("continue", target);
@@ -3928,12 +3944,21 @@ export function App() {
         isDuplicating={isDuplicatingProject}
         error={duplicateError}
         onClose={() => {
-          setDuplicateModalOpen(false);
-          setDuplicateError(null);
+          if (!isDuplicatingProject) {
+            setDuplicateModalOpen(false);
+            setDuplicateError(null);
+          }
         }}
         onDuplicate={handleConfirmDuplicate}
-        onSwitchToProject={(newProjectId) => {
-          setDuplicateModalOpen(false);
+      />
+
+      <DuplicateSuccessModal
+        open={Boolean(duplicateSuccessProject)}
+        projectName={duplicateSuccessProject?.name || ""}
+        projectId={duplicateSuccessProject?.id || ""}
+        onClose={() => setDuplicateSuccessProject(null)}
+        onOpenProject={(newProjectId) => {
+          setDuplicateSuccessProject(null);
           handleSwitchProject(newProjectId);
         }}
       />
