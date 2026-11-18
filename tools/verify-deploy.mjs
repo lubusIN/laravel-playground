@@ -85,10 +85,12 @@ checkFile("_headers");
 checkFile("sw.js");
 checkFile("manifest.webmanifest");
 checkFile("rootfs.zip");
+checkFile("rootfs-13.x.zip", true);
 checkFile("rootfs-sample.json");
 checkFile("composer.zip");
 checkFile("composer.phar");
 checkFile("artisan-page-12.x.json");
+checkFile("artisan-page-13.x.json", false);
 
 // Check headers content
 const headersPath = path.join(DIST, "_headers");
@@ -123,11 +125,18 @@ if (hasVivariWorker) {
 // 4. Check PHP-WASM runtime assets
 console.log("\n--- Checking PHP-WASM Runtime Assets ---");
 const hasPhp83Wasm = files.some((f) => f.relPath.includes("php_8_3") && f.relPath.endsWith(".wasm"));
+const hasPhp84Wasm = files.some((f) => f.relPath.includes("php_8_4") && (f.relPath.endsWith(".wasm") || f.relPath.includes("asyncify")));
 const hasPhpWorker = files.some((f) => f.relPath.includes("worker-thread") && f.relPath.endsWith(".js"));
 if (hasPhp83Wasm) {
   console.log("  ✅ PHP 8.3 WASM binary present");
 } else {
   console.error("  ❌ Missing PHP 8.3 WASM binary in dist/assets");
+  hasErrors = true;
+}
+if (hasPhp84Wasm) {
+  console.log("  ✅ PHP 8.4 WASM binaries present (JSPI + split Asyncify)");
+} else {
+  console.error("  ❌ Missing PHP 8.4 WASM binary in dist/assets");
   hasErrors = true;
 }
 if (hasPhpWorker) {

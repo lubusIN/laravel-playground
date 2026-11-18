@@ -12,6 +12,10 @@ import {
   removeProjectRecord,
   getActiveProjectId,
   setActiveProjectId,
+  saveProjectRecords,
+  loadProjectRecords,
+  generateProjectId,
+  generateProjectSnapshotName,
   type ProjectRecord
 } from "./projectService";
 
@@ -195,6 +199,56 @@ describe("projectService", () => {
       expect(validateProjectName("Gymie (Copy)")).toBeNull();
       expect(validateProjectName("My Laravel 12 App")).toBeNull();
       expect(validateProjectName("project_v1.0-final")).toBeNull();
+    });
+  });
+
+  describe("generateProjectId & generateProjectSnapshotName", () => {
+    it("generates unique project IDs prefixed with proj-", () => {
+      const id1 = generateProjectId();
+      const id2 = generateProjectId();
+      expect(id1).toMatch(/^proj-\d+-[a-z0-9]+$/);
+      expect(id2).toMatch(/^proj-\d+-[a-z0-9]+$/);
+      expect(id1).not.toBe(id2);
+    });
+
+    it("generates project snapshot name prefixed with proj-snap-", () => {
+      expect(generateProjectSnapshotName("proj-123")).toBe("proj-snap-proj-123");
+    });
+  });
+
+  describe("saveProjectRecords & loadProjectRecords", () => {
+    it("persists records and loads them back accurately", () => {
+      const records: ProjectRecord[] = [
+        {
+          id: "proj-101",
+          name: "Invoice App",
+          createdAt: 1000,
+          lastOpenedAt: 1000,
+          environment: { laravelVersion: "12.x", phpVersion: "8.3", database: "sqlite" }
+        }
+      ];
+      saveProjectRecords(records);
+      const loaded = loadProjectRecords();
+      expect(loaded).toHaveLength(1);
+      expect(loaded[0].id).toBe("proj-101");
+      expect(loaded[0].name).toBe("Invoice App");
+      expect(loaded[0].environment?.laravelVersion).toBe("12.x");
+    });
+
+    it("throws a user-friendly error on QuotaExceededError", () => {
+      const originalSetItem = fakeLocalStorage.setItem;
+      fakeLocalStorage.setItem = () => {
+        const err = new Error("Quota exceeded");
+        err.name = "QuotaExceededError";
+        throw err;
+      };
+      try {
+        expect(() => saveProjectRecords([])).toThrow(
+          "Browser storage quota exceeded. Free up storage to create new projects."
+        );
+      } finally {
+        fakeLocalStorage.setItem = originalSetItem;
+      }
     });
   });
 });

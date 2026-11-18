@@ -6,7 +6,9 @@ import {
   preparePackageJsonForVivari,
   cleanPackageJsonFromVivari,
   ensureTailwindOxideShim,
+  ensureLightningCssCompatibility,
   ensureViteCompatibilityShim,
+  TAILWIND_OXIDE_JS_SCANNER,
   globToRegex,
   extractFrontendReferences,
   resolveReferencePath,
@@ -866,6 +868,187 @@ module.exports = {};
 
       const patched = await ensureViteCompatibilityShim(fs);
       expect(patched).toBe(false);
+    });
+
+    it("ensureTailwindOxideShim enables official WASI engine when wasm binary exists in @tailwindcss/oxide", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.set("/project/node_modules/@tailwindcss/oxide/package.json", "{}");
+      mockVfs.set("/project/node_modules/@tailwindcss/oxide/tailwindcss-oxide.wasm32-wasi.wasm", "wasm-binary-content");
+
+      const injected = await ensureTailwindOxideShim(fs);
+      expect(injected).toBe(true);
+
+      const indexJs = mockVfs.get("/project/node_modules/@tailwindcss/oxide/index.js");
+      expect(indexJs).toContain("require('./tailwindcss-oxide.wasi.cjs')");
+    });
+
+    it("ensureTailwindOxideShim forwards @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.set("/project/node_modules/@tailwindcss/oxide/package.json", "{}");
+      mockVfs.set("/project/node_modules/@tailwindcss/oxide-wasm32-wasi/tailwindcss-oxide.wasm32-wasi.wasm", "wasm-binary-content");
+
+      const injected = await ensureTailwindOxideShim(fs);
+      expect(injected).toBe(true);
+
+      const indexJs = mockVfs.get("/project/node_modules/@tailwindcss/oxide/index.js");
+      expect(indexJs).toContain("require('@tailwindcss/oxide-wasm32-wasi')");
+    });
+
+    it("ensureLightningCssCompatibility writes napi-wasm and nested fallbacks", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.set("/project/node_modules/lightningcss/package.json", JSON.stringify({ name: "lightningcss" }));
+
+      const success = await ensureLightningCssCompatibility(fs);
+      expect(success).toBe(true);
+
+      expect(mockVfs.has("/project/node_modules/napi-wasm/package.json")).toBe(true);
+      expect(mockVfs.has("/project/node_modules/napi-wasm/index.js")).toBe(true);
+      expect(mockVfs.has("/project/node_modules/napi-wasm/index.mjs")).toBe(true);
+
+      expect(mockVfs.has("/project/node_modules/lightningcss/node_modules/napi-wasm/index.js")).toBe(true);
+    });
+
+    it("ensureLightningCssCompatibility forwards lightningcss to lightningcss-wasm if wasm binary missing in lightningcss", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.set("/project/node_modules/lightningcss/package.json", JSON.stringify({ name: "lightningcss", main: "node/index.js" }));
+      mockVfs.set("/project/node_modules/lightningcss-wasm/package.json", JSON.stringify({ name: "lightningcss-wasm" }));
+
+      const success = await ensureLightningCssCompatibility(fs);
+      expect(success).toBe(true);
+
+      const pkg = JSON.parse(mockVfs.get("/project/node_modules/lightningcss/package.json"));
+      expect(pkg.main).toBe("index.js");
+      const indexJs = mockVfs.get("/project/node_modules/lightningcss/index.js");
+      expect(indexJs).toContain("require('lightningcss-wasm')");
+    });
+
+    it("ensureLightningCssCompatibility returns false when neither lightningcss nor vite nor tailwind is present", async () => {
+      const fs = mockRuntime.getFs!();
+      mockVfs.clear();
+
+      const success = await ensureLightningCssCompatibility(fs);
+      expect(success).toBe(false);
+    });
+
+    it("preparePackageLockForVivari and cleanPackageLockFromVivari handle @tailwindcss/oxide and lightningcss correctly", () => {
+      const rawLock = JSON.stringify({
+        name: "tailwind-app",
+        lockfileVersion: 3,
+        packages: {
+          "": { name: "tailwind-app" },
+          "node_modules/@tailwindcss/oxide": {
+            version: "4.1.18",
+            resolved: "https://registry.npmjs.org/@tailwindcss/oxide/-/oxide-4.1.18.tgz",
+            integrity: "sha512-native-oxide",
+            optionalDependencies: {
+              "@tailwindcss/oxide-linux-x64-gnu": "4.1.18",
+              "@tailwindcss/oxide-wasm32-wasi": "4.1.18",
+            },
+          },
+          "node_modules/@tailwindcss/oxide-linux-x64-gnu": {
+            version: "4.1.18",
+            resolved: "https://registry.npmjs.org/@tailwindcss/oxide-linux-x64-gnu/-/oxide-linux-x64-gnu-4.1.18.tgz",
+          },
+          "node_modules/@tailwindcss/oxide-wasm32-wasi": {
+            version: "4.1.18",
+            resolved: "https://registry.npmjs.org/@tailwindcss/oxide-wasm32-wasi/-/oxide-wasm32-wasi-4.1.18.tgz",
+            cpu: ["wasm32"],
+            os: ["wasi"],
+          },
+          "node_modules/lightningcss": {
+            version: "1.30.2",
+            resolved: "https://registry.npmjs.org/lightningcss/-/lightningcss-1.30.2.tgz",
+            integrity: "sha512-native-lightning",
+          },
+          "node_modules/@lightningcss/linux-x64-gnu": {
+            version: "1.30.2",
+            resolved: "https://registry.npmjs.org/@lightningcss/linux-x64-gnu/-/lightningcss-linux-x64-gnu-1.30.2.tgz",
+          },
+          "node_modules/lightningcss-wasm": {
+            version: "1.30.2",
+            resolved: "https://registry.npmjs.org/lightningcss-wasm/-/lightningcss-wasm-1.30.2.tgz",
+          },
+        },
+        dependencies: {
+          "@tailwindcss/oxide": {
+            version: "4.1.18",
+            resolved: "https://registry.npmjs.org/@tailwindcss/oxide/-/oxide-4.1.18.tgz",
+          },
+          lightningcss: {
+            version: "1.30.2",
+            resolved: "https://registry.npmjs.org/lightningcss/-/lightningcss-1.30.2.tgz",
+          },
+        },
+      });
+
+      const prepared = preparePackageLockForVivari(rawLock);
+      const parsedPrepared = JSON.parse(prepared);
+
+      // Verify overrides in root
+      expect(parsedPrepared.packages[""].overrides["@tailwindcss/oxide"]).toBe("npm:@tailwindcss/oxide-wasm32-wasi@*");
+      expect(parsedPrepared.packages[""].overrides["lightningcss"]).toBe("npm:lightningcss-wasm@*");
+      expect(parsedPrepared.packages[""].overrides["napi-wasm"]).toBe("^1.1.3");
+
+      // Verify @tailwindcss/oxide is transformed to oxide-wasm32-wasi
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide"].resolved).toBe(
+        "https://registry.npmjs.org/@tailwindcss/oxide-wasm32-wasi/-/oxide-wasm32-wasi-4.1.18.tgz"
+      );
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide"].integrity).toBeUndefined();
+
+      // Verify @tailwindcss/oxide-wasm32-wasi and lightningcss-wasm are NOT pruned
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide-wasm32-wasi"]).toBeDefined();
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide-wasm32-wasi"].cpu).toBeUndefined();
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide-wasm32-wasi"].os).toBeUndefined();
+      expect(parsedPrepared.packages["node_modules/lightningcss-wasm"]).toBeDefined();
+
+      // Verify native packages ARE pruned
+      expect(parsedPrepared.packages["node_modules/@tailwindcss/oxide-linux-x64-gnu"]).toBeUndefined();
+      expect(parsedPrepared.packages["node_modules/@lightningcss/linux-x64-gnu"]).toBeUndefined();
+
+      // Verify napi-wasm package is added to lock packages
+      expect(parsedPrepared.packages["node_modules/napi-wasm"]).toBeDefined();
+
+      // Now verify cleanPackageLockFromVivari cleans it back
+      const cleaned = cleanPackageLockFromVivari(prepared);
+      const parsedCleaned = JSON.parse(cleaned);
+
+      expect(parsedCleaned.packages[""].overrides).toBeUndefined();
+      expect(parsedCleaned.packages["node_modules/@tailwindcss/oxide"].name).toBeUndefined();
+      expect(parsedCleaned.packages["node_modules/@tailwindcss/oxide"].resolved).toBe(
+        "https://registry.npmjs.org/@tailwindcss/oxide/-/oxide-4.1.18.tgz"
+      );
+      expect(parsedCleaned.packages["node_modules/lightningcss"].resolved).toBe(
+        "https://registry.npmjs.org/lightningcss/-/lightningcss-1.30.2.tgz"
+      );
+    });
+
+    it("TAILWIND_OXIDE_JS_SCANNER extracts candidates correctly from content", () => {
+      // Create a test scanner via Function evaluation
+      const scannerModule = { exports: {} as any };
+      const runFn = new Function("module", "exports", "require", TAILWIND_OXIDE_JS_SCANNER);
+      runFn(scannerModule, scannerModule.exports, require);
+
+      const Scanner = scannerModule.exports.Scanner;
+      const scanner = new Scanner();
+
+      const sampleBlade = `
+        <div class="flex items-center justify-between p-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg shadow-md">
+          <span class="font-bold text-sm">Laravel Playground</span>
+        </div>
+      `;
+
+      const candidates = scanner.scanFiles([{ content: sampleBlade }]);
+      expect(candidates).toContain("flex");
+      expect(candidates).toContain("items-center");
+      expect(candidates).toContain("justify-between");
+      expect(candidates).toContain("p-4");
+      expect(candidates).toContain("bg-blue-500");
+      expect(candidates).toContain("hover:bg-blue-600");
+      expect(candidates).toContain("text-white");
+      expect(candidates).toContain("rounded-lg");
+      expect(candidates).toContain("shadow-md");
+      expect(candidates).toContain("font-bold");
+      expect(candidates).toContain("text-sm");
     });
   });
 });

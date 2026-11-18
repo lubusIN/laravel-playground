@@ -100,8 +100,9 @@ export interface WelcomeScreenProps {
   savedProjects?: ProjectRecord[];
   recentProjects?: ProjectRecord[];
   lastProject?: ProjectRecord | null;
-  onNewProject: (projectName?: string, environment?: ProjectEnvironment) => void;
+  onNewProject: (projectName?: string, environment?: ProjectEnvironment) => void | Promise<void>;
   onImportZip: (options?: any, file?: File) => void;
+  onOpenLocalFolder?: () => void;
   onOpenProject: (projectId: string) => void;
   onContinueLast: () => void;
   onRenameProject?: (projectId: string, newName: string) => void;
@@ -427,6 +428,7 @@ export function WelcomeScreen({
   lastProject = null,
   onNewProject,
   onImportZip,
+  onOpenLocalFolder,
   onOpenProject,
   onContinueLast,
   onRenameProject,
@@ -434,6 +436,7 @@ export function WelcomeScreen({
   onDeleteProject
 }: WelcomeScreenProps) {
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [isSubmittingNewProject, setIsSubmittingNewProject] = useState(false);
   const [allProjectsModalOpen, setAllProjectsModalOpen] = useState(false);
   const [isDraggingZip, setIsDraggingZip] = useState(false);
 
@@ -552,6 +555,25 @@ export function WelcomeScreen({
                 <div className="text-[13px] font-normal text-[#71717A] mt-0.5 truncate">Import from ZIP file</div>
               </div>
             </button>
+
+            {/* Card 3: Open Local Folder */}
+            {onOpenLocalFolder ? (
+              <button
+                type="button"
+                onClick={onOpenLocalFolder}
+                className="group flex items-center gap-3 h-[74px] sm:h-[78px] rounded-xl border border-[#E5E5E5] bg-white px-4 text-left shadow-2xs hover:bg-[#F8F8F8] hover:border-[#C8C8C8] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EF3028]"
+              >
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F5F5F5] text-[#171717] group-hover:bg-[#EBEBEB] transition shrink-0">
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" />
+                  </svg>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-[#171717]">Open Local Folder</div>
+                  <div className="text-[13px] font-normal text-[#71717A] mt-0.5 truncate">Live two-way local sync</div>
+                </div>
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -573,8 +595,21 @@ export function WelcomeScreen({
       {/* Modals */}
       <CreateNewProjectModal
         open={newProjectModalOpen}
-        onClose={() => setNewProjectModalOpen(false)}
-        onCreate={(name, env) => onNewProject(name, env)}
+        onClose={() => {
+          if (!isSubmittingNewProject) {
+            setNewProjectModalOpen(false);
+          }
+        }}
+        isSubmitting={isSubmittingNewProject}
+        onCreate={async (name, env) => {
+          setIsSubmittingNewProject(true);
+          try {
+            await onNewProject(name, env);
+            setNewProjectModalOpen(false);
+          } finally {
+            setIsSubmittingNewProject(false);
+          }
+        }}
       />
 
       <AllProjectsModal

@@ -6,12 +6,16 @@ export function FloatingTerminalCard({
   api,
   onClose,
   onReloadPreview,
-  initialCommand
+  initialCommand,
+  projectId,
+  onOpenFile
 }: {
   api: PlaygroundApi | null;
   onClose: () => void;
   onReloadPreview: () => void;
   initialCommand?: string;
+  projectId?: string;
+  onOpenFile?: (filePath: string, line?: number) => void;
 }) {
   return (
     <div
@@ -24,6 +28,8 @@ export function FloatingTerminalCard({
           onAfterRun={onReloadPreview}
           onClose={onClose}
           initialCommand={initialCommand}
+          projectId={projectId}
+          onOpenFile={onOpenFile}
         />
       ) : (
         <div className="p-6 text-xs text-[#6B6B6B]">Playground API initializing...</div>

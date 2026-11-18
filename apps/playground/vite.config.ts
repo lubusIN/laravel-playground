@@ -32,6 +32,165 @@ function findIcuDat(): string | null {
   return candidates.find((c) => fs.existsSync(c)) || null;
 }
 
+function findPhp84AsyncifyWasm(): string | null {
+  try {
+    const pkgPath = require.resolve("@php-wasm/web-8-4/package.json");
+    const resolved = path.join(path.dirname(pkgPath), "asyncify", "8_4_17", "php_8_4.wasm");
+    if (fs.existsSync(resolved)) return resolved;
+  } catch {}
+
+  const candidates = [
+    path.resolve(__dirname, "../../node_modules/.pnpm/@php-wasm+web-8-4@3.1.1/node_modules/@php-wasm/web-8-4/asyncify/8_4_17/php_8_4.wasm"),
+    path.resolve(__dirname, "node_modules/@php-wasm/web-8-4/asyncify/8_4_17/php_8_4.wasm")
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || null;
+}
+
+function phpWasm84AsyncifyPlugin(options: { isBuild: boolean; isWorker?: boolean }) {
+  const VIRTUAL_ID = "virtual:php-wasm-8-4-asyncify-wasm";
+  const RESOLVED_ID = "\0" + VIRTUAL_ID;
+
+  return {
+    name: "php-wasm-8-4-asyncify-plugin",
+    enforce: "pre" as const,
+    resolveId(id: string, importer?: string) {
+      if (id === VIRTUAL_ID || id === RESOLVED_ID) {
+        return RESOLVED_ID;
+      }
+      if (
+        (id.includes("php_8_4.wasm") || id.includes("8_4_17/php_8_4.wasm")) &&
+        (id.includes("asyncify") || (importer && importer.includes("asyncify")))
+      ) {
+        return RESOLVED_ID;
+      }
+      return null;
+    },
+    load(id: string) {
+      if (id !== RESOLVED_ID) return null;
+
+      if (!options.isBuild) {
+        return `export default "/__local_php84_asyncify_wasm__";`;
+      }
+
+      return `
+// Resilient PHP 8.4 Asyncify WASM loader for Cloudflare Pages (< 25 MiB limit)
+const EXPECTED_SIZE = 26691867;
+const CACHE_NAME = "laravel-playground-wasm-8-4-v1";
+const CACHE_KEY = "https://laravel-playground.internal/php_8_4_asyncify.wasm";
+
+async function resolvePhp84Wasm() {
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const matched = await cache.match(CACHE_KEY);
+      if (matched) {
+        const buf = await matched.arrayBuffer();
+        if (buf && buf.byteLength === EXPECTED_SIZE) {
+          const blob = new Blob([buf], { type: "application/wasm" });
+          return URL.createObjectURL(blob);
+        }
+      }
+    } catch {}
+  }
+
+  let validBuffer = null;
+  if (typeof location !== "undefined") {
+    try {
+      const base = location.origin || "";
+      const normalized = base ? base.replace(/\\/+$/, "") : "";
+      const url1 = \`\${normalized}/assets/php_8_4-asyncify.part1.wasm\`;
+      const url2 = \`\${normalized}/assets/php_8_4-asyncify.part2.wasm\`;
+      const [res1, res2] = await Promise.all([fetch(url1), fetch(url2)]);
+      if (res1.ok && res2.ok) {
+        const [b1, b2] = await Promise.all([res1.arrayBuffer(), res2.arrayBuffer()]);
+        const total = b1.byteLength + b2.byteLength;
+        if (total === EXPECTED_SIZE) {
+          const combined = new Uint8Array(total);
+          combined.set(new Uint8Array(b1), 0);
+          combined.set(new Uint8Array(b2), b1.byteLength);
+          validBuffer = combined.buffer;
+        }
+      }
+    } catch {}
+  }
+
+  if (validBuffer) {
+    if (typeof caches !== "undefined") {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(CACHE_KEY, new Response(validBuffer, {
+          headers: {
+            "Content-Type": "application/wasm",
+            "Content-Length": String(validBuffer.byteLength)
+          }
+        }));
+      } catch {}
+    }
+    return URL.createObjectURL(new Blob([validBuffer], { type: "application/wasm" }));
+  }
+
+  return "/assets/php_8_4-asyncify.part1.wasm";
+}
+
+const wasmUrl = await resolvePhp84Wasm();
+export default wasmUrl;
+`;
+    },
+    generateBundle(this: any) {
+      if (!options.isBuild || options.isWorker) return;
+      try {
+        const wasmPath = findPhp84AsyncifyWasm();
+        if (wasmPath && fs.existsSync(wasmPath)) {
+          const fileBuf = fs.readFileSync(wasmPath);
+          const half = Math.ceil(fileBuf.length / 2);
+          const part1 = fileBuf.subarray(0, half);
+          const part2 = fileBuf.subarray(half);
+          this.emitFile({
+            type: "asset",
+            fileName: "assets/php_8_4-asyncify.part1.wasm",
+            source: part1
+          });
+          this.emitFile({
+            type: "asset",
+            fileName: "assets/php_8_4-asyncify.part2.wasm",
+            source: part2
+          });
+        }
+      } catch (e) {
+        console.warn("[php-wasm-8-4] Could not emit split WASM parts:", e);
+      }
+    },
+    configureServer(server: any) {
+      server.middlewares.use(handleLocalPhp84Wasm);
+    },
+    configurePreviewServer(server: any) {
+      server.middlewares.use(handleLocalPhp84Wasm);
+    }
+  };
+}
+
+function handleLocalPhp84Wasm(req: any, res: any, next: any) {
+  const url = (req.url?.split("?")[0] ?? "");
+  if (url === "/__local_php84_asyncify_wasm__") {
+    const finalPath = findPhp84AsyncifyWasm();
+    if (!finalPath) {
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("php_8_4.wasm not found in node_modules");
+      return;
+    }
+    const stat = fs.statSync(finalPath);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/wasm");
+    res.setHeader("Content-Length", stat.size);
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    fs.createReadStream(finalPath).pipe(res);
+    return;
+  }
+  next();
+}
+
 function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string; isWorker?: boolean }) {
   const VIRTUAL_ID = "virtual:php-wasm-icu-data";
   const RESOLVED_ID = "\0" + VIRTUAL_ID;
@@ -471,6 +630,7 @@ export default defineConfig(({ command }) => {
   return {
     plugins: [
       phpWasmIcuDataPlugin({ isBuild, icuUrl }),
+      phpWasm84AsyncifyPlugin({ isBuild }),
       phpWasmAssetUrlFix(),
       tailwindMonacoIntellisenseData(),
       devScopeFallback(),
@@ -507,10 +667,6 @@ export default defineConfig(({ command }) => {
         {
           find: /^ini$/,
           replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/ini.ts")
-        },
-        {
-          find: /^@php-wasm\/web-8-4$/,
-          replacement: path.resolve(fileURLToPath(new URL(".", import.meta.url)), "src/shims/php-wasm-8-4-stub.ts")
         },
         {
           find: /^@php-wasm\/web-8-5$/,
@@ -564,6 +720,7 @@ export default defineConfig(({ command }) => {
       format: "es",
       plugins: () => [
         phpWasmIcuDataPlugin({ isBuild, icuUrl, isWorker: true }),
+        phpWasm84AsyncifyPlugin({ isBuild, isWorker: true }),
         phpWasmAssetUrlFix()
       ]
     }

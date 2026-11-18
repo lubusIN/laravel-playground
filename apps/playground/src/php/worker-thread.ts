@@ -9,10 +9,19 @@ import {
   loadPHPRuntime,
   PHP,
   PHPRequestHandler,
+  proxyFileSystem,
   sandboxedSpawnHandlerFactory,
   setPhpIniEntries,
   withPHPIniValues
 } from "@php-wasm/universal";
+import { createSpawnHandler } from "@php-wasm/util";
+import {
+  CHILD_PROCESS_TIMEOUT_MS,
+  checkTerminalCapabilityCommand,
+  isPhpCommand,
+  normalizeComposerArguments,
+  normalizeSpawnCliTokens
+} from "./composerSpawnHelper";
 import {
   DEFAULT_PHP_MEMORY_LIMIT,
   formatBytes,
@@ -22,7 +31,27 @@ import {
   normalizeMemoryLimit,
   parsePhpCliArgs
 } from "./phpCliParser";
+import {
+  DEFAULT_ISOLATED_TEST_DB,
+  DEFAULT_JUNIT_REPORT_PATH,
+  detectTestingFramework,
+  detectInMemoryDatabaseConfig,
+  buildRunnerArguments,
+  generateTestRunnerPhpCode,
+  parseJUnitReportXml,
+  parseRawTestOutput,
+  parseTestCliArgs,
+  type TestExecutionResult,
+  type TestRunOptions,
+  type TestingFramework
+} from "./testRunner";
 import { isExcludedFromTracking, normalizeTrackedPath } from "./trackingExclusions";
+import {
+  inspectProjectPhpCompatibility,
+  resolveTargetPhpVersion,
+  satisfiesPhpVersion,
+  type ProjectPhpCompatibilityResult
+} from "./phpVersionCompatibility";
 import type { MemoryConfig, SetMemoryResult } from "./client";
 
 type RootfsSample = { files: Record<string, string> };
@@ -35,6 +64,7 @@ type PersistedSnapshot = {
 
 type PersistedSettings = {
   version: 1;
+  phpVersion?: "8.3" | "8.4";
   persistVendor: boolean;
   dependenciesInstalledOnce?: boolean;
   memoryLimit?: string;
@@ -58,6 +88,46 @@ const SETTINGS_KEY = "settings-v1";
 const BASELINE_KEY = "baseline-v1";
 const NAMED_PREFIX = "named-v1:";
 const SETUP_STATE_KEY = "setup-state-v1";
+
+export interface FsOperationContext {
+  projectId?: string;
+  sessionId?: string;
+  operationId?: string;
+}
+
+let currentOwnerProjectId: string = "";
+let currentSessionId: string = "";
+let currentProjectSnapshotName: string | null = null;
+
+function verifyFsWriteAccess(operationType: string, path: string, context?: FsOperationContext): void {
+  if (context?.projectId && currentOwnerProjectId && context.projectId !== currentOwnerProjectId) {
+    const errMsg = `[ProjectIsolation] Write rejected: Operation "${operationType}" on "${path}" belongs to project "${context.projectId}", but active workspace is owned by "${currentOwnerProjectId}".`;
+    emitWorkerLog("error", errMsg, {
+      operationType,
+      path,
+      operationProjectId: context.projectId,
+      ownerProjectId: currentOwnerProjectId,
+      operationSessionId: context.sessionId,
+      activeSessionId: currentSessionId
+    });
+    throw new Error(errMsg);
+  }
+
+  if (context?.sessionId && currentSessionId && context.sessionId !== currentSessionId) {
+    const errMsg = `[ProjectIsolation] Write rejected: Operation "${operationType}" on "${path}" has stale session "${context.sessionId}", active session is "${currentSessionId}".`;
+    emitWorkerLog("warn", errMsg, {
+      operationType,
+      path,
+      operationSessionId: context.sessionId,
+      activeSessionId: currentSessionId
+    });
+    throw new Error(errMsg);
+  }
+}
+
+function getBaselineKey(): string {
+  return currentProjectSnapshotName ? `baseline:${currentProjectSnapshotName}` : BASELINE_KEY;
+}
 
 function emitWorkerLog(level: "info" | "warn" | "error", message: string, data?: Record<string, unknown>) {
   try {
@@ -182,6 +252,7 @@ async function idbDeleteNamedSnapshot(name: string): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
       tx.objectStore(SNAPSHOT_STORE).delete(key);
+      tx.objectStore(SNAPSHOT_STORE).delete(`baseline:${name}`);
     });
   } finally {
     db.close();
@@ -322,7 +393,7 @@ async function idbGetBaseline(): Promise<PersistedBaseline | null> {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(SNAPSHOT_STORE, "readonly");
       const store = tx.objectStore(SNAPSHOT_STORE);
-      const req = store.get(BASELINE_KEY);
+      const req = store.get(getBaselineKey());
       req.onsuccess = () => resolve((req.result as PersistedBaseline) ?? null);
       req.onerror = () => reject(req.error ?? new Error("IndexedDB get failed"));
     });
@@ -338,7 +409,7 @@ async function idbPutBaseline(baseline: PersistedBaseline): Promise<void> {
       const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(baseline, BASELINE_KEY);
+      tx.objectStore(SNAPSHOT_STORE).put(baseline, getBaselineKey());
     });
   } finally {
     db.close();
@@ -352,7 +423,7 @@ async function idbDeleteBaseline(): Promise<void> {
       const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
-      tx.objectStore(SNAPSHOT_STORE).delete(BASELINE_KEY);
+      tx.objectStore(SNAPSHOT_STORE).delete(getBaselineKey());
     });
   } finally {
     db.close();
@@ -463,7 +534,11 @@ function ensurePlaygroundEarlyExceptionGuard(): void {
     const indexPath = "/workspace/public/index.php";
     if (!safeIsFile(indexPath)) return;
     let content = php.readFileAsText(indexPath);
-    if (content.includes("Playground Early Exception Guard")) return;
+
+    if (content.includes("Playground Early Exception Guard") && !content.includes("PlaygroundFallbackViewFactory")) {
+      content = content.replace(/\/\/ Playground Early Exception Guard:[\s\S]*?\$app->handleRequest\(Request::capture\(\)\);/m, "$app->handleRequest(Request::capture());");
+    }
+    if (content.includes("PlaygroundFallbackViewFactory")) return;
 
     const inlineTarget1 = "(require_once __DIR__.'/../bootstrap/app.php')->handleRequest(Request::capture());";
     const inlineTarget2 = "(require_once __DIR__ . '/../bootstrap/app.php')->handleRequest(Request::capture());";
@@ -479,21 +554,47 @@ function ensurePlaygroundEarlyExceptionGuard(): void {
 // attempts to resolve 'view', throwing ReflectionException: Class "view" does not exist and
 // masking the true bootstrap exception. Binding a fallback view factory ensures the true
 // exception is cleanly captured and rendered.
+if (!class_exists('PlaygroundFallbackViewFactory', false)) {
+    if (interface_exists('Illuminate\\\\Contracts\\\\View\\\\Factory')) {
+        class PlaygroundFallbackViewFactory implements \\Illuminate\\Contracts\\View\\Factory {
+            public function exists($view) { return false; }
+            public function file($path, $data = [], $mergeData = []) { return $this->make($path, $data, $mergeData); }
+            public function make($view, $data = [], $mergeData = []) {
+                return new class {
+                    public function render() { return ''; }
+                    public function toHtml() { return ''; }
+                    public function __toString() { return ''; }
+                };
+            }
+            public function share($key, $value = null) {}
+            public function composer($views, $callback) { return []; }
+            public function creator($views, $callback) { return []; }
+            public function addNamespace($namespace, $hints) { return $this; }
+            public function replaceNamespace($namespace, $hints) { return $this; }
+        }
+    } else {
+        class PlaygroundFallbackViewFactory {
+            public function exists($view) { return false; }
+            public function file($path, $data = [], $mergeData = []) { return $this->make($path, $data, $mergeData); }
+            public function make($view, $data = [], $mergeData = []) {
+                return new class {
+                    public function render() { return ''; }
+                    public function toHtml() { return ''; }
+                    public function __toString() { return ''; }
+                };
+            }
+            public function share($key, $value = null) {}
+            public function composer($views, $callback) { return []; }
+            public function creator($views, $callback) { return []; }
+            public function addNamespace($namespace, $hints) { return $this; }
+            public function replaceNamespace($namespace, $hints) { return $this; }
+        }
+    }
+}
 if (isset($app) && is_object($app) && method_exists($app, 'bound') && method_exists($app, 'bind')) {
     if (!$app->bound('view')) {
         $app->bind('view', function () {
-            return new class {
-                public function exists($view) { return false; }
-                public function make($view, $data = [], $mergeData = []) {
-                    return new class {
-                        public function render() { return ''; }
-                        public function __toString() { return ''; }
-                    };
-                }
-                public function share($key, $value = null) {}
-                public function composer($views, $callback) {}
-                public function creator($views, $callback) {}
-            };
+            return new PlaygroundFallbackViewFactory();
         });
     }
 }
@@ -580,10 +681,33 @@ async function rotatePhpRuntime(reason: string): Promise<void> {
       maxRequests: 200
     });
     await rotate.call(php);
+    cachedRuntimePhpVersion = activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30";
+    try {
+      const verRes = await php.run({ code: "<?php echo PHP_VERSION;" });
+      if (verRes.text && typeof verRes.text === "string" && verRes.text.trim()) {
+        cachedRuntimePhpVersion = verRes.text.trim();
+      }
+    } catch {}
     requestHandler = createRequestHandler();
-    emitWorkerLog("info", "PHP runtime rotated", { reason });
+    registerPhpBridge(php);
+    emitWorkerLog("info", "PHP runtime rotated", { reason, version: cachedRuntimePhpVersion });
   } catch (e) {
     emitWorkerLog("warn", "PHP runtime rotation failed (continuing)", { reason, error: String(e) });
+  }
+}
+
+function responseIndicatesUndefinedMethodPreventRequestForgery(res: any): boolean {
+  if (!res || typeof res !== "object") return false;
+  const errors = typeof (res as any).errors === "string" ? String((res as any).errors) : "";
+  if (errors.includes("preventRequestForgery")) return true;
+
+  try {
+    const bytes = (res as any).bytes;
+    if (!bytes || typeof bytes.byteLength !== "number") return false;
+    const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, 8000));
+    return head.includes("preventRequestForgery");
+  } catch {
+    return false;
   }
 }
 
@@ -636,32 +760,8 @@ function sanitizeComposerAutoloader(): void {
         content = content.replace("require $file;", "if (file_exists($file)) { require $file; }");
         changed = true;
       }
-      // Disable platform_check.php execution in autoload_real.php to prevent fatal runtime exceptions on browser WASM (PHP 8.3)
-      if (content.includes("platform_check.php")) {
-        const nextContent = content.replace(
-          /([ \t]*require[ \t]+__DIR__[ \t]*\.[ \t]*['"]\/platform_check\.php['"][ \t]*;)/g,
-          "// [wasm-playground] $1"
-        );
-        if (nextContent !== content) {
-          content = nextContent;
-          changed = true;
-        }
-      }
       if (changed) {
         php.writeFile(autoloadRealPath, textEncoder.encode(content));
-      }
-    }
-
-    const platformCheckPath = "/workspace/vendor/composer/platform_check.php";
-    if (safeIsFile(platformCheckPath)) {
-      const checkContent = php.readFileAsText(platformCheckPath);
-      // Neutralize platform_check.php so requiring it returns immediately without throwing RuntimeException or sending HTTP 500 header
-      if (!checkContent.includes("[wasm-playground-neutralized]")) {
-        const neutralized = `<?php
-// [wasm-playground-neutralized] Neutralized for browser WebAssembly (PHP 8.3) runtime
-return;
-`;
-        php.writeFile(platformCheckPath, textEncoder.encode(neutralized));
       }
     }
 
@@ -750,6 +850,10 @@ type BootstrapStatus = {
   boot?: { phase: string; message: string; progress: number | null };
   scope: string;
   baseUrl: string;
+  phpVersion?: string;
+  targetPhpVersion?: "8.3" | "8.4";
+  phpCompatible?: boolean;
+  phpIncompatibility?: ProjectPhpCompatibilityResult | null;
 };
 
 type ArtisanResult = { exitCode: number; stdout: string; stderr: string };
@@ -761,26 +865,34 @@ type ExposedApi = {
   getMemoryConfig(): Promise<MemoryConfig>;
   setMemoryLimit(limit: string): Promise<SetMemoryResult>;
   restartPhpWorker(): Promise<void>;
-  list(path: string): Promise<Array<{ name: string; path: string; type: "file" | "dir" }>>;
+  list(path: string, context?: FsOperationContext): Promise<Array<{ name: string; path: string; type: "file" | "dir" }>>;
   allFiles(): Promise<string[]>;
   listVendorFrontendFiles(): Promise<string[]>;
   searchText(
     query: string,
-    options?: { caseSensitive?: boolean; wholeWord?: boolean; includeVendor?: boolean }
-  ): Promise<Array<{ path: string; line: number; column: number; lineText: string }>>;
-  mkdir(path: string): Promise<void>;
-  deletePath(path: string): Promise<void>;
-  renamePath(fromPath: string, toPath: string): Promise<void>;
-  readText(path: string): Promise<string>;
-  readBinary(path: string): Promise<Uint8Array | null>;
-  writeText(path: string, text: string): Promise<void>;
-  writeBinary(path: string, bytes: Uint8Array): Promise<void>;
+    options?: {
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      isRegex?: boolean;
+      includeVendor?: boolean;
+      targetPath?: string;
+    }
+  ): Promise<Array<{ path: string; line: number; column: number; lineText: string; matchLength?: number }>>;
+  mkdir(path: string, context?: FsOperationContext): Promise<void>;
+  deletePath(path: string, context?: FsOperationContext): Promise<void>;
+  renamePath(fromPath: string, toPath: string, context?: FsOperationContext): Promise<void>;
+  readText(path: string, context?: FsOperationContext): Promise<string>;
+  readBinary(path: string, context?: FsOperationContext): Promise<Uint8Array | null>;
+  writeText(path: string, text: string, context?: FsOperationContext): Promise<void>;
+  writeBinary(path: string, bytes: Uint8Array, context?: FsOperationContext): Promise<void>;
   runPhp(args: string[]): Promise<ArtisanResult>;
   runArtisan(args: string[]): Promise<ArtisanResult>;
   runComposer(args: string[]): Promise<ArtisanResult>;
+  resetComposerLock(): Promise<void>;
+  runTests(options?: TestRunOptions): Promise<TestExecutionResult>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<any>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -798,22 +910,28 @@ type ExposedApi = {
   renameSnapshot(oldName: string, newName: string): Promise<void>;
   duplicateSnapshot(sourceName: string, targetName: string): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
-  reset(): Promise<void>;
+  setCurrentProject(projectId: string, snapshotName?: string, sessionId?: string): Promise<void>;
+  getOwnerProjectId(): Promise<{ projectId: string; sessionId: string }>;
+  beginProjectTransition(): Promise<void>;
+  reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void>;
   getSetupState(): Promise<any | null>;
   saveSetupState(state: any): Promise<void>;
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
+  saveProjectDependencies(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string }>;
   persistOverlayNow(): Promise<void>;
   request: (req: any) => Promise<any>;
   ensureAdminerTools(): Promise<boolean>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
   cancelTerminalInput(promptId?: string): Promise<void>;
+  setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; version: string; error?: string }>;
 };
 
 const textEncoder = new TextEncoder();
 
 const PHP_VERSION = "8.3";
+let cachedRuntimePhpVersion = "8.3.30";
 const SCOPE = crypto.randomUUID();
 const ORIGIN = self.location.origin;
 const BASE_URL = `${ORIGIN.replace(/\/+$/, "")}/preview/${SCOPE}`;
@@ -835,13 +953,21 @@ let persistVendor = false;
 let dependenciesInstalledOnce = false;
 let playgroundMemoryLimit = DEFAULT_PHP_MEMORY_LIMIT;
 let persistSuspended = false;
+let persistenceEpoch = 0;
+let isTransitioningProject = false;
 let workspaceRestored = false;
 let boot: BootstrapStatus["boot"] | undefined = undefined;
 let phpLoaderModule: any | null = null;
 let missingViewHealAttempted = false;
+let missingMethodHealAttempted = false;
 
-async function createPhpRuntime(): Promise<number> {
-  return await loadWebRuntime("8.3", {
+let activePhpTargetVersion: "8.3" | "8.4" = "8.3";
+
+async function createPhpRuntime(version?: "8.3" | "8.4"): Promise<number> {
+  const target = version || activePhpTargetVersion || "8.3";
+  activePhpTargetVersion = target;
+  cachedRuntimePhpVersion = target === "8.4" ? "8.4.17" : "8.3.30";
+  return await loadWebRuntime(target, {
     withIntl: true,
     onPhpLoaderModuleLoaded: (loader) => {
       phpLoaderModule = loader;
@@ -917,21 +1043,25 @@ function isZipMagic(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
 }
 
-let cachedRootfsBytes: Uint8Array | null = null;
-let cachedUnzippedRootfsEntries: Array<[string, Uint8Array]> | null = null;
+const ROOTFS_ZIP_URL = "/rootfs.zip";
+const ROOTFS_ZIP_13_URL = "/rootfs-13.x.zip";
+
+const cachedZipBytesByUrl = new Map<string, Uint8Array>();
+const cachedUnzippedEntriesByBytes = new WeakMap<Uint8Array, Array<[string, Uint8Array]>>();
+
+let activeLaravelTargetVersion: "12.x" | "13.x" = "12.x";
+let requestedTargetLaravelVersion: "12.x" | "13.x" | null = null;
+let detectedLaravelTargetVersion: "12.x" | "13.x" | null = null;
 
 async function fetchZipBytes(url: string): Promise<Uint8Array | null> {
-  if (url === ROOTFS_ZIP_URL && cachedRootfsBytes) {
-    return cachedRootfsBytes;
-  }
+  const cached = cachedZipBytesByUrl.get(url);
+  if (cached) return cached;
   const res = await fetchMaybe(url);
   if (!res) return null;
   try {
     const buf = new Uint8Array(await res.arrayBuffer());
     if (!isZipMagic(buf)) return null;
-    if (url === ROOTFS_ZIP_URL) {
-      cachedRootfsBytes = buf;
-    }
+    cachedZipBytesByUrl.set(url, buf);
     return buf;
   } catch {
     return null;
@@ -960,12 +1090,22 @@ async function headOk(url: string): Promise<boolean> {
   }
 }
 
-const ROOTFS_ZIP_URL = "/rootfs.zip";
-
-async function isRootfsZipAvailable(): Promise<boolean> {
-  if (cachedRootfsBytes) return true;
-  // Vite dev server supports HEAD; if it ever doesn't, we fall back to GET.
-  return (await headZipOk(ROOTFS_ZIP_URL)) || !!(await fetchZipBytes(ROOTFS_ZIP_URL));
+async function isRootfsZipAvailable(version?: "12.x" | "13.x"): Promise<boolean> {
+  if (version === "13.x") {
+    if (cachedZipBytesByUrl.has(ROOTFS_ZIP_13_URL)) return true;
+    return (await headZipOk(ROOTFS_ZIP_13_URL)) || !!(await fetchZipBytes(ROOTFS_ZIP_13_URL));
+  }
+  if (version === "12.x") {
+    if (cachedZipBytesByUrl.has(ROOTFS_ZIP_URL)) return true;
+    return (await headZipOk(ROOTFS_ZIP_URL)) || !!(await fetchZipBytes(ROOTFS_ZIP_URL));
+  }
+  return (
+    cachedZipBytesByUrl.size > 0 ||
+    (await headZipOk(ROOTFS_ZIP_URL)) ||
+    (await headZipOk(ROOTFS_ZIP_13_URL)) ||
+    !!(await fetchZipBytes(ROOTFS_ZIP_URL)) ||
+    !!(await fetchZipBytes(ROOTFS_ZIP_13_URL))
+  );
 }
 
 async function yieldToEvents(): Promise<void> {
@@ -987,16 +1127,11 @@ async function fetchRootfsSample(): Promise<RootfsSample> {
 
 async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: boolean }): Promise<void> {
   setBoot({ phase: "installing-rootfs", message: "Unpacking base image…", progress: null });
-  let entries: Array<[string, Uint8Array]>;
-  if (zipBytes === cachedRootfsBytes && cachedUnzippedRootfsEntries) {
-    entries = cachedUnzippedRootfsEntries;
-  } else {
+  let entries = cachedUnzippedEntriesByBytes.get(zipBytes);
+  if (!entries) {
     const unzipped = unzipSync(zipBytes);
     entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
-    if (zipBytes === cachedRootfsBytes || !cachedRootfsBytes) {
-      cachedRootfsBytes = zipBytes;
-      cachedUnzippedRootfsEntries = entries;
-    }
+    cachedUnzippedEntriesByBytes.set(zipBytes, entries);
   }
 
   const total = entries.length || 1;
@@ -1008,6 +1143,13 @@ async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: b
   for (const [path, data] of entries) {
     if (path.endsWith("/")) continue;
     const cleanPath = path.replace(/^\/+/, "");
+    // NEVER write /workspace/vendor as a regular file if encountered as a directory entry
+    if (cleanPath === "vendor") {
+      if (!safeIsDir("/workspace/vendor")) {
+        try { php.mkdirTree("/workspace/vendor"); } catch {}
+      }
+      continue;
+    }
     // NEVER write cached bootstrap files from rootfs.zip
     if (cleanPath.startsWith("bootstrap/cache/") && cleanPath.endsWith(".php")) {
       continue;
@@ -1035,6 +1177,7 @@ async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: b
       await yieldToEvents();
     }
   }
+  sanitizeVendorDirectoryState();
   clearLaravelBootstrapCachePhp();
 }
 
@@ -1061,6 +1204,52 @@ function safeIsDir(p: string): boolean {
     return !!php && php.isDir(p);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Self-heals malformed 0-byte regular files at /workspace/vendor caused by legacy
+ * snapshots or unhandled ZIP directory entries. Ensures /workspace/vendor is either
+ * a valid directory or completely absent (allowing Composer or rootfs to create it).
+ * Never deletes a valid directory or a non-empty file.
+ */
+function sanitizeVendorDirectoryState(): void {
+  if (!php) return;
+  const vendorPath = "/workspace/vendor";
+  try {
+    if (safeIsFile(vendorPath) && !safeIsDir(vendorPath)) {
+      let isZeroByte = false;
+      try {
+        const stat = (php as any).stat?.(vendorPath);
+        if (stat && typeof stat.size === "number") {
+          isZeroByte = stat.size === 0;
+        } else {
+          const buf = php.readFileAsBuffer(vendorPath);
+          isZeroByte = buf.byteLength === 0;
+        }
+      } catch {
+        try {
+          const buf = php.readFileAsBuffer(vendorPath);
+          isZeroByte = buf.byteLength === 0;
+        } catch {
+          // If stat/read fails on a file that safeIsFile says exists, treat as corrupted zero-byte
+          isZeroByte = true;
+        }
+      }
+
+      if (isZeroByte) {
+        emitWorkerLog("warn", "Detected malformed zero-byte regular file at /workspace/vendor; self-healing by unlinking");
+        try {
+          php.unlink(vendorPath);
+        } catch (unlinkErr) {
+          emitWorkerLog("error", "Failed to unlink malformed zero-byte /workspace/vendor file", { error: String(unlinkErr) });
+        }
+      } else {
+        emitWorkerLog("warn", "Non-empty regular file found at /workspace/vendor; leaving untouched to avoid data loss");
+      }
+    }
+  } catch (err) {
+    emitWorkerLog("warn", "Error while checking /workspace/vendor file/directory state", { error: String(err) });
   }
 }
 
@@ -1094,7 +1283,7 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
         const parsed = JSON.parse(rawLock);
         const pkgs = Array.isArray(parsed?.packages) ? parsed.packages : [];
         for (const p of pkgs) {
-          if (p?.name) missing.push(p.name);
+          if (p?.name && p?.type !== "metapackage") missing.push(p.name);
         }
       } catch {
         // ignore
@@ -1122,60 +1311,172 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
     return { complete: false, missingPackages: ["vendor/composer autoload metadata missing"] };
   }
 
-  // Check which packages are expected based on lock file / json and installed manifest
+  // Verify PHP version compatibility of project dependencies
+  let rootJsonObj: any = null;
+  if (hasJson) {
+    try {
+      rootJsonObj = JSON.parse(php.readFileAsText("/workspace/composer.json"));
+    } catch {}
+  }
+  let lockObj: any = null;
   if (hasLock) {
     try {
-      const rawLock = php.readFileAsText("/workspace/composer.lock");
-      const parsedLock = JSON.parse(rawLock);
-      const prodPkgs: Array<{ name?: string }> = Array.isArray(parsedLock?.packages) ? parsedLock.packages : [];
+      lockObj = JSON.parse(php.readFileAsText("/workspace/composer.lock"));
+    } catch {}
+  }
+  let installedObj: any = null;
+  if (hasInstalledJson) {
+    try {
+      installedObj = JSON.parse(php.readFileAsText("/workspace/vendor/composer/installed.json"));
+    } catch {}
+  }
+  let platformCheckContent: string | undefined;
+  if (safeIsFile("/workspace/vendor/composer/platform_check.php")) {
+    try {
+      platformCheckContent = php.readFileAsText("/workspace/vendor/composer/platform_check.php");
+    } catch {}
+  }
 
-      // Check installed.json to see if dev packages were installed or intentionally excluded
-      let checkDevPackages = false;
-      const installedDevNames = new Set<string>();
-      if (hasInstalledJson) {
+  const effectiveRuntimeVersion = cachedRuntimePhpVersion || (activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30");
+
+  const phpCompat = inspectProjectPhpCompatibility({
+    rootComposerJson: rootJsonObj,
+    composerLock: lockObj,
+    installedJson: installedObj,
+    platformCheckContent,
+    runtimeVersion: effectiveRuntimeVersion
+  });
+
+  if (!phpCompat.compatible) {
+    return {
+      complete: false,
+      missingPackages: [],
+      phpCompatible: false,
+      phpIncompatibility: phpCompat
+    } as any;
+  }
+
+  // Map installed packages from installed.json (authoritative manifest of installed packages)
+  const installedMap = new Map<string, { type?: string; installPath?: string; version?: string }>();
+  if (installedObj && typeof installedObj === "object") {
+    const pkgs = Array.isArray(installedObj.packages)
+      ? installedObj.packages
+      : Array.isArray(installedObj)
+      ? installedObj
+      : [];
+    for (const p of pkgs) {
+      if (p?.name && typeof p.name === "string") {
+        installedMap.set(p.name.toLowerCase(), {
+          type: typeof p.type === "string" ? p.type : undefined,
+          installPath: typeof p["install-path"] === "string" ? p["install-path"] : undefined,
+          version: typeof p.version === "string" ? p.version : undefined
+        });
+      }
+    }
+  }
+
+  // Identify packages replaced or provided by root or installed packages
+  const replacedOrProvided = new Set<string>();
+  if (rootJsonObj?.replace && typeof rootJsonObj.replace === "object") {
+    for (const k of Object.keys(rootJsonObj.replace)) replacedOrProvided.add(k.toLowerCase());
+  }
+  if (rootJsonObj?.provide && typeof rootJsonObj.provide === "object") {
+    for (const k of Object.keys(rootJsonObj.provide)) replacedOrProvided.add(k.toLowerCase());
+  }
+  if (lockObj?.packages && Array.isArray(lockObj.packages)) {
+    for (const p of lockObj.packages) {
+      if (p?.replace && typeof p.replace === "object") {
+        for (const k of Object.keys(p.replace)) replacedOrProvided.add(k.toLowerCase());
+      }
+      if (p?.provide && typeof p.provide === "object") {
+        for (const k of Object.keys(p.provide)) replacedOrProvided.add(k.toLowerCase());
+      }
+    }
+  }
+
+  // Authoritative filesystem helper to check whether a package actually exists on disk
+  const isPackageOnDisk = (pkgName: string): boolean => {
+    const lower = pkgName.toLowerCase();
+    const inst = installedMap.get(lower);
+
+    // Metapackages contain no files and write nothing to disk by Composer specification
+    if (inst?.type === "metapackage") {
+      return true;
+    }
+
+    // Check custom install-path from installed.json if present
+    if (inst?.installPath) {
+      const customPath = normalizePosixPath(`/workspace/vendor/composer/${inst.installPath}`);
+      if (safeIsDir(customPath)) {
+        if (safeIsFile(`${customPath}/composer.json`)) return true;
         try {
-          const rawInstalled = php.readFileAsText("/workspace/vendor/composer/installed.json");
-          const parsedInstalled = JSON.parse(rawInstalled);
-          if (parsedInstalled?.dev === true) {
-            checkDevPackages = true;
-          }
-          if (Array.isArray(parsedInstalled?.["dev-package-names"])) {
-            for (const dn of parsedInstalled["dev-package-names"]) {
-              installedDevNames.add(dn);
-            }
-          }
-        } catch {
-          // ignore
-        }
+          const entries = php.listFiles(customPath).filter((f: string) => f !== "." && f !== "..");
+          if (entries.length > 0) return true;
+        } catch {}
       }
+    }
 
-      const expectedPackages: string[] = [];
-      for (const p of prodPkgs) {
-        if (p?.name) expectedPackages.push(p.name);
-      }
+    // Check standard /workspace/vendor/<name> path
+    const standardPath = `/workspace/vendor/${pkgName}`;
+    if (!safeIsDir(standardPath)) return false;
+    if (safeIsFile(`${standardPath}/composer.json`)) return true;
+    try {
+      const entries = php.listFiles(standardPath).filter((f: string) => f !== "." && f !== "..");
+      return entries.length > 0;
+    } catch {
+      return false;
+    }
+  };
 
-      // Only check dev packages if installed manifest indicates they were installed
-      if (checkDevPackages && Array.isArray(parsedLock?.["packages-dev"])) {
-        for (const dp of parsedLock["packages-dev"]) {
-          if (dp?.name && (installedDevNames.size === 0 || installedDevNames.has(dp.name))) {
-            expectedPackages.push(dp.name);
-          }
-        }
-      }
-
+  // Check packages expected from lock file
+  if (hasLock && lockObj) {
+    try {
+      const prodPkgs: Array<{ name?: string; version?: string; type?: string }> = Array.isArray(lockObj?.packages) ? lockObj.packages : [];
       const missing: string[] = [];
-      for (const pkgName of expectedPackages) {
-        const dir = `/workspace/vendor/${pkgName}`;
-        if (!safeIsDir(dir)) {
-          missing.push(pkgName);
+
+      for (const p of prodPkgs) {
+        if (!p?.name) continue;
+        if (p.type === "metapackage") continue;
+        if (replacedOrProvided.has(p.name.toLowerCase())) continue;
+
+        if (!isPackageOnDisk(p.name)) {
+          missing.push(p.name);
           continue;
         }
-        const hasPkgJson = safeIsFile(`${dir}/composer.json`);
-        if (!hasPkgJson) {
-          const entries = php.listFiles(dir).filter((f: string) => f !== "." && f !== "..");
-          if (entries.length === 0) {
-            missing.push(pkgName);
+
+        // Validate package version from installed.json against locked version
+        const inst = installedMap.get(p.name.toLowerCase());
+        if (inst && inst.version && p.version) {
+          const lockedMajor = p.version.replace(/^v/i, "").split(".")[0];
+          const installedMajor = inst.version.replace(/^v/i, "").split(".")[0];
+          if (lockedMajor && installedMajor && lockedMajor !== installedMajor) {
+            missing.push(`${p.name} (version mismatch: locked ${p.version} vs installed ${inst.version})`);
           }
+        }
+      }
+
+      // Authoritative check for core Laravel framework Application bootstrap
+      const expectsLaravel = prodPkgs.some((p) => p.name === "laravel/framework") ||
+        Boolean(rootJsonObj?.require?.["laravel/framework"]);
+      if (expectsLaravel && !safeIsFile("/workspace/vendor/laravel/framework/src/Illuminate/Foundation/Application.php")) {
+        if (!missing.includes("laravel/framework")) {
+          missing.push("laravel/framework (Application.php)");
+        }
+      }
+
+      // If Laravel 13 is expected, verify Middleware class has preventRequestForgery
+      const lockedLaravel = prodPkgs.find((p) => p.name === "laravel/framework");
+      const isL13Expected = (lockedLaravel?.version && lockedLaravel.version.replace(/^v/i, "").startsWith("13.")) ||
+        (rootJsonObj?.require?.["laravel/framework"] && String(rootJsonObj.require["laravel/framework"]).includes("13"));
+      if (isL13Expected) {
+        const mwPath = "/workspace/vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php";
+        if (safeIsFile(mwPath)) {
+          try {
+            const mwContent = php.readFileAsText(mwPath);
+            if (!mwContent.includes("preventRequestForgery")) {
+              missing.push("laravel/framework (outdated Middleware class missing preventRequestForgery)");
+            }
+          } catch {}
         }
       }
 
@@ -1188,27 +1489,40 @@ function validateDependenciesInstalled(): { complete: boolean; missingPackages: 
     }
   }
 
-  if (hasJson) {
+  if (hasJson && rootJsonObj) {
     try {
-      const rawJson = php.readFileAsText("/workspace/composer.json");
-      const parsed = JSON.parse(rawJson);
-      const reqs = Object.keys(parsed?.require || {});
+      const reqs = Object.keys(rootJsonObj?.require || {});
       const missing: string[] = [];
       for (const r of reqs) {
         if (r === "php" || r.startsWith("ext-")) continue;
-        const dir = `/workspace/vendor/${r}`;
-        if (!safeIsDir(dir)) {
+        if (replacedOrProvided.has(r.toLowerCase())) continue;
+
+        if (!isPackageOnDisk(r)) {
           missing.push(r);
-          continue;
-        }
-        const hasPkgJson = safeIsFile(`${dir}/composer.json`);
-        if (!hasPkgJson) {
-          const entries = php.listFiles(dir).filter((f: string) => f !== "." && f !== "..");
-          if (entries.length === 0) {
-            missing.push(r);
-          }
         }
       }
+
+      const expectsLaravel = reqs.includes("laravel/framework");
+      if (expectsLaravel && !safeIsFile("/workspace/vendor/laravel/framework/src/Illuminate/Foundation/Application.php")) {
+        if (!missing.includes("laravel/framework")) {
+          missing.push("laravel/framework (Application.php)");
+        }
+      }
+
+      const isL13Expected = rootJsonObj?.require?.["laravel/framework"] &&
+        String(rootJsonObj.require["laravel/framework"]).includes("13");
+      if (isL13Expected) {
+        const mwPath = "/workspace/vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php";
+        if (safeIsFile(mwPath)) {
+          try {
+            const mwContent = php.readFileAsText(mwPath);
+            if (!mwContent.includes("preventRequestForgery")) {
+              missing.push("laravel/framework (outdated Middleware class missing preventRequestForgery)");
+            }
+          } catch {}
+        }
+      }
+
       return {
         complete: missing.length === 0,
         missingPackages: missing
@@ -1251,8 +1565,8 @@ async function ensureAdminerTools(): Promise<boolean> {
       return true;
     }
 
-    // 2. Fallback: extract from rootfs.zip
-    const zipBytes = await fetchZipBytes(ROOTFS_ZIP_URL);
+    // 2. Fallback: extract from rootfs.zip or rootfs-13.x.zip
+    const zipBytes = (await fetchZipBytes(ROOTFS_ZIP_13_URL)) || (await fetchZipBytes(ROOTFS_ZIP_URL));
     if (zipBytes) {
       const unzipped = unzipSync(zipBytes);
       const wData = unzipped["public/__tools__/adminer.php"];
@@ -1260,7 +1574,7 @@ async function ensureAdminerTools(): Promise<boolean> {
       if (wData && cData) {
         php.writeFile(wrapperPath, wData);
         php.writeFile(corePath, cData);
-        emitWorkerLog("info", "Adminer tools extracted from rootfs.zip into /workspace/public/__tools__");
+        emitWorkerLog("info", "Adminer tools extracted from base image into /workspace/public/__tools__");
         return true;
       }
     }
@@ -1270,7 +1584,16 @@ async function ensureAdminerTools(): Promise<boolean> {
   return false;
 }
 
-async function ensureBootstrapped(origin: string, options?: { emitReady?: boolean; skipRootfsVendor?: boolean }): Promise<void> {
+async function ensureBootstrapped(
+  origin: string,
+  options?: {
+    emitReady?: boolean;
+    skipRootfsVendor?: boolean;
+    skipAutoRestore?: boolean;
+    targetLaravelVersion?: "12.x" | "13.x";
+  }
+): Promise<void> {
+  sanitizeVendorDirectoryState();
   const marker = "/workspace/.playground_bootstrapped";
   const hasMarker = safeIsFile(marker);
 
@@ -1303,9 +1626,17 @@ async function ensureBootstrapped(origin: string, options?: { emitReady?: boolea
   }
 
   if (!hasMarker) {
+    sanitizeVendorDirectoryState();
     php.mkdirTree("/workspace");
 
-    const zipBytes = await fetchZipBytes(ROOTFS_ZIP_URL);
+    const targetVersion: "12.x" | "13.x" =
+      options?.targetLaravelVersion ||
+      requestedTargetLaravelVersion ||
+      detectedLaravelTargetVersion ||
+      activeLaravelTargetVersion ||
+      "12.x";
+    const zipUrl = targetVersion === "13.x" ? ROOTFS_ZIP_13_URL : ROOTFS_ZIP_URL;
+    const zipBytes = await fetchZipBytes(zipUrl);
     if (zipBytes) {
       rootfsZipAvailable = true;
       await installRootfsZip(zipBytes, { skipVendor: options?.skipRootfsVendor });
@@ -1420,9 +1751,10 @@ if (file_exists(__DIR__.'/../bootstrap/app.php')) {
 
   sanitizeComposerAutoloader();
   ensurePlaygroundEarlyExceptionGuard();
+  sanitizeVendorDirectoryState();
 
   let depCheck = validateDependenciesInstalled();
-  if (!depCheck.complete && dependenciesInstalledOnce && options?.emitReady !== false) {
+  if (!depCheck.complete && (dependenciesInstalledOnce || Boolean(currentOwnerProjectId)) && options?.emitReady !== false && !options?.skipAutoRestore && !isRestoringDependencies) {
     try {
       const autoRes = await restoreDependencies();
       if (autoRes.ok) {
@@ -1525,6 +1857,7 @@ function exportWorkspaceZipBytes(options: { includeVendor: boolean }): Uint8Arra
     }
     if (php.isFile(abs)) {
       const rel = abs.startsWith(PERSIST_ROOT) ? abs.slice(PERSIST_ROOT.length).replace(/^\/+/, "") : abs.replace(/^\/+/, "");
+      if (rel === "vendor") return;
       files[rel] = php.readFileAsBuffer(abs);
     }
   };
@@ -1566,6 +1899,7 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
       }
       if (php.isFile(abs)) {
         const rel = abs.startsWith(PERSIST_ROOT) ? abs.slice(PERSIST_ROOT.length).replace(/^\/+/, "") : abs.replace(/^\/+/, "");
+        if (rel === "vendor") return;
         files[rel] = php.readFileAsBuffer(abs);
       }
     } catch {
@@ -1583,6 +1917,7 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
     if (name === "." || name === ".." || name === "lost+found" || name === ".playground_bootstrapped") continue;
     if (!shouldIncludeVendor && name === "vendor") continue;
     const p = `/workspace/${name}`;
+    if (name === "vendor" && !php.isDir(p)) continue;
     walk(p);
   }
 
@@ -1591,8 +1926,121 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
   return zipSync(files, { level: 0 });
 }
 
+function exportVendorZipBytes(): { zip: Uint8Array; count: number } {
+  const files: Record<string, Uint8Array> = {};
+  if (!php || !safeIsDir("/workspace/vendor")) {
+    return { zip: zipSync(files, { level: 0 }), count: 0 };
+  }
+
+  const walk = (abs: string) => {
+    try {
+      if (php.isDir(abs)) {
+        let entries: string[] = [];
+        try {
+          entries = php.listFiles(abs);
+        } catch {
+          return;
+        }
+        for (const name of entries) {
+          if (name === "." || name === "..") continue;
+          walk(`${abs}/${name}`.replace(/\/+/g, "/"));
+        }
+        return;
+      }
+      if (php.isFile(abs)) {
+        const rel = abs.startsWith(PERSIST_ROOT) ? abs.slice(PERSIST_ROOT.length).replace(/^\/+/, "") : abs.replace(/^\/+/, "");
+        if (rel === "vendor") return;
+        files[rel] = php.readFileAsBuffer(abs);
+      }
+    } catch {
+      // ignore individual file read issues
+    }
+  };
+
+  walk("/workspace/vendor");
+  const count = Object.keys(files).length;
+  emitWorkerLog("info", `exportVendorZip: collected ${count} vendor files`);
+  return { zip: zipSync(files, { level: 0 }), count };
+}
+
+let vendorDirty = false;
+
+async function saveProjectDependencies(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string; skipped?: boolean }> {
+  await init();
+  const targetId = projectId || currentOwnerProjectId;
+  if (!targetId) {
+    return { ok: false, error: "No target project ID specified." };
+  }
+  if (projectId && currentOwnerProjectId && projectId !== currentOwnerProjectId) {
+    emitWorkerLog(
+      "warn",
+      `saveProjectDependencies: requested project "${projectId}" does not match active worker project "${currentOwnerProjectId}". Aborting to prevent cross-project contamination.`
+    );
+    return { ok: false, error: "Project ID mismatch." };
+  }
+  sanitizeVendorDirectoryState();
+  if (!safeIsFile("/workspace/vendor/autoload.php") || !safeIsDir("/workspace/vendor")) {
+    return { ok: false, error: "No installed dependencies to save." };
+  }
+
+  const vendorSnapName = `proj-vendor-${targetId}`;
+  if (!vendorDirty) {
+    try {
+      const existing = await idbGetNamedSnapshot(vendorSnapName);
+      if (existing && existing.zip && existing.zip.byteLength > 0) {
+        emitWorkerLog("info", `saveProjectDependencies: vendor unchanged for "${vendorSnapName}", skipping redundant archive export`);
+        return { ok: true, count: 0, skipped: true };
+      }
+    } catch {
+      // fallback to export
+    }
+  }
+
+  try {
+    const { zip, count } = exportVendorZipBytes();
+    if (count === 0) {
+      return { ok: false, error: "No vendor files found to save." };
+    }
+    const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
+    emitWorkerLog("info", `saveProjectDependencies: saving "${vendorSnapName}" (${buf.byteLength} bytes, ${count} files)`);
+    await idbPutNamedSnapshot({
+      version: 1,
+      zip: buf,
+      updatedAt: new Date().toISOString(),
+      name: vendorSnapName
+    });
+    vendorDirty = false;
+    return { ok: true, count };
+  } catch (err: any) {
+    const isQuota = err?.name === "QuotaExceededError" || String(err).includes("quota");
+    emitWorkerLog("error", `saveProjectDependencies failed for "proj-vendor-${targetId}": ${err?.message || err}`);
+    return {
+      ok: false,
+      error: isQuota ? "Not enough browser storage available to persist dependencies." : String(err?.message || err)
+    };
+  }
+}
+
+async function beginProjectTransition(): Promise<void> {
+  persistenceEpoch++;
+  isTransitioningProject = true;
+  persistSuspended = true;
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (persistInFlight) {
+    try {
+      await persistInFlight;
+    } catch {
+      // ignore
+    }
+  }
+  emitWorkerLog("info", `Project transition begun: persistence suspended, epoch=${persistenceEpoch}`);
+}
+
 async function persistOverlayNow(): Promise<void> {
-  if (persistSuspended || !workspaceRestored) return;
+  if (persistSuspended || isTransitioningProject || !workspaceRestored) return;
   if (!php) return;
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -1605,12 +2053,48 @@ async function persistOverlayNow(): Promise<void> {
       // ignore
     }
   }
+
+  // Capture immutable context at the start of persistence
+  const capturedEpoch = persistenceEpoch;
+  const capturedOwnerProjectId = currentOwnerProjectId;
+  const capturedSessionId = currentSessionId;
+  const capturedSnapshotName = currentProjectSnapshotName;
+
   persistInFlight = (async () => {
     try {
-      const zip = exportOverlayZipBytes();
+      if (persistSuspended || isTransitioningProject || persistenceEpoch !== capturedEpoch) {
+        return;
+      }
+      const zip = exportOverlayZipBytes({ includeVendor: false });
       if (!zip || zip.byteLength === 0) return;
       const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
+
+      // Recheck before saving active overlay
+      if (persistSuspended || isTransitioningProject || persistenceEpoch !== capturedEpoch) {
+        return;
+      }
       await idbPutSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString() });
+
+      // Recheck before saving to named snapshot: MUST match captured context and NOT be transitioning
+      if (
+        capturedSnapshotName &&
+        !persistSuspended &&
+        !isTransitioningProject &&
+        persistenceEpoch === capturedEpoch &&
+        currentOwnerProjectId === capturedOwnerProjectId &&
+        currentSessionId === capturedSessionId
+      ) {
+        try {
+          await idbPutNamedSnapshot({
+            version: 1,
+            zip: buf,
+            updatedAt: new Date().toISOString(),
+            name: capturedSnapshotName
+          });
+        } catch {
+          // ignore named snapshot sync error during background persist
+        }
+      }
     } catch (err: any) {
       if (err?.name === "QuotaExceededError" || String(err).includes("quota")) {
         emitWorkerLog("error", "Storage quota exceeded while persisting workspace overlay", { error: String(err) });
@@ -1629,7 +2113,7 @@ async function persistOverlayNow(): Promise<void> {
 }
 
 function schedulePersistOverlay(): void {
-  if (persistSuspended || !workspaceRestored) return;
+  if (persistSuspended || isTransitioningProject || !workspaceRestored) return;
   if (persistTimer !== null) return;
   persistTimer = self.setTimeout(() => {
     persistTimer = null;
@@ -1665,7 +2149,15 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   const createdDirs = new Set<string>();
   for (const [rel, data] of entries) {
     if (!rel || rel.endsWith("/")) continue;
-    const abs = `/workspace/${rel.replace(/^\/+/, "")}`;
+    const cleanRel = rel.replace(/^\/+/, "");
+    // NEVER write /workspace/vendor as a regular file if encountered as a directory entry
+    if (cleanRel === "vendor") {
+      if (!safeIsDir("/workspace/vendor")) {
+        try { php.mkdirTree("/workspace/vendor"); } catch {}
+      }
+      continue;
+    }
+    const abs = `/workspace/${cleanRel}`;
     if (shouldSkipImportPath(abs, shouldIncludeVendor)) continue;
     const dir = abs.slice(0, abs.lastIndexOf("/"));
     try {
@@ -1684,6 +2176,7 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
       await yieldToEvents();
     }
   }
+  sanitizeVendorDirectoryState();
   sanitizeComposerAutoloader();
   clearLaravelBootstrapCachePhp();
   ensurePlaygroundEarlyExceptionGuard();
@@ -1696,6 +2189,9 @@ async function loadSettingsFromIdb(): Promise<void> {
     if (s && s.version === 1) {
       persistVendor = !!s.persistVendor;
       dependenciesInstalledOnce = !!s.dependenciesInstalledOnce;
+      if (s.phpVersion === "8.3" || s.phpVersion === "8.4") {
+        activePhpTargetVersion = s.phpVersion;
+      }
       if (s.memoryLimit) {
         const norm = normalizeMemoryLimit(s.memoryLimit);
         if (norm) {
@@ -1708,13 +2204,81 @@ async function loadSettingsFromIdb(): Promise<void> {
   }
 }
 
+async function setSettingsPhpVersion(version: "8.3" | "8.4"): Promise<void> {
+  activePhpTargetVersion = version;
+  const current = (await idbGetSettings()) || { version: 1 };
+  await idbPutSettings({
+    ...current,
+    version: 1,
+    phpVersion: version,
+    persistVendor,
+    dependenciesInstalledOnce,
+    memoryLimit: playgroundMemoryLimit,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; version: string; error?: string }> {
+  if (version !== "8.3" && version !== "8.4") {
+    return { ok: false, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30"), error: `Unsupported PHP version: ${version}` };
+  }
+  if (version === activePhpTargetVersion && php && cachedRuntimePhpVersion?.startsWith(version)) {
+    return { ok: true, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
+  }
+
+  const prevActive = activePhpTargetVersion;
+  const prevCached = cachedRuntimePhpVersion;
+  try {
+    emitWorkerLog("info", `Switching PHP runtime to PHP ${version}…`);
+    activePhpTargetVersion = version;
+    cachedRuntimePhpVersion = version === "8.4" ? "8.4.17" : "8.3.30";
+    await setSettingsPhpVersion(version);
+    if (safeIsFile("/workspace/composer.json")) {
+      try {
+        const compJson = JSON.parse(php.readFileAsText("/workspace/composer.json"));
+        if (compJson?.config?.platform?.php) {
+          compJson.config.platform.php = version === "8.4" ? "8.4.17" : "8.3.30";
+          php.writeFile("/workspace/composer.json", textEncoder.encode(JSON.stringify(compJson, null, 4)));
+        }
+      } catch {}
+    }
+    await restartPhpWorker();
+    return { ok: true, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
+  } catch (err) {
+    emitWorkerLog("error", `Failed to switch PHP runtime to PHP ${version}`, { error: String(err) });
+    try {
+      activePhpTargetVersion = prevActive;
+      cachedRuntimePhpVersion = prevCached;
+      await setSettingsPhpVersion(prevActive);
+      if (safeIsFile("/workspace/composer.json")) {
+        try {
+          const compJson = JSON.parse(php.readFileAsText("/workspace/composer.json"));
+          if (compJson?.config?.platform?.php) {
+            compJson.config.platform.php = prevActive === "8.4" ? "8.4.17" : "8.3.30";
+            php.writeFile("/workspace/composer.json", textEncoder.encode(JSON.stringify(compJson, null, 4)));
+          }
+        } catch {}
+      }
+      await restartPhpWorker();
+    } catch {}
+    return {
+      ok: false,
+      version: cachedRuntimePhpVersion || (prevActive === "8.4" ? "8.4.17" : "8.3.30"),
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
 async function setPersistVendor(next: boolean, installedOnce?: boolean): Promise<void> {
   persistVendor = !!next;
   if (installedOnce !== undefined) {
     dependenciesInstalledOnce = !!installedOnce;
   }
+  const current = (await idbGetSettings()) || { version: 1 };
   await idbPutSettings({
+    ...current,
     version: 1,
+    phpVersion: activePhpTargetVersion,
     persistVendor,
     dependenciesInstalledOnce,
     memoryLimit: playgroundMemoryLimit,
@@ -1733,8 +2297,11 @@ async function setMemoryLimit(limit: string): Promise<SetMemoryResult> {
   }
   playgroundMemoryLimit = norm;
   try {
+    const current = (await idbGetSettings()) || { version: 1 };
     await idbPutSettings({
+      ...current,
       version: 1,
+      phpVersion: activePhpTargetVersion,
       persistVendor,
       dependenciesInstalledOnce,
       memoryLimit: norm,
@@ -1780,6 +2347,7 @@ async function getMemoryConfig(): Promise<MemoryConfig> {
 
 async function restartPhpWorker(): Promise<void> {
   emitWorkerLog("info", "Restarting PHP-WASM worker runtime...");
+  cancelActiveChildProcesses();
   try {
     if (php && !persistSuspended) {
       await persistOverlayNow();
@@ -1795,8 +2363,32 @@ async function restartPhpWorker(): Promise<void> {
   emitWorkerLog("info", "PHP-WASM worker runtime restarted successfully");
 }
 
-async function rebootWorkspace({ clearOverlay, clearSettings }: { clearOverlay: boolean; clearSettings: boolean }): Promise<void> {
-  await init();
+async function rebootWorkspace({
+  clearOverlay,
+  clearSettings,
+  targetLaravelVersion,
+  targetPhpVersion
+}: {
+  clearOverlay: boolean;
+  clearSettings: boolean;
+  targetLaravelVersion?: "12.x" | "13.x";
+  targetPhpVersion?: "8.3" | "8.4";
+}): Promise<void> {
+  if (targetLaravelVersion) {
+    requestedTargetLaravelVersion = targetLaravelVersion;
+    activeLaravelTargetVersion = targetLaravelVersion;
+    detectedLaravelTargetVersion = null;
+  }
+  if (clearOverlay || clearSettings) {
+    detectedLaravelTargetVersion = null;
+  }
+  if (targetPhpVersion) {
+    activePhpTargetVersion = targetPhpVersion;
+  } else if (targetLaravelVersion === "13.x") {
+    activePhpTargetVersion = "8.4";
+  } else if (targetLaravelVersion === "12.x" && clearSettings) {
+    activePhpTargetVersion = "8.3";
+  }
 
   // Prevent any pending/async persistence from re-writing the overlay snapshot while we're resetting.
   persistSuspended = true;
@@ -1831,75 +2423,370 @@ async function rebootWorkspace({ clearOverlay, clearSettings }: { clearOverlay: 
     await idbDeleteSetupState();
     persistVendor = false;
     dependenciesInstalledOnce = false;
-  }
-
-  // Best-effort: wipe the entire workspace tree in one go. This is both faster and more reliable
-  // than attempting to enumerate entries (which may omit dotfiles on some FS backends).
-  try {
-    if (php.isDir("/workspace")) php.rmdir("/workspace", { recursive: true });
-  } catch {
-    // ignore and fall back to manual deletion below
-  }
-  try {
-    php.mkdirTree("/workspace");
-  } catch {
-    // ignore
-  }
-
-  // Make sure bootstrap marker is removed even if listFiles() omits dotfiles.
-  try {
-    if (php.isFile("/workspace/.playground_bootstrapped")) php.unlink("/workspace/.playground_bootstrapped");
-  } catch {
-    // ignore
-  }
-  const entries: string[] = (() => {
-    try {
-      return php.listFiles("/workspace");
-    } catch {
-      return [];
+    if (targetPhpVersion || targetLaravelVersion) {
+      await setSettingsPhpVersion(activePhpTargetVersion);
     }
-  })();
-  for (const name of entries) {
-    if (name === "." || name === "..") continue;
-    if (name === "lost+found") continue;
-    const p = `/workspace/${name}`;
+  }
+
+  // Best-effort: wipe the entire workspace tree in one go if php runtime is active.
+  // This is both faster and more reliable than attempting to enumerate entries (which may omit dotfiles on some FS backends).
+  if (php) {
+    sanitizeVendorDirectoryState();
     try {
-      // Avoid calling rmdir() on regular files — some FS implementations
-      // log noisy errors (e.g. ErrnoError 54) even though we recover.
-      if (php.isDir(p)) php.rmdir(p, { recursive: true });
-      else php.unlink(p);
+      if (php.isDir("/workspace")) php.rmdir("/workspace", { recursive: true });
     } catch {
-      // Best-effort: try both operations to leave the workspace empty.
+      // ignore and fall back to manual deletion below
+    }
+    try {
+      php.mkdirTree("/workspace");
+    } catch {
+      // ignore
+    }
+
+    // Make sure bootstrap marker is removed even if listFiles() omits dotfiles.
+    try {
+      if (php.isFile("/workspace/.playground_bootstrapped")) php.unlink("/workspace/.playground_bootstrapped");
+    } catch {
+      // ignore
+    }
+    const entries: string[] = (() => {
       try {
-        php.unlink(p);
+        return php.listFiles("/workspace");
       } catch {
+        return [];
+      }
+    })();
+    for (const name of entries) {
+      if (name === "." || name === "..") continue;
+      if (name === "lost+found") continue;
+      const p = `/workspace/${name}`;
+      try {
+        // Avoid calling rmdir() on regular files — some FS implementations
+        // log noisy errors (e.g. ErrnoError 54) even though we recover.
+        if (php.isDir(p)) php.rmdir(p, { recursive: true });
+        else php.unlink(p);
+      } catch {
+        // Best-effort: try both operations to leave the workspace empty.
         try {
-          php.rmdir(p, { recursive: true });
+          php.unlink(p);
         } catch {
-          // ignore
+          try {
+            php.rmdir(p, { recursive: true });
+          } catch {
+            // ignore
+          }
         }
       }
     }
   }
 
-  // Reinstall base on next init.
-  php = null;
-  requestHandler = null;
-  status = null;
-  baseUrl = null;
-  absoluteUrl = null;
-  initPromise = null;
-  if (persistTimer !== null) {
+  const phpVersionNeedsChange = targetPhpVersion && targetPhpVersion !== activePhpTargetVersion;
+  if (!php || clearSettings || phpVersionNeedsChange) {
+    // Reinstall base on next init.
+    php = null;
+    requestHandler = null;
+    status = null;
+    baseUrl = null;
+    absoluteUrl = null;
+    initPromise = null;
+    if (persistTimer !== null) {
+      try {
+        clearTimeout(persistTimer);
+      } catch {
+        // ignore
+      }
+    }
+    persistTimer = null;
+    persistInFlight = null;
+    await init();
+    persistSuspended = false;
+  } else {
+    // Fast in-place reset: keep PHP runtime alive, restore workspace overlay
+    cookieStore = new HttpCookieStore();
+    requestHandler = createRequestHandler();
+    status = null;
+    missingViewHealAttempted = false;
+    if (persistTimer !== null) {
+      try {
+        clearTimeout(persistTimer);
+      } catch {}
+    }
+    persistTimer = null;
+    persistInFlight = null;
+
+    const targetLaravel = requestedTargetLaravelVersion || detectedLaravelTargetVersion || activeLaravelTargetVersion || "12.x";
+    let hasVendorInIdb = persistVendor;
     try {
-      clearTimeout(persistTimer);
+      const snap = await idbGetSnapshot();
+      if (snap?.zip) {
+        const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
+        if (rawBytes && rawBytes.byteLength > 0) {
+          const unzipped = unzipSync(rawBytes);
+          const vendorKeys = Object.keys(unzipped).filter((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
+          if (vendorKeys.length > 0) hasVendorInIdb = true;
+        }
+      }
+    } catch {}
+
+    if (!hasVendorInIdb && currentOwnerProjectId) {
+      try {
+        const vSnap = await idbGetNamedSnapshot(`proj-vendor-${currentOwnerProjectId}`);
+        if (vSnap?.zip) {
+          hasVendorInIdb = true;
+          dependenciesInstalledOnce = true;
+        }
+      } catch {}
+    }
+
+    await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb, targetLaravelVersion: targetLaravel });
+    await restoreOverlayFromIdb();
+    sanitizeVendorDirectoryState();
+    clearLaravelBootstrapCachePhp();
+    sanitizeComposerAutoloader();
+    if (safeIsFile("/workspace/public/hot")) {
+      try {
+        php.unlink("/workspace/public/hot");
+      } catch {}
+    }
+    ensurePlaygroundEarlyExceptionGuard();
+    await ensureBootstrapped(ORIGIN, { emitReady: true });
+    workspaceRestored = true;
+    persistSuspended = false;
+  }
+}
+
+const activeChildPhpInstances = new Set<PHP>();
+
+function cancelActiveChildProcesses(): void {
+  for (const child of activeChildPhpInstances) {
+    try {
+      child.exit(130);
     } catch {
       // ignore
     }
   }
-  persistTimer = null;
-  persistInFlight = null;
-  await init();
-  persistSuspended = false;
+  activeChildPhpInstances.clear();
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
+  const handler = createSpawnHandler(
+    async (
+      command: string[],
+      processApi: any,
+      options: { cwd?: string; env?: Record<string, string> }
+    ) => {
+      processApi.notifySpawn();
+
+      const tokens = normalizeSpawnCliTokens(command);
+      if (tokens.length === 0) {
+        await delay(5);
+        processApi.exit(0);
+        return;
+      }
+
+      // Check terminal capability commands (e.g. stty size, tput cols, pwd)
+      const termCheck = checkTerminalCapabilityCommand(tokens, options?.cwd || "/workspace");
+      if (termCheck.isMatch) {
+        if (termCheck.output) {
+          processApi.stdout(termCheck.output);
+        }
+        await delay(5);
+        processApi.exit(termCheck.exitCode ?? 0);
+        return;
+      }
+
+      const binaryName = tokens[0]?.split("/").pop() ?? "";
+      if (!isPhpCommand(tokens) && binaryName !== "ls") {
+        processApi.stderr(`[Playground] Command not found or unsupported in browser runtime: ${tokens[0]}\n`);
+        await delay(5);
+        processApi.exit(127);
+        return;
+      }
+
+      if (binaryName === "ls") {
+        try {
+          const targetDir = tokens[1] || options?.cwd || "/workspace";
+          const entries = targetPhp.isDir(targetDir) ? targetPhp.listFiles(targetDir) : [];
+          for (const entry of entries) {
+            processApi.stdout(entry + "\n");
+          }
+          await delay(5);
+          processApi.exit(0);
+        } catch (err) {
+          processApi.stderr(String(err) + "\n");
+          await delay(5);
+          processApi.exit(1);
+        }
+        return;
+      }
+
+      // Execute PHP / Artisan command on isolated child PHP-WASM instance
+      let childPhp: PHP | null = null;
+      let timer: any = null;
+      let isTerminated = false;
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (childPhp) {
+          activeChildPhpInstances.delete(childPhp);
+          try {
+            childPhp.exit();
+          } catch {
+            // ignore
+          }
+          childPhp = null;
+        }
+      };
+
+      const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => {
+          resolve({ timedOut: true });
+        }, CHILD_PROCESS_TIMEOUT_MS);
+      });
+
+      try {
+        const childRuntimeId = await loadWebRuntime(activePhpTargetVersion, {
+          withIntl: true
+        });
+        childPhp = new PHP(childRuntimeId);
+        activeChildPhpInstances.add(childPhp);
+        registerPhpBridge(childPhp);
+        proxyFileSystem(targetPhp, childPhp, ["/workspace"]);
+
+        if (playgroundMemoryLimit) {
+          try {
+            await setPhpIniEntries(childPhp, { memory_limit: playgroundMemoryLimit });
+          } catch {
+            // ignore
+          }
+        }
+
+        const cwd = options?.cwd || "/workspace";
+        if (cwd) {
+          try {
+            await childPhp.chdir(cwd);
+          } catch {
+            // ignore
+          }
+        }
+
+        const cliArgs = tokens[0] === "php" ? tokens : ["php", ...tokens.slice(1)];
+
+        const cliPromise = childPhp.cli(cliArgs, {
+          env: {
+            ...options?.env,
+            SCRIPT_PATH: cliArgs[1] || "",
+            SHELL_PIPE: "0",
+            COMPOSER_RUNTIME_CHILD: "1"
+          }
+        });
+
+        const outcome = await Promise.race([cliPromise, timeoutPromise]);
+
+        if ("timedOut" in outcome) {
+          isTerminated = true;
+          processApi.stderr(
+            `\n[Process timeout] Child command timed out after ${CHILD_PROCESS_TIMEOUT_MS / 1000}s: ${cliArgs.join(" ")}\n`
+          );
+          await delay(5);
+          processApi.exit(124);
+          cleanup();
+          return;
+        }
+
+        const childResponse = outcome;
+
+        const stdoutPromise = (async () => {
+          const reader = childResponse.stdout.getReader();
+          const decoder = new TextDecoder();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0) {
+                processApi.stdout(value);
+                const text = decoder.decode(value, { stream: true });
+                self.postMessage({
+                  type: "playground/composer-output",
+                  data: {
+                    stream: "stdout",
+                    chunk: text,
+                    timestamp: Date.now()
+                  }
+                });
+              }
+            }
+          } catch {
+            // ignore
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        })();
+
+        const stderrPromise = (async () => {
+          const reader = childResponse.stderr.getReader();
+          const decoder = new TextDecoder();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0) {
+                processApi.stderr(value);
+                const text = decoder.decode(value, { stream: true });
+                self.postMessage({
+                  type: "playground/composer-output",
+                  data: {
+                    stream: "stderr",
+                    chunk: text,
+                    timestamp: Date.now()
+                  }
+                });
+              }
+            }
+          } catch {
+            // ignore
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        })();
+
+        const [exitCode] = await Promise.all([
+          childResponse.exitCode,
+          stdoutPromise,
+          stderrPromise
+        ]);
+
+        await delay(10);
+        processApi.exit(exitCode ?? 0);
+      } catch (err: any) {
+        if (!isTerminated) {
+          const msg = String(err?.message || err || "Child process execution error");
+          processApi.stderr(msg + "\n");
+          await delay(10);
+          processApi.exit(1);
+        }
+      } finally {
+        cleanup();
+      }
+    }
+  );
+
+  await targetPhp.setSpawnHandler(handler);
 }
 
 async function init(): Promise<void> {
@@ -1923,10 +2810,79 @@ async function init(): Promise<void> {
         baseUrl
       });
 
+      // Inspect IDB settings and snapshot to determine target PHP & Laravel runtime versions before loading
+      await loadSettingsFromIdb();
+      try {
+        const snap = await idbGetSnapshot();
+        if (snap?.zip) {
+          const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
+          if (rawBytes && rawBytes.byteLength > 0) {
+            const unzipped = unzipSync(rawBytes);
+            const composerEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.json");
+            if (composerEntry) {
+              const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
+              const parsed = JSON.parse(composerText);
+              const phpReq = parsed?.require?.php;
+              if (phpReq) {
+                const satisfiesCurrent = activePhpTargetVersion === "8.4"
+                  ? satisfiesPhpVersion("8.4.17", phpReq)
+                  : satisfiesPhpVersion("8.3.30", phpReq);
+                if (!satisfiesCurrent) {
+                  const target = resolveTargetPhpVersion(phpReq);
+                  if (target.supported && target.recommendedVersion) {
+                    activePhpTargetVersion = target.recommendedVersion;
+                    await setSettingsPhpVersion(target.recommendedVersion);
+                  }
+                }
+              }
+              const laravelReq = parsed?.require?.["laravel/framework"];
+              if (laravelReq && String(laravelReq).includes("13")) {
+                detectedLaravelTargetVersion = "13.x";
+                activeLaravelTargetVersion = "13.x";
+              } else if (laravelReq && String(laravelReq).includes("12")) {
+                detectedLaravelTargetVersion = "12.x";
+                activeLaravelTargetVersion = "12.x";
+              }
+            }
+            const lockEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.lock");
+            if (lockEntry) {
+              try {
+                const lockParsed = JSON.parse(new TextDecoder("utf-8").decode(lockEntry[1]));
+                const lockedLaravel = lockParsed?.packages?.find((p: any) => p?.name === "laravel/framework");
+                if (lockedLaravel?.version) {
+                  if (lockedLaravel.version.replace(/^v/i, "").startsWith("13.")) {
+                    detectedLaravelTargetVersion = "13.x";
+                    activeLaravelTargetVersion = "13.x";
+                  } else if (lockedLaravel.version.replace(/^v/i, "").startsWith("12.")) {
+                    detectedLaravelTargetVersion = "12.x";
+                    activeLaravelTargetVersion = "12.x";
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+      } catch {}
+
+      if (detectedLaravelTargetVersion === "13.x" || requestedTargetLaravelVersion === "13.x") {
+        if (activePhpTargetVersion !== "8.4") {
+          activePhpTargetVersion = "8.4";
+          await setSettingsPhpVersion("8.4");
+        }
+      }
+
       await yieldToEvents();
-      const runtimeId = await createPhpRuntime();
+      const runtimeId = await createPhpRuntime(activePhpTargetVersion);
       php = new PHP(runtimeId);
       registerPhpBridge(php);
+
+      // Dynamically detect active runtime PHP version
+      try {
+        const verRes = await php.run({ code: "<?php echo PHP_VERSION;" });
+        if (verRes.text && typeof verRes.text === "string" && verRes.text.trim()) {
+          cachedRuntimePhpVersion = verRes.text.trim();
+        }
+      } catch {}
 
       // Verify ICU data integrity for ext-intl
       try {
@@ -1946,9 +2902,9 @@ async function init(): Promise<void> {
         // non-fatal check
       }
       try {
-        await php.setSpawnHandler(sandboxedSpawnHandlerFactory(() => Promise.resolve({ php, reap: () => {} })));
+        await attachPlaygroundSpawnHandler(php);
       } catch (err) {
-        // ignore
+        emitWorkerLog("warn", "Failed to attach spawn handler to PHP runtime", { error: String(err) });
       }
       requestHandler = createRequestHandler();
       try {
@@ -1970,6 +2926,7 @@ async function init(): Promise<void> {
           // ignore
         }
       }
+      const targetLaravel = requestedTargetLaravelVersion || detectedLaravelTargetVersion || activeLaravelTargetVersion || "12.x";
       // Check if persistent vendor or build assets exist in IDB overlay before base unpack
       let hasVendorInIdb = persistVendor;
       let hasBuildInIdb = false;
@@ -1979,8 +2936,21 @@ async function init(): Promise<void> {
           const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
           if (rawBytes && rawBytes.byteLength > 0) {
             const unzipped = unzipSync(rawBytes);
-            if (!hasVendorInIdb) {
-              hasVendorInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
+            const vendorKeys = Object.keys(unzipped).filter((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
+            if (vendorKeys.length > 0) {
+              let vendorMatchesTarget = true;
+              if (targetLaravel === "13.x") {
+                const mwKey = Object.keys(unzipped).find((p) => p.replace(/^\/+/, "") === "vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php");
+                if (mwKey && unzipped[mwKey]) {
+                  const mwText = new TextDecoder("utf-8").decode(unzipped[mwKey]);
+                  if (!mwText.includes("preventRequestForgery")) {
+                    vendorMatchesTarget = false;
+                  }
+                }
+              }
+              if (vendorMatchesTarget) {
+                hasVendorInIdb = true;
+              }
             }
             hasBuildInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("public/build/"));
           }
@@ -1989,9 +2959,22 @@ async function init(): Promise<void> {
         // ignore
       }
 
-      await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb });
+      if (!hasVendorInIdb && currentOwnerProjectId) {
+        try {
+          const vSnap = await idbGetNamedSnapshot(`proj-vendor-${currentOwnerProjectId}`);
+          if (vSnap?.zip) {
+            hasVendorInIdb = true;
+            dependenciesInstalledOnce = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb, targetLaravelVersion: targetLaravel });
       // Apply persisted overlay after base image install.
       await restoreOverlayFromIdb();
+      sanitizeVendorDirectoryState();
       clearLaravelBootstrapCachePhp();
       sanitizeComposerAutoloader();
       if (safeIsFile("/workspace/public/hot")) {
@@ -2020,7 +3003,10 @@ async function init(): Promise<void> {
   }
 }
 
-async function list(path: string): Promise<Array<{ name: string; path: string; type: "file" | "dir" }>> {
+async function list(path: string, context?: FsOperationContext): Promise<Array<{ name: string; path: string; type: "file" | "dir" }>> {
+  if (context?.projectId && currentOwnerProjectId && context.projectId !== currentOwnerProjectId) {
+    return [];
+  }
   await init();
   const safePath = ensureWorkspacePath(path);
   const names: string[] = php.listFiles(safePath);
@@ -2041,6 +3027,7 @@ async function getPhpPlatform(): Promise<{ version: string; extensions: string[]
   });
   const parsed = JSON.parse(String(response.text ?? "")) as { version?: unknown; extensions?: unknown };
   const version = typeof parsed.version === "string" ? parsed.version : PHP_VERSION;
+  cachedRuntimePhpVersion = version;
   const extensions = Array.isArray(parsed.extensions)
     ? parsed.extensions.filter((value): value is string => typeof value === "string").sort((left, right) => left.localeCompare(right))
     : [];
@@ -2150,8 +3137,14 @@ async function listVendorFrontendFiles(): Promise<string[]> {
 
 async function searchText(
   query: string,
-  options?: { caseSensitive?: boolean; wholeWord?: boolean; includeVendor?: boolean }
-): Promise<Array<{ path: string; line: number; column: number; lineText: string }>> {
+  options?: {
+    caseSensitive?: boolean;
+    wholeWord?: boolean;
+    isRegex?: boolean;
+    includeVendor?: boolean;
+    targetPath?: string;
+  }
+): Promise<Array<{ path: string; line: number; column: number; lineText: string; matchLength?: number }>> {
   await init();
   const q = options?.caseSensitive ? query : query.trim();
   if (!q) return [];
@@ -2164,10 +3157,23 @@ async function searchText(
   const includeVendor = Boolean(options?.includeVendor);
   const caseSensitive = Boolean(options?.caseSensitive);
   const wholeWord = Boolean(options?.wholeWord);
+  const isRegex = Boolean(options?.isRegex);
+
+  let compiledRegex: RegExp | null = null;
+  if (isRegex) {
+    try {
+      const pattern = wholeWord ? `\\b(?:${q})\\b` : q;
+      compiledRegex = new RegExp(pattern, caseSensitive ? "g" : "gi");
+    } catch {
+      return [];
+    }
+  }
 
   const shouldSkipDir = (dir: string) => {
     if (!includeVendor && dir.startsWith("/workspace/vendor")) return true;
     if (dir.includes("/node_modules")) return true;
+    if (dir.includes("/.git")) return true;
+    if (dir.startsWith("/workspace/public/build")) return true;
     if (dir.startsWith("/workspace/storage/framework/cache")) return true;
     if (dir.startsWith("/workspace/storage/framework/views")) return true;
     return false;
@@ -2182,7 +3188,7 @@ async function searchText(
     return false;
   };
 
-  const out: Array<{ path: string; line: number; column: number; lineText: string }> = [];
+  const out: Array<{ path: string; line: number; column: number; lineText: string; matchLength?: number }> = [];
   const searchNeedle = caseSensitive ? q : q.toLowerCase();
 
   const isWordChar = (char: string) => /[a-zA-Z0-9_]/.test(char);
@@ -2206,13 +3212,42 @@ async function searchText(
     const text = decoder.decode(bytes);
     if (!text) return;
 
-    const hay = caseSensitive ? text : text.toLowerCase();
-    if (!hay.includes(searchNeedle)) return;
-
     const lineStarts: number[] = [0];
     for (let i = 0; i < text.length; i++) {
       if (text.charCodeAt(i) === 10 /* \n */) lineStarts.push(i + 1);
     }
+
+    if (compiledRegex) {
+      compiledRegex.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while (out.length < MAX_MATCHES && (m = compiledRegex.exec(text)) !== null) {
+        const found = m.index;
+        const matchLen = m[0].length;
+        if (matchLen === 0) {
+          compiledRegex.lastIndex++;
+          continue;
+        }
+
+        const lineIndex = Math.max(0, upperBound(lineStarts, found) - 1);
+        const lineStart = lineStarts[lineIndex] ?? 0;
+        const lineEnd = text.indexOf("\n", lineStart);
+        const rawLine = (lineEnd === -1 ? text.slice(lineStart) : text.slice(lineStart, lineEnd)).replace(/\r$/, "");
+        const lineNumber = lineIndex + 1;
+        const column = found - lineStart + 1;
+
+        out.push({
+          path: filePath,
+          line: lineNumber,
+          column,
+          lineText: rawLine,
+          matchLength: matchLen
+        });
+      }
+      return;
+    }
+
+    const hay = caseSensitive ? text : text.toLowerCase();
+    if (!hay.includes(searchNeedle)) return;
 
     let idx = 0;
     while (out.length < MAX_MATCHES) {
@@ -2239,10 +3274,27 @@ async function searchText(
         path: filePath,
         line: lineNumber,
         column,
-        lineText: rawLine
+        lineText: rawLine,
+        matchLength: searchNeedle.length
       });
     }
   };
+
+  // If a single target file was requested (Current File scope):
+  if (options?.targetPath) {
+    const abs = options.targetPath.startsWith("/workspace")
+      ? options.targetPath
+      : `/workspace/${options.targetPath.replace(/^\/+/, "")}`;
+    try {
+      if (php.isFile(abs)) {
+        const bytes = php.readFileAsBuffer(abs) as Uint8Array;
+        if (bytes && bytes.byteLength <= MAX_FILE_BYTES) {
+          searchFile(abs, bytes);
+        }
+      }
+    } catch {}
+    return out;
+  }
 
   const walk = (dir: string) => {
     if (out.length >= MAX_MATCHES) return;
@@ -2278,7 +3330,8 @@ async function searchText(
   return out;
 }
 
-async function mkdir(path: string): Promise<void> {
+async function mkdir(path: string, context?: FsOperationContext): Promise<void> {
+  verifyFsWriteAccess("mkdir", path, context);
   await init();
   php.mkdirTree(ensureWorkspacePath(path));
   schedulePersistOverlay();
@@ -2302,9 +3355,13 @@ function removeRecursive(abs: string): void {
   }
 }
 
-async function deletePath(path: string): Promise<void> {
+async function deletePath(path: string, context?: FsOperationContext): Promise<void> {
+  verifyFsWriteAccess("deletePath", path, context);
   await init();
   const abs = ensureWorkspacePath(path);
+  if (abs.includes("/vendor/")) {
+    vendorDirty = true;
+  }
   removeRecursive(abs);
   schedulePersistOverlay();
 }
@@ -2326,7 +3383,8 @@ function copyRecursive(fromPath: string, toPath: string): void {
   php.writeFile(toPath, php.readFileAsBuffer(fromPath));
 }
 
-async function renamePath(fromPath: string, toPath: string): Promise<void> {
+async function renamePath(fromPath: string, toPath: string, context?: FsOperationContext): Promise<void> {
+  verifyFsWriteAccess("renamePath", fromPath, context);
   await init();
   const absFrom = ensureWorkspacePath(fromPath);
   const absTo = ensureWorkspacePath(toPath);
@@ -2337,12 +3395,12 @@ async function renamePath(fromPath: string, toPath: string): Promise<void> {
       (php as any).rename(absFrom, absTo);
     } else {
       copyRecursive(absFrom, absTo);
-      await deletePath(absFrom);
+      await deletePath(absFrom, context);
     }
   } catch {
     // Fallback for cross-mount renames etc.
     copyRecursive(absFrom, absTo);
-    await deletePath(absFrom);
+    await deletePath(absFrom, context);
   }
   schedulePersistOverlay();
 }
@@ -2352,10 +3410,45 @@ async function listSnapshots(): Promise<Array<{ name: string; updatedAt: string;
   return await idbListNamedSnapshots();
 }
 
+async function setCurrentProject(projectId: string, snapshotName?: string, sessionId?: string): Promise<void> {
+  await init();
+  persistenceEpoch++;
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  currentOwnerProjectId = projectId;
+  if (sessionId) {
+    currentSessionId = sessionId;
+  }
+  try {
+    const vSnap = await idbGetNamedSnapshot(`proj-vendor-${projectId}`);
+    if (vSnap?.zip) {
+      dependenciesInstalledOnce = true;
+    }
+  } catch {}
+  const n = snapshotName ? sanitizeSnapshotName(snapshotName) : sanitizeSnapshotName(`proj-snap-${projectId}`);
+  currentProjectSnapshotName = n || null;
+  baselineInMemory = null;
+  baselineUpdatedAt = null;
+  vendorDirty = false;
+  // Suspend persistence during project context transition until workspace load/reboot completes
+  persistSuspended = true;
+  emitWorkerLog("info", `Project context active: ownerProjectId="${currentOwnerProjectId}", snapshotName="${currentProjectSnapshotName}", sessionId="${currentSessionId}", epoch=${persistenceEpoch}`);
+}
+
+async function getOwnerProjectId(): Promise<{ projectId: string; sessionId: string }> {
+  return {
+    projectId: currentOwnerProjectId,
+    sessionId: currentSessionId
+  };
+}
+
 async function saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void> {
   await init();
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
+  currentProjectSnapshotName = n;
 
   // Coordinate SQLite: Checkpoint WAL so database.sqlite is fully written and consistent
   try {
@@ -2367,13 +3460,18 @@ async function saveSnapshot(name: string, options?: { includeVendor?: boolean })
     // ignore
   }
 
-  const zip = exportOverlayZipBytes(options);
+  const shouldIncludeVendor = options?.includeVendor !== undefined
+    ? options.includeVendor
+    : (n.startsWith("proj-snap-") ? false : undefined);
+  const zip = exportOverlayZipBytes({ includeVendor: shouldIncludeVendor });
   const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
+  emitWorkerLog("info", `saveSnapshot: "${n}" byteLength=${buf.byteLength} (includeVendor=${shouldIncludeVendor})`);
 
   try {
     await idbPutNamedSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString(), name: n });
   } catch (err: any) {
     if (err?.name === "QuotaExceededError" || String(err).includes("quota")) {
+      emitWorkerLog("error", `saveSnapshot QuotaExceededError for "${n}" (${buf.byteLength} bytes)`);
       throw new Error("Not enough browser storage is available.");
     }
     throw err;
@@ -2384,11 +3482,84 @@ async function loadSnapshot(name: string): Promise<void> {
   await init();
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
+
+  // Invalidate any background persist that might still be queued
+  persistenceEpoch++;
+  persistSuspended = true;
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (persistInFlight) {
+    try {
+      await persistInFlight;
+    } catch {}
+  }
+
+  currentProjectSnapshotName = n;
+  baselineInMemory = null;
+  baselineUpdatedAt = null;
+  vendorDirty = false;
   const snap = await idbGetNamedSnapshot(n);
   if (!snap) throw new Error(`Snapshot not found: ${n}`);
+
+  // Inspect snapshot composer.json & composer.lock for PHP and Laravel version requirement
+  let snapLaravelVersion: "12.x" | "13.x" | undefined;
+  try {
+    const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
+    if (rawBytes && rawBytes.byteLength > 0) {
+      const unzipped = unzipSync(rawBytes);
+      const composerEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.json");
+      if (composerEntry) {
+        const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
+        const parsed = JSON.parse(composerText);
+        const phpReq = parsed?.require?.php;
+        if (phpReq) {
+          const satisfiesCurrent = activePhpTargetVersion === "8.4"
+            ? satisfiesPhpVersion("8.4.17", phpReq)
+            : satisfiesPhpVersion("8.3.30", phpReq);
+          if (!satisfiesCurrent) {
+            const target = resolveTargetPhpVersion(phpReq);
+            if (target.supported && target.recommendedVersion) {
+              activePhpTargetVersion = target.recommendedVersion;
+              await setSettingsPhpVersion(target.recommendedVersion);
+            }
+          }
+        }
+        const laravelReq = parsed?.require?.["laravel/framework"];
+        if (laravelReq && String(laravelReq).includes("13")) {
+          snapLaravelVersion = "13.x";
+        } else if (laravelReq && String(laravelReq).includes("12")) {
+          snapLaravelVersion = "12.x";
+        }
+      }
+      const lockEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.lock");
+      if (lockEntry) {
+        try {
+          const lockParsed = JSON.parse(new TextDecoder("utf-8").decode(lockEntry[1]));
+          const lockedLaravel = lockParsed?.packages?.find((p: any) => p?.name === "laravel/framework");
+          if (lockedLaravel?.version) {
+            if (lockedLaravel.version.replace(/^v/i, "").startsWith("13.")) {
+              snapLaravelVersion = "13.x";
+            } else if (lockedLaravel.version.replace(/^v/i, "").startsWith("12.")) {
+              snapLaravelVersion = "12.x";
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
   // Load snapshot into the active overlay slot, then reboot so it gets applied after base install.
   await idbPutSnapshot({ version: 1, zip: snap.zip, updatedAt: new Date().toISOString() });
-  await rebootWorkspace({ clearOverlay: false, clearSettings: false });
+  await rebootWorkspace({
+    clearOverlay: false,
+    clearSettings: false,
+    targetLaravelVersion: snapLaravelVersion
+  });
+  sanitizeVendorDirectoryState();
+  isTransitioningProject = false;
+  persistSuspended = false;
 }
 
 async function deleteSnapshot(name: string): Promise<void> {
@@ -2449,82 +3620,325 @@ async function exportSnapshot(name: string): Promise<ArrayBuffer> {
   return snap.zip;
 }
 
+let isRestoringDependencies = false;
+
 async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }> {
-  await init();
-  const candidates: Array<{ name: string; zip: ArrayBuffer }> = [];
-
-  if (snapshotName) {
-    const sName = sanitizeSnapshotName(snapshotName);
-    if (sName) {
-      const snap = await idbGetNamedSnapshot(sName);
-      if (snap?.zip) candidates.push({ name: sName, zip: snap.zip });
-    }
+  if (isRestoringDependencies) {
+    return { ok: false, error: "Dependency restoration is already in progress." };
   }
-
-  const activeSnap = await idbGetSnapshot();
-  if (activeSnap?.zip) {
-    candidates.push({ name: "active-overlay", zip: activeSnap.zip });
-  }
-
+  isRestoringDependencies = true;
   try {
-    const allNamed = await idbListNamedSnapshots();
-    for (const item of allNamed) {
-      if (snapshotName && item.name === sanitizeSnapshotName(snapshotName)) continue;
-      const snap = await idbGetNamedSnapshot(item.name);
-      if (snap?.zip) candidates.push({ name: item.name, zip: snap.zip });
-    }
-  } catch {
-    // ignore
-  }
+    await init();
+    sanitizeVendorDirectoryState();
 
-  for (const candidate of candidates) {
-    try {
-      const rawBytes = candidate.zip instanceof ArrayBuffer ? new Uint8Array(candidate.zip) : (candidate.zip as Uint8Array);
-      if (!rawBytes || rawBytes.byteLength === 0) continue;
-      const unzipped = unzipSync(rawBytes);
-      const entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
-      const vendorEntries = entries.filter(([p]) => {
-        const clean = p.replace(/^\/+/, "");
-        return clean.startsWith("vendor/");
-      });
-
-      if (vendorEntries.length === 0) continue;
-
-      emitWorkerLog("info", `Restoring dependencies from snapshot "${candidate.name}" (${vendorEntries.length} files)...`);
-      for (const [rel, data] of vendorEntries) {
-        const cleanRel = rel.replace(/^\/+/, "");
-        const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
-        const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
-        if (dir && !php.isDir(dir)) php.mkdirTree(dir);
-        php.writeFile(fullPath, data);
-      }
-
+    // 1. If dependencies are already installed and complete in the active filesystem, do not block or fail
+    const currentCheck: any = validateDependenciesInstalled();
+    if (currentCheck.complete) {
       persistVendor = true;
       dependenciesInstalledOnce = true;
       await setPersistVendor(true, true);
       sanitizeComposerAutoloader();
       clearLaravelBootstrapCachePhp();
-
-      const depCheck = validateDependenciesInstalled();
-      if (depCheck.complete) {
-        if (!persistSuspended && workspaceRestored) {
-          await persistOverlayNow();
-        }
-        await rotatePhpRuntime("dependencies-restored");
-        await ensureBootstrapped(ORIGIN, { emitReady: true });
-        emitWorkerLog("info", `Successfully restored dependencies from "${candidate.name}"`);
-        return { ok: true };
+      if (!persistSuspended && workspaceRestored) {
+        await persistOverlayNow();
       }
-    } catch (err) {
-      emitWorkerLog("warn", `Failed restoring dependencies from candidate "${candidate.name}"`, { error: String(err) });
+      await rotatePhpRuntime("dependencies-already-complete");
+      await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });
+      emitWorkerLog("info", "Dependencies are already complete in the active workspace filesystem");
+      return { ok: true };
     }
-  }
 
-  return { ok: false, error: "No local snapshot found with complete dependencies." };
+    const candidates: Array<{ name: string; zip: ArrayBuffer }> = [];
+
+    // Candidate 1: Dedicated project vendor archive (highest priority, project-isolated)
+    const targetProjId = currentOwnerProjectId || (snapshotName && snapshotName.startsWith("proj-snap-") ? snapshotName.slice("proj-snap-".length) : "");
+    if (targetProjId) {
+      const projVendorSnapName = `proj-vendor-${targetProjId}`;
+      const vSnap = await idbGetNamedSnapshot(projVendorSnapName);
+      if (vSnap?.zip) candidates.push({ name: projVendorSnapName, zip: vSnap.zip });
+    }
+
+    // Candidate 2: Named project snapshot
+    if (snapshotName) {
+      const sName = sanitizeSnapshotName(snapshotName);
+      if (sName) {
+        currentProjectSnapshotName = sName;
+        const snap = await idbGetNamedSnapshot(sName);
+        if (snap?.zip) candidates.push({ name: sName, zip: snap.zip });
+      }
+    }
+
+    // Candidate 3: Active overlay (only if no project context to prevent cross-project contamination)
+    if (!targetProjId) {
+      const activeSnap = await idbGetSnapshot();
+      if (activeSnap?.zip) {
+        candidates.push({ name: "active-overlay", zip: activeSnap.zip });
+      }
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const rawBytes = candidate.zip instanceof ArrayBuffer ? new Uint8Array(candidate.zip) : (candidate.zip as Uint8Array);
+        if (!rawBytes || rawBytes.byteLength === 0) continue;
+        const unzipped = unzipSync(rawBytes);
+        const entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
+        const vendorEntries = entries.filter(([p]) => {
+          const clean = p.replace(/^\/+/, "");
+          return clean.startsWith("vendor/");
+        });
+
+        if (vendorEntries.length === 0) continue;
+
+        // Inspect candidate vendor metadata to prevent restoring outdated packages over newer installed packages
+        let candidateInstalledObj: any = null;
+        const candidateInstalledJsonEntry = vendorEntries.find(([p]) => p.replace(/^\/+/, "") === "vendor/composer/installed.json");
+        if (candidateInstalledJsonEntry) {
+          try {
+            const jsonText = new TextDecoder("utf-8").decode(candidateInstalledJsonEntry[1]);
+            candidateInstalledObj = JSON.parse(jsonText);
+          } catch {}
+        }
+
+        let expectedLaravelMajor: string | null = null;
+        if (safeIsFile("/workspace/composer.json")) {
+          try {
+            const compObj = JSON.parse(php.readFileAsText("/workspace/composer.json"));
+            const req = compObj?.require?.["laravel/framework"] || compObj?.["require-dev"]?.["laravel/framework"];
+            if (typeof req === "string") {
+              const m = req.match(/\b(12|13)\b/);
+              if (m) expectedLaravelMajor = m[1];
+            }
+          } catch {}
+        }
+        if (!expectedLaravelMajor && safeIsFile("/workspace/composer.lock")) {
+          try {
+            const currentLockObj = JSON.parse(php.readFileAsText("/workspace/composer.lock"));
+            const lockedLaravel = currentLockObj?.packages?.find((p: any) => p?.name === "laravel/framework");
+            if (lockedLaravel?.version) {
+              expectedLaravelMajor = lockedLaravel.version.replace(/^v/i, "").split(".")[0];
+            }
+          } catch {}
+        }
+        if (!expectedLaravelMajor) {
+          if (requestedTargetLaravelVersion === "13.x" || activeLaravelTargetVersion === "13.x") {
+            expectedLaravelMajor = "13";
+          } else if (requestedTargetLaravelVersion === "12.x" || activeLaravelTargetVersion === "12.x") {
+            expectedLaravelMajor = "12";
+          }
+        }
+
+        const lockedLaravelMajor = expectedLaravelMajor;
+        if (lockedLaravelMajor) {
+          // Check candidate installed.json for laravel/framework version match
+          if (candidateInstalledObj) {
+            const candPkgs = Array.isArray(candidateInstalledObj.packages)
+              ? candidateInstalledObj.packages
+              : Array.isArray(candidateInstalledObj)
+              ? candidateInstalledObj
+              : [];
+            const candLaravel = candPkgs.find((p: any) => p?.name === "laravel/framework");
+            if (candLaravel?.version) {
+              const candMajor = candLaravel.version.replace(/^v/i, "").split(".")[0];
+              if (candMajor && lockedLaravelMajor && candMajor !== lockedLaravelMajor) {
+                emitWorkerLog(
+                  "warn",
+                  `Skipping snapshot candidate "${candidate.name}": contains laravel/framework v${candLaravel.version}, but locked version is ${lockedLaravelMajor}`
+                );
+                continue;
+              }
+            }
+          }
+
+          // Verify candidate Middleware.php contains preventRequestForgery for Laravel 13
+          if (expectedLaravelMajor === "13") {
+            const mwEntry = vendorEntries.find(([p]) =>
+              p.replace(/^\/+/, "") === "vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php"
+            );
+            if (mwEntry) {
+              const mwText = new TextDecoder("utf-8").decode(mwEntry[1]);
+              if (!mwText.includes("preventRequestForgery")) {
+                emitWorkerLog(
+                  "warn",
+                  `Skipping snapshot candidate "${candidate.name}": contains outdated Middleware.php missing preventRequestForgery for Laravel 13`
+                );
+                continue;
+              }
+            }
+
+            // Verify candidate Tinker version: must not be Tinker v2 for Laravel 13
+            if (candidateInstalledObj) {
+              const candPkgs = Array.isArray(candidateInstalledObj.packages)
+                ? candidateInstalledObj.packages
+                : Array.isArray(candidateInstalledObj)
+                ? candidateInstalledObj
+                : [];
+              const candTinker = candPkgs.find((p: any) => p?.name === "laravel/tinker");
+              if (candTinker?.version && String(candTinker.version).replace(/^v/i, "").startsWith("2.")) {
+                emitWorkerLog(
+                  "warn",
+                  `Skipping snapshot candidate "${candidate.name}": contains laravel/tinker v${candTinker.version} incompatible with Laravel 13`
+                );
+                continue;
+              }
+            }
+          } else if (expectedLaravelMajor === "12") {
+            // Verify candidate Tinker version: must not be Tinker v3 for Laravel 12
+            if (candidateInstalledObj) {
+              const candPkgs = Array.isArray(candidateInstalledObj.packages)
+                ? candidateInstalledObj.packages
+                : Array.isArray(candidateInstalledObj)
+                ? candidateInstalledObj
+                : [];
+              const candTinker = candPkgs.find((p: any) => p?.name === "laravel/tinker");
+              if (candTinker?.version && String(candTinker.version).replace(/^v/i, "").startsWith("3.")) {
+                emitWorkerLog(
+                  "warn",
+                  `Skipping snapshot candidate "${candidate.name}": contains laravel/tinker v${candTinker.version} incompatible with Laravel 12`
+                );
+                continue;
+              }
+            }
+          }
+        }
+
+        emitWorkerLog("info", `Restoring dependencies from snapshot "${candidate.name}" (${vendorEntries.length} files)...`);
+        for (const [rel, data] of vendorEntries) {
+          const cleanRel = rel.replace(/^\/+/, "");
+          if (cleanRel === "vendor") {
+            if (!safeIsDir("/workspace/vendor")) {
+              try { php.mkdirTree("/workspace/vendor"); } catch {}
+            }
+            continue;
+          }
+          const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
+          const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
+          if (dir && !php.isDir(dir)) php.mkdirTree(dir);
+          php.writeFile(fullPath, data);
+        }
+        sanitizeVendorDirectoryState();
+
+        persistVendor = true;
+        dependenciesInstalledOnce = true;
+        await setPersistVendor(true, true);
+        sanitizeComposerAutoloader();
+        clearLaravelBootstrapCachePhp();
+
+        const depCheck = validateDependenciesInstalled();
+        if (depCheck.complete) {
+          if (!persistSuspended && workspaceRestored) {
+            await persistOverlayNow();
+          }
+          await rotatePhpRuntime("dependencies-restored");
+          await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });
+          emitWorkerLog("info", `Successfully restored dependencies from "${candidate.name}"`);
+          return { ok: true };
+        }
+      } catch (err) {
+        emitWorkerLog("warn", `Failed restoring dependencies from candidate "${candidate.name}"`, { error: String(err) });
+      }
+    }
+
+    // Fallback: restore vendor from base rootfs image corresponding to the locked/required framework version
+    try {
+      const lockObj = safeIsFile("/workspace/composer.lock") ? (() => {
+        try { return JSON.parse(php.readFileAsText("/workspace/composer.lock")); } catch { return null; }
+      })() : null;
+      const rootJson = safeIsFile("/workspace/composer.json") ? (() => {
+        try { return JSON.parse(php.readFileAsText("/workspace/composer.json")); } catch { return null; }
+      })() : null;
+      const isL13 = Boolean(
+        (lockObj?.packages?.some((p: any) => p?.name === "laravel/framework" && String(p.version).replace(/^v/i, "").startsWith("13."))) ||
+        (rootJson?.require?.["laravel/framework"] && String(rootJson.require["laravel/framework"]).includes("13"))
+      );
+      const rootfsUrl = isL13 ? ROOTFS_ZIP_13_URL : ROOTFS_ZIP_URL;
+      const rootfsBytes = await fetchZipBytes(rootfsUrl);
+      if (rootfsBytes) {
+        const unzipped = unzipSync(rootfsBytes);
+        const vendorFiles = Object.entries(unzipped).filter(([p]) => p.replace(/^\/+/, "").startsWith("vendor/"));
+        if (vendorFiles.length > 0) {
+          emitWorkerLog("info", `Restoring dependencies from base image ${rootfsUrl} (${vendorFiles.length} files)...`);
+          for (const [rel, data] of vendorFiles) {
+            const cleanRel = rel.replace(/^\/+/, "");
+            if (cleanRel === "vendor") {
+              if (!safeIsDir("/workspace/vendor")) {
+                try { php.mkdirTree("/workspace/vendor"); } catch {}
+              }
+              continue;
+            }
+            const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
+            const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
+            if (dir && !php.isDir(dir)) php.mkdirTree(dir);
+            php.writeFile(fullPath, data);
+          }
+          sanitizeVendorDirectoryState();
+          persistVendor = true;
+          dependenciesInstalledOnce = true;
+          await setPersistVendor(true, true);
+          sanitizeComposerAutoloader();
+          clearLaravelBootstrapCachePhp();
+
+          const depCheck = validateDependenciesInstalled();
+          if (depCheck.complete) {
+            if (!persistSuspended && workspaceRestored) {
+              await persistOverlayNow();
+            }
+            await rotatePhpRuntime("dependencies-restored");
+            await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });
+            emitWorkerLog("info", `Successfully restored dependencies from base image ${rootfsUrl}`);
+            return { ok: true };
+          }
+        }
+      }
+    } catch (fbErr) {
+      emitWorkerLog("warn", "Base image dependency restore fallback failed", { error: String(fbErr) });
+    }
+
+    const finalCheck: any = validateDependenciesInstalled();
+    if (finalCheck.complete) {
+      return { ok: true };
+    }
+
+    if (finalCheck.phpCompatible === false && finalCheck.phpIncompatibility) {
+      return {
+        ok: false,
+        error: finalCheck.phpIncompatibility.summary || "PHP version incompatibility detected."
+      };
+    }
+
+    if (finalCheck.missingPackages && finalCheck.missingPackages.length > 0) {
+      const missingList = finalCheck.missingPackages.slice(0, 5).join(", ");
+      const more = finalCheck.missingPackages.length > 5 ? ` (+${finalCheck.missingPackages.length - 5} more)` : "";
+      return {
+        ok: false,
+        error: `Dependencies incomplete: missing ${missingList}${more}.`
+      };
+    }
+
+    return { ok: false, error: "No local snapshot found with complete dependencies." };
+  } finally {
+    isRestoringDependencies = false;
+  }
 }
 
-async function reset(): Promise<void> {
-  await rebootWorkspace({ clearOverlay: true, clearSettings: true });
+async function reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void> {
+  const normLaravel =
+    options?.laravelVersion === "13.x" || String(options?.laravelVersion).includes("13")
+      ? "13.x"
+      : options?.laravelVersion === "12.x" || String(options?.laravelVersion).includes("12")
+      ? "12.x"
+      : undefined;
+  const normPhp =
+    options?.phpVersion === "8.4" || String(options?.phpVersion).includes("8.4")
+      ? "8.4"
+      : options?.phpVersion === "8.3" || String(options?.phpVersion).includes("8.3")
+      ? "8.3"
+      : undefined;
+  await rebootWorkspace({
+    clearOverlay: true,
+    clearSettings: true,
+    targetLaravelVersion: normLaravel,
+    targetPhpVersion: normPhp
+  });
 }
 
 async function getSetupState(): Promise<any | null> {
@@ -2912,6 +4326,33 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
   const keys = Object.keys(unzipped);
   const prefix = isProbablyTopDirArchive(keys);
 
+  // Inspect composer.json for PHP runtime requirement
+  const composerEntry = Object.entries(unzipped).find(([p]) => {
+    const clean = String(p ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const rel = prefix && clean.startsWith(prefix + "/") ? clean.slice(prefix.length + 1) : clean;
+    return rel === "composer.json";
+  });
+  if (composerEntry) {
+    try {
+      const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
+      const parsed = JSON.parse(composerText);
+      const phpReq = parsed?.require?.php;
+      if (phpReq) {
+        const satisfiesCurrent = activePhpTargetVersion === "8.4"
+          ? satisfiesPhpVersion("8.4.17", phpReq)
+          : satisfiesPhpVersion("8.3.30", phpReq);
+        if (!satisfiesCurrent) {
+          const target = resolveTargetPhpVersion(phpReq);
+          if (target.supported && target.recommendedVersion && target.recommendedVersion !== activePhpTargetVersion) {
+            emitWorkerLog("info", `Imported project requires PHP ${parsed?.require?.php}; switching runtime to ${target.recommendedVersion}…`);
+            activePhpTargetVersion = target.recommendedVersion;
+            await setSettingsPhpVersion(target.recommendedVersion);
+          }
+        }
+      }
+    } catch {}
+  }
+
   const hasVendorInZip = keys.some((raw) => {
     const p = String(raw ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
     const rel = prefix && p.startsWith(prefix + "/") ? p.slice(prefix.length + 1) : p;
@@ -2923,6 +4364,9 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     : hasVendorInZip;
 
   dependenciesInstalledOnce = hasVendorInZip;
+  if (hasVendorInZip) {
+    vendorDirty = true;
+  }
   // Update settings first so persistence behavior matches the imported workspace.
   await setPersistVendor(shouldPersistVendor, dependenciesInstalledOnce);
   if (mode === "replace") {
@@ -2938,13 +4382,22 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
 
     const rel = prefix && p.startsWith(prefix + "/") ? p.slice(prefix.length + 1) : p;
     if (!rel) continue;
+    const cleanRel = rel.replace(/^\/+/, "");
+    // NEVER write /workspace/vendor as a regular file if encountered as a directory entry
+    if (cleanRel === "vendor") {
+      if (!safeIsDir("/workspace/vendor")) {
+        try { php.mkdirTree("/workspace/vendor"); } catch {}
+      }
+      continue;
+    }
 
-    const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${rel}`);
+    const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
     if (shouldSkipImportPath(fullPath, shouldPersistVendor)) continue;
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir) php.mkdirTree(dir);
     php.writeFile(fullPath, data);
   }
+  sanitizeVendorDirectoryState();
 
   // Ensure env/db are in a usable state and status reflects the imported workspace.
   try {
@@ -2987,6 +4440,7 @@ async function exportZip(options?: { includeVendor?: boolean; includeSensitive?:
     for (const name of entries) {
       if (name === "." || name === "..") continue;
       if (!includeVendor && dir === "/workspace" && name === "vendor") continue;
+      if (dir === "/workspace" && name === "vendor" && !php.isDir("/workspace/vendor")) continue;
       if (dir === "/workspace" && name === "node_modules") continue;
 
       // Always exclude runtime caches, OS metadata, and temporary files
@@ -3126,6 +4580,18 @@ async function runArtisan(
     }
     cleanArgs.push(a);
     idx++;
+  }
+
+  // Intercept `artisan test` to run via reliable in-process testing runner
+  // instead of invoking proc_open which fails in browser WebAssembly with code 127.
+  if (cleanArgs[0] === "test") {
+    const testOpts = parseTestCliArgs(cleanArgs.slice(1));
+    const testRes = await runTests(testOpts);
+    return {
+      exitCode: testRes.exitCode,
+      stdout: testRes.stdout,
+      stderr: testRes.stderr
+    };
   }
 
   try {
@@ -3825,6 +5291,21 @@ try {
 
   // 8. php <script.php>
   if (parsed.commandType === "script" && parsed.scriptPath) {
+    // Intercept test runners (vendor/bin/pest, vendor/bin/phpunit)
+    // to bypass shebang syntax errors and execute safely in-process.
+    const isPest = parsed.scriptPath.includes("pest");
+    const isPhpunit = parsed.scriptPath.includes("phpunit");
+    if (isPest || isPhpunit) {
+      const combinedArgs = [parsed.scriptPath, ...(parsed.scriptArgs || [])];
+      const testOpts = parseTestCliArgs(combinedArgs);
+      const testRes = await runTests(testOpts);
+      return {
+        exitCode: testRes.exitCode,
+        stdout: testRes.stdout,
+        stderr: testRes.stderr
+      };
+    }
+
     const filePath = parsed.scriptPath.startsWith("/") ? parsed.scriptPath : `/workspace/${parsed.scriptPath}`;
     if (!php.fileExists(filePath)) {
       return { exitCode: 1, stdout: "", stderr: `Could not open input file: ${parsed.scriptPath}\n` };
@@ -3885,7 +5366,222 @@ require '${filePath}';
   };
 }
 
+function areByteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+let testsRunning = false;
+
+async function runTests(options: TestRunOptions = {}): Promise<TestExecutionResult> {
+  if (testsRunning) {
+    return {
+      exitCode: 1,
+      framework: "unknown",
+      summary: { tests: 0, assertions: 0, passed: 0, failed: 0, errors: 0, risky: 0, skipped: 0, duration: 0 },
+      cases: [],
+      stdout: "",
+      stderr: "Another test suite is already executing in this playground.\n",
+      isolatedDbUsed: false,
+      durationMs: 0
+    };
+  }
+
+  testsRunning = true;
+  const startedAt = performance.now();
+
+  try {
+    await init();
+    cancelTerminalInput();
+    sanitizeComposerAutoloader();
+
+    // 1. Detect testing framework
+    const framework = detectTestingFramework((p) => safeIsFile(p) || safeIsDir(p));
+    if (framework === "unknown") {
+      return {
+        exitCode: 1,
+        framework: "unknown",
+        summary: { tests: 0, assertions: 0, passed: 0, failed: 0, errors: 0, risky: 0, skipped: 0, duration: 0 },
+        cases: [],
+        stdout: "",
+        stderr: "No supported testing runner (Pest or PHPUnit) found in project.\n",
+        isolatedDbUsed: false,
+        durationMs: Math.round(performance.now() - startedAt)
+      };
+    }
+
+    // 2. Prepare isolated environment & database
+    clearLaravelBootstrapCachePhp();
+
+    const activeDbPath = "/workspace/database/database.sqlite";
+    let activeDbOriginalBytes: Uint8Array | null = null;
+    let activeDbExisted = false;
+
+    if (safeIsFile(activeDbPath)) {
+      activeDbExisted = true;
+      try {
+        activeDbOriginalBytes = php.readFileAsBuffer(activeDbPath);
+      } catch {
+        activeDbOriginalBytes = null;
+      }
+    }
+
+    const isolatedDbPath = options.isolatedDbPath || DEFAULT_ISOLATED_TEST_DB;
+    const reportXmlPath = DEFAULT_JUNIT_REPORT_PATH;
+
+    // Ensure storage framework & tmp directories exist
+    try {
+      if (!php.isDir("/workspace/storage/framework")) {
+        php.mkdirTree("/workspace/storage/framework");
+      }
+      if (!php.isDir("/tmp")) {
+        php.mkdirTree("/tmp");
+      }
+    } catch {
+      // ignore
+    }
+
+    // Reset previous isolated test database or report file
+    try {
+      if (safeIsFile(isolatedDbPath)) php.unlink(isolatedDbPath);
+    } catch {}
+    try {
+      if (safeIsFile(reportXmlPath)) php.unlink(reportXmlPath);
+    } catch {}
+
+    const hasPhpunitXml = safeIsFile("/workspace/phpunit.xml") || safeIsFile("/workspace/phpunit.xml.dist");
+
+    // Detect if project phpunit.xml specifies an in-memory SQLite database
+    let usesInMemoryDb = false;
+    try {
+      const phpunitXmlContent = safeIsFile("/workspace/phpunit.xml")
+        ? php.readFileAsText("/workspace/phpunit.xml")
+        : safeIsFile("/workspace/phpunit.xml.dist")
+        ? php.readFileAsText("/workspace/phpunit.xml.dist")
+        : "";
+      usesInMemoryDb = detectInMemoryDatabaseConfig(phpunitXmlContent);
+    } catch {
+      usesInMemoryDb = false;
+    }
+
+    // 3. Build runner arguments & PHP bootstrap code
+    const runnerArgv = buildRunnerArguments(framework, options, reportXmlPath, hasPhpunitXml);
+    const code = generateTestRunnerPhpCode(framework, runnerArgv, {
+      isolatedDbPath,
+      reportXmlPath,
+      hasPhpunitXml,
+      usesInMemoryDb
+    });
+
+    const effectiveIni: Record<string, string> = {
+      memory_limit: "512M"
+    };
+
+    // 4. Run the in-process test runner inside PHP-WASM
+    let response: any;
+    try {
+      response = await withPHPIniValues(php, effectiveIni, () => php.run({ code }));
+    } catch (e: any) {
+      if (e && e.response) {
+        response = e.response;
+      } else {
+        const exitMatch = String(e?.message || e).match(/exit code (\d+)/i);
+        const codeNum = exitMatch ? parseInt(exitMatch[1], 10) : 1;
+        response = {
+          exitCode: codeNum,
+          text: e?.text || "",
+          errors: String(e?.message || e)
+        };
+      }
+    }
+
+    const stdout = response?.text || "";
+    let stderr = response?.errors || "";
+    const exitCode = response?.exitCode ?? 0;
+
+    // Strip @php-wasm wrapper error if present in stderr
+    if (stderr.startsWith("PHP.run() failed with exit code")) {
+      stderr = "";
+    }
+
+    // 5. Read and parse machine-readable JUnit report
+    let reportXml = "";
+    try {
+      if (safeIsFile(reportXmlPath)) {
+        reportXml = php.readFileAsText(reportXmlPath) || "";
+        php.unlink(reportXmlPath);
+      }
+    } catch {
+      reportXml = "";
+    }
+
+    const parsed = reportXml
+      ? parseJUnitReportXml(reportXml, stdout, stderr)
+      : parseRawTestOutput(stdout, stderr);
+
+    // 6. Guarantee active database was not modified or corrupted
+    if (activeDbExisted && activeDbOriginalBytes) {
+      if (safeIsFile(activeDbPath)) {
+        try {
+          const currentBytes = php.readFileAsBuffer(activeDbPath);
+          if (
+            currentBytes &&
+            (currentBytes.byteLength !== activeDbOriginalBytes.byteLength ||
+              !areByteArraysEqual(currentBytes, activeDbOriginalBytes))
+          ) {
+            // Restore active database immediately
+            php.writeFile(activeDbPath, activeDbOriginalBytes);
+            emitWorkerLog("warn", "Test execution attempted to modify active database; pristine copy restored.");
+          }
+        } catch {
+          php.writeFile(activeDbPath, activeDbOriginalBytes);
+        }
+      } else {
+        php.writeFile(activeDbPath, activeDbOriginalBytes);
+      }
+    } else if (!activeDbExisted && safeIsFile(activeDbPath)) {
+      // Active database did not exist before test; remove if accidentally created
+      try {
+        php.unlink(activeDbPath);
+      } catch {}
+    }
+
+    // Clean up temporary isolated database
+    try {
+      if (safeIsFile(isolatedDbPath)) {
+        php.unlink(isolatedDbPath);
+      }
+    } catch {}
+
+    // IMPORTANT: DO NOT call schedulePersistOverlay()!
+    // Tests must not persist any transient disk changes to IndexedDB.
+
+    const durationMs = Math.round(performance.now() - startedAt);
+
+    return {
+      exitCode,
+      framework,
+      summary: parsed.summary,
+      cases: parsed.cases,
+      stdout,
+      stderr,
+      isolatedDbUsed: !usesInMemoryDb,
+      durationMs
+    };
+  } finally {
+    testsRunning = false;
+  }
+}
+
 let composerRunning = false;
+
+async function resetComposerLock(): Promise<void> {
+  composerRunning = false;
+  cancelActiveChildProcesses();
+}
 
 async function runComposer(args: string[]): Promise<ArtisanResult> {
   if (composerRunning) {
@@ -3898,10 +5594,13 @@ async function runComposer(args: string[]): Promise<ArtisanResult> {
   composerRunning = true;
   try {
     await init();
+    sanitizeVendorDirectoryState();
     const ok = await ensureComposerInstalled();
     if (!ok) {
       return { exitCode: 1, stdout: "", stderr: "composer.zip not available" };
     }
+
+    const targetPlatformPhp = cachedRuntimePhpVersion || (activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30");
 
     try {
       if (!php.isDir("/workspace/.composer")) php.mkdirTree("/workspace/.composer");
@@ -3915,9 +5614,29 @@ async function runComposer(args: string[]): Promise<ArtisanResult> {
         }
       }
       if (!composerConfig.config) composerConfig.config = {};
-      if (composerConfig.config["platform-check"] !== false) {
-        composerConfig.config["platform-check"] = false;
-        php.writeFile(composerConfigPath, textEncoder.encode(JSON.stringify(composerConfig, null, 2)));
+      // Ensure Composer dependency resolution uses the actual runtime PHP version dynamically
+      if (!composerConfig.config.platform) composerConfig.config.platform = {};
+      composerConfig.config.platform.php = targetPlatformPhp;
+      php.writeFile(composerConfigPath, textEncoder.encode(JSON.stringify(composerConfig, null, 2)));
+
+      // Synchronize composer.json config.platform.php if it contains a stale platform override
+      if (safeIsFile("/workspace/composer.json")) {
+        try {
+          const compJson = JSON.parse(php.readFileAsText("/workspace/composer.json"));
+          const currentPlatformPhp = compJson?.config?.platform?.php;
+          if (currentPlatformPhp && typeof currentPlatformPhp === "string") {
+            const is84 = activePhpTargetVersion === "8.4" || targetPlatformPhp.startsWith("8.4");
+            if (is84 && (currentPlatformPhp === "8.3.0" || currentPlatformPhp.startsWith("8.3"))) {
+              compJson.config.platform.php = targetPlatformPhp;
+              php.writeFile("/workspace/composer.json", textEncoder.encode(JSON.stringify(compJson, null, 4)));
+              emitWorkerLog("info", `Updated stale composer.json platform.php override from ${currentPlatformPhp} to ${targetPlatformPhp} for PHP 8.4 runtime`);
+            } else if (!is84 && (currentPlatformPhp === "8.4.0" || currentPlatformPhp.startsWith("8.4"))) {
+              compJson.config.platform.php = targetPlatformPhp;
+              php.writeFile("/workspace/composer.json", textEncoder.encode(JSON.stringify(compJson, null, 4)));
+              emitWorkerLog("info", `Updated stale composer.json platform.php override from ${currentPlatformPhp} to ${targetPlatformPhp} for PHP 8.3 runtime`);
+            }
+          }
+        } catch {}
       }
     } catch {
       // ignore
@@ -3962,27 +5681,7 @@ async function runComposer(args: string[]): Promise<ArtisanResult> {
     const isModifyingCommand = ["require", "remove", "update", "install", "dump-autoload"].includes(command);
 
     // Normalize args for browser execution
-    const normalizedArgs = [...cleanArgs];
-    if (isModifyingCommand) {
-      if (!normalizedArgs.includes("--no-interaction")) {
-        normalizedArgs.push("--no-interaction");
-      }
-      if (!normalizedArgs.includes("--no-plugins")) {
-        normalizedArgs.push("--no-plugins");
-      }
-      if (!normalizedArgs.includes("--no-scripts")) {
-        normalizedArgs.push("--no-scripts");
-      }
-      if (command === "install" && !normalizedArgs.includes("--prefer-dist") && !normalizedArgs.includes("--prefer-source")) {
-        normalizedArgs.push("--prefer-dist");
-      }
-      if (
-        !normalizedArgs.includes("--ignore-platform-reqs") &&
-        !normalizedArgs.some((a) => a.startsWith("--ignore-platform-req="))
-      ) {
-        normalizedArgs.push("--ignore-platform-req=php");
-      }
-    }
+    const normalizedArgs = normalizeComposerArguments(command, cleanArgs);
 
     // Backup state for transaction safety
     let backupComposerJson: Uint8Array | null = null;
@@ -4020,6 +5719,7 @@ putenv('COMPOSER_HOME=/workspace/.composer');
 putenv('COMPOSER_CACHE_DIR=/workspace/.composer/cache');
 putenv('COMPOSER_DISABLE_XDEBUG_WARN=1');
 putenv('COMPOSER_ALLOW_SUPERUSER=1');
+putenv('COMPOSER_PLATFORM_PHP=${targetPlatformPhp}');
 
 $argv = json_decode('${argvJson}', true) ?: [];
 $argc = count($argv);
@@ -4091,8 +5791,12 @@ try {
         clearLaravelBootstrapCachePhp();
         sanitizeComposerAutoloader();
 
-        // Run Laravel package discovery if artisan & autoloader exist
-        if (safeIsFile("/workspace/artisan") && safeIsFile("/workspace/vendor/autoload.php")) {
+        // Run Laravel package discovery fallback if artisan & autoloader exist and packages.php was not generated
+        if (
+          safeIsFile("/workspace/artisan") &&
+          safeIsFile("/workspace/vendor/autoload.php") &&
+          !safeIsFile("/workspace/bootstrap/cache/packages.php")
+        ) {
           try {
             self.postMessage({
               type: "playground/composer-output",
@@ -4120,9 +5824,20 @@ try {
 
         dependenciesInstalledOnce = true;
         await setPersistVendor(true, true);
+        vendorDirty = true;
         await persistOverlayNow();
+        if (currentOwnerProjectId) {
+          try {
+            await saveProjectDependencies(currentOwnerProjectId);
+          } catch {}
+        }
+        if (currentProjectSnapshotName) {
+          try {
+            await saveSnapshot(currentProjectSnapshotName, { includeVendor: true });
+          } catch {}
+        }
         await rotatePhpRuntime("composer-package-change");
-        await ensureBootstrapped(ORIGIN, { emitReady: true });
+        await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });
       } else {
         if (exitCode !== 0 && isModifyingCommand) {
           // Rollback corrupted lock/json if failure occurred
@@ -4157,6 +5872,7 @@ try {
       return { exitCode: 1, stdout: "", stderr: String(e) };
     }
   } finally {
+    sanitizeVendorDirectoryState();
     composerRunning = false;
   }
 }
@@ -4261,21 +5977,29 @@ async function getPreviewUrl(): Promise<string> {
   return `${BASE_URL}/`;
 }
 
-async function readText(path: string): Promise<string> {
+async function readText(path: string, context?: FsOperationContext): Promise<string> {
+  if (context?.projectId && currentOwnerProjectId && context.projectId !== currentOwnerProjectId) {
+    throw new Error(`[ProjectIsolation] Read rejected: Operation "readText" on "${path}" belongs to project "${context.projectId}", but active workspace is owned by "${currentOwnerProjectId}".`);
+  }
   await init();
   return php.readFileAsText(ensureWorkspacePath(path));
 }
 
-async function readBinary(path: string): Promise<Uint8Array | null> {
+async function readBinary(path: string, context?: FsOperationContext): Promise<Uint8Array | null> {
+  if (context?.projectId && currentOwnerProjectId && context.projectId !== currentOwnerProjectId) {
+    throw new Error(`[ProjectIsolation] Read rejected: Operation "readBinary" on "${path}" belongs to project "${context.projectId}", but active workspace is owned by "${currentOwnerProjectId}".`);
+  }
   await init();
   const abs = ensureWorkspacePath(path);
   if (!php.isFile(abs)) return null;
   return php.readFileAsBuffer(abs) as Uint8Array;
 }
 
-async function writeText(path: string, text: string): Promise<void> {
+async function writeText(path: string, text: string, context?: FsOperationContext): Promise<void> {
+  verifyFsWriteAccess("writeText", path, context);
   await init();
   const abs = ensureWorkspacePath(path);
+  if (abs.includes("/vendor/")) vendorDirty = true;
   const dir = abs.slice(0, abs.lastIndexOf("/"));
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, textEncoder.encode(text));
@@ -4293,9 +6017,11 @@ async function writeText(path: string, text: string): Promise<void> {
   }
 }
 
-async function writeBinary(path: string, bytes: Uint8Array): Promise<void> {
+async function writeBinary(path: string, bytes: Uint8Array, context?: FsOperationContext): Promise<void> {
+  verifyFsWriteAccess("writeBinary", path, context);
   await init();
   const abs = ensureWorkspacePath(path);
+  if (abs.includes("/vendor/")) vendorDirty = true;
   const dir = abs.slice(0, abs.lastIndexOf("/"));
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, bytes);
@@ -4318,16 +6044,22 @@ async function getStatus(): Promise<BootstrapStatus> {
   init().catch(() => {});
 
   if (status) {
-    const depCheck = validateDependenciesInstalled();
+    const depCheck: any = validateDependenciesInstalled();
     const installedLaravel = safeIsFile("/workspace/vendor/autoload.php") && depCheck.complete;
-    return {
+    const computedStatus: BootstrapStatus = {
       ...status,
       hasProject: checkHasProject(),
       installedLaravel,
       dependenciesComplete: depCheck.complete,
       missingPackages: depCheck.missingPackages,
-      dependenciesInstalledOnce: !!dependenciesInstalledOnce
+      dependenciesInstalledOnce: !!dependenciesInstalledOnce,
+      phpVersion: cachedRuntimePhpVersion || (activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30"),
+      targetPhpVersion: activePhpTargetVersion,
+      phpCompatible: depCheck.phpCompatible !== false,
+      phpIncompatibility: depCheck.phpIncompatibility ?? null
     };
+    status = computedStatus;
+    return computedStatus;
   }
   return {
     ready: false,
@@ -4339,7 +6071,11 @@ async function getStatus(): Promise<BootstrapStatus> {
     hasProject: checkHasProject(),
     rootfsZipAvailable: await isRootfsZipAvailable(),
     scope: SCOPE,
-    baseUrl: BASE_URL
+    baseUrl: BASE_URL,
+    phpVersion: cachedRuntimePhpVersion || (activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30"),
+    targetPhpVersion: activePhpTargetVersion,
+    phpCompatible: true,
+    phpIncompatibility: null
   };
 }
 
@@ -4375,6 +6111,20 @@ const STATIC_ASSET_MIME_TYPES: Record<string, string> = {
 const api: ExposedApi = {
   async request(req: any) {
     await init();
+    const reqProjectId = req?.headers?.["x-playground-project-id"] || req?.headers?.["X-Playground-Project-Id"];
+    if (reqProjectId && currentOwnerProjectId && reqProjectId !== currentOwnerProjectId) {
+      emitWorkerLog("warn", `Preview request rejected: request project is "${reqProjectId}", active workspace owner is "${currentOwnerProjectId}".`);
+      return {
+        httpStatusCode: 409,
+        headers: {
+          "content-type": ["text/plain; charset=utf-8"],
+          "cache-control": ["no-cache, no-store"],
+          "access-control-allow-origin": ["*"]
+        },
+        bytes: textEncoder.encode("Preview request belongs to inactive project"),
+        errors: "Preview project mismatch"
+      };
+    }
     const url = typeof req?.url === "string" ? req.url : "";
     let u: URL;
     try {
@@ -4499,6 +6249,17 @@ if (!function_exists('svg')) {
       }
     }
 
+    if (!missingMethodHealAttempted && responseIndicatesUndefinedMethodPreventRequestForgery(res)) {
+      missingMethodHealAttempted = true;
+      emitWorkerLog("warn", "Detected stale Middleware class in runtime; clearing bootstrap cache and rotating runtime", {
+        hint: "Reloading PHP runtime to load fresh Middleware class definitions from vendor."
+      });
+      clearLaravelBootstrapCachePhp();
+      sanitizeComposerAutoloader();
+      await rotatePhpRuntime("stale-middleware-method");
+      res = await requestHandler!.request(req);
+    }
+
     if (!missingViewHealAttempted && responseIndicatesMissingViewBinding(res)) {
       missingViewHealAttempted = true;
       emitWorkerLog("warn", 'Detected missing "view" binding; clearing bootstrap cache and rotating runtime', {
@@ -4545,6 +6306,7 @@ if (!function_exists('svg')) {
   getPreviewUrl,
   getMemoryConfig,
   setMemoryLimit,
+  setPhpVersion,
   restartPhpWorker,
   list,
   allFiles,
@@ -4560,6 +6322,9 @@ if (!function_exists('svg')) {
   renameSnapshot,
   duplicateSnapshot,
   exportSnapshot,
+  setCurrentProject,
+  getOwnerProjectId,
+  beginProjectTransition,
   readText,
   readBinary,
   writeText,
@@ -4567,6 +6332,8 @@ if (!function_exists('svg')) {
   runPhp,
   runArtisan,
   runComposer,
+  resetComposerLock,
+  runTests,
   sqliteListTables,
   sqliteQuery,
   importZip,
@@ -4580,6 +6347,7 @@ if (!function_exists('svg')) {
   clearSetupState,
   exportZip,
   restoreDependencies,
+  saveProjectDependencies,
   persistOverlayNow,
   ensureAdminerTools,
   submitTerminalInput,

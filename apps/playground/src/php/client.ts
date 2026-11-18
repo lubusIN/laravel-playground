@@ -1,4 +1,21 @@
 import { consumeAPI } from "@php-wasm/universal";
+import type { ProjectPhpCompatibilityResult } from "./phpVersionCompatibility";
+import type {
+  TestCaseResult,
+  TestSuiteSummary,
+  TestExecutionResult,
+  TestRunOptions,
+  TestingFramework
+} from "./testRunner";
+
+export type {
+  TestCaseResult,
+  TestSuiteSummary,
+  TestExecutionResult,
+  TestRunOptions,
+  TestingFramework,
+  ProjectPhpCompatibilityResult
+};
 
 export type PlaygroundStatus = {
   ready: boolean;
@@ -13,10 +30,48 @@ export type PlaygroundStatus = {
   boot?: { phase: string; message: string; progress: number | null };
   scope: string;
   baseUrl: string;
+  phpVersion?: string;
+  targetPhpVersion?: "8.3" | "8.4";
+  phpCompatible?: boolean;
+  phpIncompatibility?: ProjectPhpCompatibilityResult | null;
 };
 
 export type FsEntry = { name: string; path: string; type: "file" | "dir" };
 export type ArtisanResult = { exitCode: number; stdout: string; stderr: string };
+
+export interface FsOperationContext {
+  projectId?: string;
+  sessionId?: string;
+  operationId?: string;
+}
+
+export interface ProjectLifecycleDiagnosticEntry {
+  timestamp: number;
+  projectId: string;
+  sessionId?: string;
+  operationId?: string;
+  operationType: string;
+  filesystemOwner?: string;
+  syncOwner?: string;
+  runtimeOwner?: string;
+  previewOwner?: string;
+  status: "started" | "completed" | "rejected" | "failed";
+  duration?: number;
+  error?: string;
+}
+
+export function logProjectLifecycleDiagnostic(entry: ProjectLifecycleDiagnosticEntry): void {
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    try {
+      window.dispatchEvent(new CustomEvent("lp:lifecycle-diagnostic", { detail: entry }));
+    } catch {}
+  }
+  if (entry.status === "rejected" || entry.status === "failed") {
+    console.warn(
+      `[ProjectLifecycleDiagnostic] [${entry.operationType}] status=${entry.status} project=${entry.projectId} session=${entry.sessionId || "-"} fsOwner=${entry.filesystemOwner || "-"} error=${entry.error || "-"}`
+    );
+  }
+}
 export type LogEntry = {
   ts: string;
   source: "preview" | "sw" | "worker";
@@ -44,6 +99,7 @@ export type SearchMatch = {
   line: number;
   column: number;
   lineText: string;
+  matchLength?: number;
 };
 
 export type SnapshotMeta = {
@@ -96,29 +152,38 @@ export type PlaygroundApi = {
   getPreviewUrl(): Promise<string>;
   getMemoryConfig?(): Promise<MemoryConfig>;
   setMemoryLimit?(limit: string): Promise<SetMemoryResult>;
+  setPhpVersion?(version: "8.3" | "8.4"): Promise<{ ok: boolean; version: string; error?: string }>;
   restartPhpWorker?(): Promise<void>;
-  list(path: string): Promise<FsEntry[]>;
+  list(path: string, context?: FsOperationContext): Promise<FsEntry[]>;
   allFiles(): Promise<string[]>;
   listVendorFrontendFiles?(): Promise<string[]>;
   searchText(
     query: string,
-    options?: { caseSensitive?: boolean; wholeWord?: boolean; includeVendor?: boolean }
+    options?: {
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      isRegex?: boolean;
+      includeVendor?: boolean;
+      targetPath?: string;
+    }
   ): Promise<SearchMatch[]>;
-  mkdir(path: string): Promise<void>;
-  deletePath(path: string): Promise<void>;
-  renamePath(fromPath: string, toPath: string): Promise<void>;
-  readText(path: string): Promise<string>;
-  readBinary(path: string): Promise<Uint8Array | null>;
-  writeText(path: string, text: string): Promise<void>;
-  writeBinary(path: string, bytes: Uint8Array): Promise<void>;
+  mkdir(path: string, context?: FsOperationContext): Promise<void>;
+  deletePath(path: string, context?: FsOperationContext): Promise<void>;
+  renamePath(fromPath: string, toPath: string, context?: FsOperationContext): Promise<void>;
+  readText(path: string, context?: FsOperationContext): Promise<string>;
+  readBinary(path: string, context?: FsOperationContext): Promise<Uint8Array | null>;
+  writeText(path: string, text: string, context?: FsOperationContext): Promise<void>;
+  writeBinary(path: string, bytes: Uint8Array, context?: FsOperationContext): Promise<void>;
   runPhp(args: string[]): Promise<ArtisanResult>;
   runArtisan(args: string[], options?: { iniSettings?: Record<string, string> }): Promise<ArtisanResult>;
   runComposer(args: string[]): Promise<ArtisanResult>;
+  resetComposerLock?(): Promise<void>;
+  runTests?(options?: TestRunOptions): Promise<TestExecutionResult>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
   cancelTerminalInput(promptId?: string): Promise<void>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -136,12 +201,16 @@ export type PlaygroundApi = {
   renameSnapshot(oldName: string, newName: string): Promise<void>;
   duplicateSnapshot?(sourceName: string, targetName: string): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
-  reset(): Promise<void>;
+  setCurrentProject?(projectId: string, snapshotName?: string, sessionId?: string): Promise<void>;
+  getOwnerProjectId?(): Promise<{ projectId: string; sessionId: string }>;
+  beginProjectTransition?(): Promise<void>;
+  reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void>;
   getSetupState(): Promise<any | null>;
   saveSetupState(state: any): Promise<void>;
   clearSetupState(): Promise<void>;
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies?(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
+  saveProjectDependencies?(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string }>;
   persistOverlayNow?(): Promise<void>;
   request(req: unknown): Promise<unknown>;
   ensureAdminerTools?(): Promise<boolean>;
@@ -360,15 +429,20 @@ async function create(): Promise<PlaygroundApi> {
         // If some other SW is controlling "/", preview will 404.
         // Force reset once per tab session.
         const key = "lp_sw_reloaded";
+        const isCreatingProject = typeof window !== "undefined" && Boolean((window as any).__lpCreatingProject);
         if (!isOurDevController() && !sessionStorage.getItem(key)) {
-          sessionStorage.setItem(key, "1");
-          const regs = await navigator.serviceWorker.getRegistrations();
-          await Promise.all(regs.map((r) => r.unregister()));
-          setTimeout(() => window.location.reload(), 50);
+          if (!isCreatingProject) {
+            sessionStorage.setItem(key, "1");
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+            setTimeout(() => window.location.reload(), 50);
+          }
         } else if (!navigator.serviceWorker.controller && !sessionStorage.getItem(key)) {
           // Auto-reload once so the SW takes control (required for preview routing).
-          sessionStorage.setItem(key, "1");
-          setTimeout(() => window.location.reload(), 50);
+          if (!isCreatingProject) {
+            sessionStorage.setItem(key, "1");
+            setTimeout(() => window.location.reload(), 50);
+          }
         }
       }
 

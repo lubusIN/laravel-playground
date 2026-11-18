@@ -1,23 +1,28 @@
 import React, { useState } from "react";
+import { parseLaravelError, type LaravelErrorDetail } from "../errorInspector/errorParser";
 
 export interface PreviewErrorCardProps {
   errorText: string;
+  onOpenInEditor?: (path: string, line?: number, column?: number) => void;
   onBackToEditor?: () => void;
   onRestoreDependencies?: () => Promise<void> | void;
   onInstallDependencies?: () => void;
   onBuildAssets?: () => Promise<void> | void;
   onOpenInNewTab?: () => void;
   onDismiss?: () => void;
+  onViewLogs?: () => void;
 }
 
 export function PreviewErrorCard({
   errorText,
+  onOpenInEditor,
   onBackToEditor,
   onRestoreDependencies,
   onInstallDependencies,
   onBuildAssets,
   onOpenInNewTab,
-  onDismiss
+  onDismiss,
+  onViewLogs
 }: PreviewErrorCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -27,6 +32,8 @@ export function PreviewErrorCard({
   const isMissingViteAssets =
     /ViteManifestNotFoundException/i.test(errorText) ||
     /Vite manifest not found/i.test(errorText);
+
+  const parsed: LaravelErrorDetail = parseLaravelError(errorText);
 
   // Extract a clean one-line summary from the error text
   const cleanSummary = (() => {
@@ -50,8 +57,15 @@ export function PreviewErrorCard({
     return firstSignificant || lines[0] || "Application error";
   })();
 
+  const isPhpVersionIncompatible =
+    !isMissingViteAssets &&
+    ((/ParseError/i.test(errorText) && /vendor\//i.test(errorText)) ||
+      (/syntax error/i.test(errorText) && /vendor\//i.test(errorText)) ||
+      (/requires PHP [^,\n]*8\.[4-9]/i.test(errorText)));
+
   const isMissingDependency =
     !isMissingViteAssets &&
+    !isPhpVersionIncompatible &&
     (/class ['"]?[^'"]+['"]? not found/i.test(errorText) ||
       /failed opening required/i.test(errorText) ||
       /class "view" does not exist/i.test(errorText) ||
@@ -110,6 +124,12 @@ export function PreviewErrorCard({
         {cleanSummary}
       </div>
 
+      {parsed.sourceFile ? (
+        <div className="mt-2 text-[12px] text-[#6B6B6B] font-mono">
+          {`Location: ${parsed.sourceFile}${parsed.sourceLine ? `:${parsed.sourceLine}` : ""}`}
+        </div>
+      ) : null}
+
       {/* Expandable Technical Details */}
       <div className="mt-4">
         <button
@@ -153,7 +173,7 @@ export function PreviewErrorCard({
 
       {/* Action Buttons */}
       <div className="mt-6 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           {isMissingViteAssets ? (
             <>
               <button
@@ -182,7 +202,16 @@ export function PreviewErrorCard({
                 Back to Editor
               </button>
 
-              {isMissingDependency ? (
+              {isPhpVersionIncompatible ? (
+                <button
+                  type="button"
+                  disabled={isRestoring}
+                  onClick={handleRestore}
+                  className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-semibold text-[#171717] hover:bg-[#F9FAFB] transition disabled:opacity-50"
+                >
+                  {isRestoring ? "Installing…" : "Install Compatible Dependencies"}
+                </button>
+              ) : isMissingDependency ? (
                 <button
                   type="button"
                   disabled={isRestoring}
@@ -192,11 +221,32 @@ export function PreviewErrorCard({
                   {isRestoring ? "Restoring…" : "Restore Dependencies"}
                 </button>
               ) : null}
+
+              {parsed.sourceFile && onOpenInEditor ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenInEditor(parsed.sourceFile!, parsed.sourceLine)}
+                  className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white px-3.5 py-2 text-[13px] font-semibold text-[#171717] hover:bg-[#F9FAFB] transition"
+                >
+                  Open in Editor
+                </button>
+              ) : null}
             </>
           )}
         </div>
 
         <div className="flex items-center gap-2">
+          {onViewLogs ? (
+            <button
+              type="button"
+              onClick={onViewLogs}
+              className="rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs text-[#6B6B6B] hover:text-[#171717] hover:bg-[#F9FAFB] transition"
+              title="View Logs"
+            >
+              Logs
+            </button>
+          ) : null}
+
           {onOpenInNewTab ? (
             <button
               type="button"
@@ -223,3 +273,4 @@ export function PreviewErrorCard({
   );
 }
 
+export type { LaravelErrorDetail };

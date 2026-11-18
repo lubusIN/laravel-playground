@@ -68,5 +68,35 @@ describe("ProjectDropdown component", () => {
     const el = React.createElement(ProjectDropdown, { ...baseProps, onNewProject: onNew });
     expect(el.props.onNewProject).toBe(onNew);
   });
+
+  it("passes local folder sync callbacks and status", () => {
+    const onOpenLocal = vi.fn();
+    const onSyncNow = vi.fn();
+    const onTogglePause = vi.fn();
+    const onDisconnect = vi.fn();
+    const onResolve = vi.fn();
+
+    const el = React.createElement(ProjectDropdown, {
+      ...baseProps,
+      isLocalFolder: true,
+      localFolderName: "my-laravel-site",
+      syncStatus: "conflict",
+      isSyncPaused: false,
+      onOpenLocalFolder: onOpenLocal,
+      onSyncNow,
+      onTogglePauseSync: onTogglePause,
+      onDisconnectLocalFolder: onDisconnect,
+      onResolveConflict: onResolve
+    });
+
+    expect(el.props.isLocalFolder).toBe(true);
+    expect(el.props.localFolderName).toBe("my-laravel-site");
+    expect(el.props.syncStatus).toBe("conflict");
+    expect(el.props.onOpenLocalFolder).toBe(onOpenLocal);
+    expect(el.props.onSyncNow).toBe(onSyncNow);
+    expect(el.props.onTogglePauseSync).toBe(onTogglePause);
+    expect(el.props.onDisconnectLocalFolder).toBe(onDisconnect);
+    expect(el.props.onResolveConflict).toBe(onResolve);
+  });
 });
 

@@ -1,5 +1,10 @@
 import { unzipSync } from "fflate";
 import type { PlaygroundApi } from "../php/client";
+import {
+  inspectProjectPhpCompatibility,
+  resolveTargetPhpVersion,
+  type ProjectPhpCompatibilityResult
+} from "../php/phpVersionCompatibility";
 import type { ProjectAnalysis, ProjectFingerprint, SetupStepDefinition } from "./types";
 
 /**
@@ -457,7 +462,10 @@ export function buildSetupStepDefinitions(analysis: {
 /**
  * Analyze an imported ZIP archive without executing any code.
  */
-export async function analyzeZipArchive(zipBuffer: ArrayBuffer | Uint8Array): Promise<ProjectAnalysis> {
+export async function analyzeZipArchive(
+  zipBuffer: ArrayBuffer | Uint8Array,
+  options?: { runtimePhpVersion?: string }
+): Promise<ProjectAnalysis> {
   const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
   const unzipped = unzipSync(bytes);
   const rawKeys = Object.keys(unzipped);
@@ -586,8 +594,26 @@ export async function analyzeZipArchive(zipBuffer: ArrayBuffer | Uint8Array): Pr
   const hasFilamentAssets = anyFileStartsWith("public/js/filament") || anyFileStartsWith("public/css/filament");
   const needsFilamentAssets = isFilament && !hasFilamentAssets;
 
-  // 4. Dependency requirements
-  const needsComposerInstall = hasComposer && !hasVendorAutoload;
+  // 4. Dependency requirements & PHP version compatibility
+  const composerLock = getJson("composer.lock");
+  const installedJson = getJson("vendor/composer/installed.json");
+  const platformCheckText = getText("vendor/composer/platform_check.php");
+
+  const targetPhpResolution = resolveTargetPhpVersion(composerJson?.require?.["php"]);
+  const targetPhpVersion = targetPhpResolution.recommendedVersion;
+  const runtimeForCheck = options?.runtimePhpVersion || (targetPhpVersion === "8.4" ? "8.4.17" : "8.3.30");
+
+  const phpCompatibility = inspectProjectPhpCompatibility({
+    rootComposerJson: composerJson,
+    composerLock,
+    installedJson,
+    platformCheckContent: platformCheckText ?? undefined,
+    runtimeVersion: runtimeForCheck
+  });
+
+  const needsComposerInstall =
+    (hasComposer && !hasVendorAutoload) ||
+    (!phpCompatibility.compatible && phpCompatibility.canInstallCompatible);
 
   const hasNpmDeps =
     packageJson &&
@@ -668,6 +694,8 @@ export async function analyzeZipArchive(zipBuffer: ArrayBuffer | Uint8Array): Pr
     availableSeeders: uniqueSeeders,
     isFilament,
     needsFilamentAssets,
+    phpCompatibility,
+    targetPhpVersion,
     summary,
     detectedSetupSteps,
     fingerprint,
@@ -677,7 +705,10 @@ export async function analyzeZipArchive(zipBuffer: ArrayBuffer | Uint8Array): Pr
 /**
  * Analyze an existing /workspace in the active Playground.
  */
-export async function analyzeWorkspace(api: PlaygroundApi): Promise<ProjectAnalysis> {
+export async function analyzeWorkspace(
+  api: PlaygroundApi,
+  options?: { runtimePhpVersion?: string }
+): Promise<ProjectAnalysis> {
   const readTextSafe = async (path: string): Promise<string | null> => {
     try {
       return await api.readText(path);
@@ -802,7 +833,38 @@ export async function analyzeWorkspace(api: PlaygroundApi): Promise<ProjectAnaly
   );
   const needsFilamentAssets = isFilament && !hasFilamentAssets;
 
-  const needsComposerInstall = hasComposer && !hasVendorAutoload;
+  const installedJsonText = await readTextSafe("/workspace/vendor/composer/installed.json");
+  const installedJson = installedJsonText ? JSON.parse(installedJsonText) : null;
+  const platformCheckText = await readTextSafe("/workspace/vendor/composer/platform_check.php");
+
+  let runtimeVersion = options?.runtimePhpVersion;
+  const targetPhpResolution = resolveTargetPhpVersion(composerJson?.require?.["php"]);
+  const targetPhpVersion = targetPhpResolution.recommendedVersion;
+
+  if (!runtimeVersion) {
+    if (targetPhpVersion === "8.4") {
+      runtimeVersion = "8.4.17";
+    } else {
+      try {
+        const platform = await api.getPhpPlatform();
+        runtimeVersion = platform.version;
+      } catch {
+        runtimeVersion = "8.3.30";
+      }
+    }
+  }
+
+  const phpCompatibility = inspectProjectPhpCompatibility({
+    rootComposerJson: composerJson,
+    composerLock: composerLockText ? JSON.parse(composerLockText) : null,
+    installedJson,
+    platformCheckContent: platformCheckText ?? undefined,
+    runtimeVersion
+  });
+
+  const needsComposerInstall =
+    (hasComposer && !hasVendorAutoload) ||
+    (!phpCompatibility.compatible && phpCompatibility.canInstallCompatible);
 
   const hasNpmDeps =
     packageJson &&
@@ -878,6 +940,8 @@ export async function analyzeWorkspace(api: PlaygroundApi): Promise<ProjectAnaly
     availableSeeders: uniqueSeeders,
     isFilament,
     needsFilamentAssets,
+    phpCompatibility,
+    targetPhpVersion,
     summary,
     detectedSetupSteps,
     fingerprint,

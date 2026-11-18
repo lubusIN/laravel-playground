@@ -234,7 +234,18 @@ export function parseLogEntry(item: LogEntry): ParsedLog {
     };
   }
 
-  // 9. Default fallback: preserves original text without discarding anything
+  // 9. Composer execution output: "Composer: ..."
+  if (msg.startsWith("Composer:")) {
+    const detail = msg.replace(/^Composer:\s*/i, "").trim();
+    return {
+      primary: detail,
+      secondary: "Composer Package Manager",
+      category: "Playground Runtime",
+      error: typeof data?.error === "string" ? data.error : undefined
+    };
+  }
+
+  // 10. Default fallback: preserves original text without discarding anything
   const firstLine = msg.split("\n")[0];
   const secondLine = msg.includes("\n") ? msg.split("\n").slice(1).join(" ").trim() : undefined;
   const category: ParsedLog["category"] =

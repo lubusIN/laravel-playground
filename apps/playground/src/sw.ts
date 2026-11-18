@@ -245,7 +245,9 @@ self.addEventListener("fetch", (event: FetchEvent) => {
   // Never intercept ICU binary data, WASM binaries, shared libraries, or local dev ICU endpoints.
   if (
     url.pathname.includes("__local_icu_dat__") ||
+    url.pathname.includes("__local_php84_asyncify_wasm__") ||
     url.pathname.includes("icu-74l") ||
+    url.pathname.includes("php_8_4-asyncify") ||
     url.pathname.endsWith(".dat") ||
     url.pathname.endsWith(".wasm") ||
     url.pathname.endsWith(".so")

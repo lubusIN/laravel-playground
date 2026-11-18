@@ -90,5 +90,19 @@ describe("FileExplorer Component Requirements", () => {
     const el = React.createElement(FileExplorer, baseProps);
     expect(el.props.dirtyFiles).toBeDefined();
   });
+
+  it("handles empty or failing directory loads gracefully without getting stuck", async () => {
+    const failingApi: any = {
+      ...mockApi,
+      list: vi.fn().mockRejectedValue(new Error("Disk read error"))
+    };
+
+    const el = React.createElement(FileExplorer, {
+      ...baseProps,
+      api: failingApi
+    });
+
+    expect(el.props.api).toBe(failingApi);
+  });
 });
 

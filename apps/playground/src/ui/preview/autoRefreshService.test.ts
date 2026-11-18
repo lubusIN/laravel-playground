@@ -310,4 +310,35 @@ describe("autoRefreshService", () => {
       coordinator.destroy();
     });
   });
+
+  describe("FileChangeNotifier source & forceReload deduplication", () => {
+    it("does not suppress an immediate forceReload revert right after an editor save (<80ms)", () => {
+      const listener = vi.fn();
+      const unsub = fileChangeNotifier.subscribe(listener);
+
+      fileChangeNotifier.notify({
+        projectId: "proj-sync",
+        path: "/workspace/routes/web.php",
+        operation: "update",
+        source: "editor",
+        timestamp: 5000
+      });
+
+      fileChangeNotifier.notify({
+        projectId: "proj-sync",
+        path: "/workspace/routes/web.php",
+        operation: "update",
+        source: "revert",
+        forceReload: true,
+        timestamp: 5020
+      });
+
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(listener.mock.calls[0][0].source).toBe("editor");
+      expect(listener.mock.calls[1][0].source).toBe("revert");
+      expect(listener.mock.calls[1][0].forceReload).toBe(true);
+
+      unsub();
+    });
+  });
 });

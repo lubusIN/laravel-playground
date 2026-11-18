@@ -5,7 +5,7 @@ import { ModalTitle } from "./ModalTitle";
 export interface CreateNewProjectModalProps {
   open: boolean;
   onClose: () => void;
-  onCreate: (name: string, environment: ProjectEnvironment) => void;
+  onCreate: (name: string, environment: ProjectEnvironment) => void | Promise<void>;
   isSubmitting?: boolean;
 }
 
@@ -17,6 +17,7 @@ export function CreateNewProjectModal({
 }: CreateNewProjectModalProps) {
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [laravelVersion, setLaravelVersion] = useState<"12.x" | "13.x">("12.x");
   const [phpVersion, setPhpVersion] = useState<string>("8.3");
   const [submittingInternal, setSubmittingInternal] = useState(false);
@@ -26,6 +27,7 @@ export function CreateNewProjectModal({
     if (open) {
       setName("");
       setNameError(null);
+      setSubmitError(null);
       setLaravelVersion("12.x");
       setPhpVersion("8.3");
       setSubmittingInternal(false);
@@ -33,23 +35,24 @@ export function CreateNewProjectModal({
     }
   }, [open]);
 
+  const busy = isSubmitting || submittingInternal;
+
   useEffect(() => {
     if (!open) return;
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        if (busy) return;
         e.preventDefault();
         onClose();
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, busy]);
 
   if (!open) return null;
 
-  const busy = isSubmitting || submittingInternal;
-
-  function handleSubmit(e?: React.FormEvent) {
+  async function handleSubmit(e?: React.FormEvent) {
     if (e) e.preventDefault();
     if (busy) return;
 
@@ -67,18 +70,27 @@ export function CreateNewProjectModal({
     }
 
     setSubmittingInternal(true);
-    onCreate(finalName, {
-      laravelVersion,
-      phpVersion,
-      database: "sqlite"
-    });
-    onClose();
+    setSubmitError(null);
+    try {
+      await onCreate(finalName, {
+        laravelVersion,
+        phpVersion,
+        database: "sqlite"
+      });
+      onClose();
+    } catch (err: any) {
+      setSubmitError(err?.message || "Failed to create project");
+    } finally {
+      setSubmittingInternal(false);
+    }
   }
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs select-none animate-in fade-in duration-150"
-      onClick={onClose}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
     >
       <div
         className="w-full max-w-[460px] rounded-[16px] border border-[#E5E5E5] bg-white p-6 shadow-xl text-left font-sans"
@@ -89,8 +101,11 @@ export function CreateNewProjectModal({
           <ModalTitle>Create New Project</ModalTitle>
           <button
             type="button"
-            onClick={onClose}
-            className="rounded p-1 text-[#71717A] hover:bg-[#F5F5F5] hover:text-[#171717] transition"
+            onClick={() => {
+              if (!busy) onClose();
+            }}
+            disabled={busy}
+            className="rounded p-1 text-[#71717A] hover:bg-[#F5F5F5] hover:text-[#171717] transition disabled:opacity-50"
             aria-label="Close"
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -101,6 +116,12 @@ export function CreateNewProjectModal({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="space-y-4">
+          {submitError ? (
+            <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-600 leading-relaxed">
+              {submitError}
+            </div>
+          ) : null}
+
           {/* Project Name */}
           <div>
             <label className="block text-xs font-medium text-[#171717] mb-1.5">
@@ -112,11 +133,13 @@ export function CreateNewProjectModal({
               placeholder="My Laravel Project"
               value={name}
               maxLength={60}
+              disabled={busy}
               onChange={(e) => {
                 setName(e.target.value);
                 if (nameError) setNameError(null);
+                if (submitError) setSubmitError(null);
               }}
-              className={`h-[34px] w-full rounded-lg border bg-white px-3 text-xs text-[#171717] placeholder-[#8C95A6] outline-none transition focus:ring-1 ${nameError
+              className={`h-[34px] w-full rounded-lg border bg-white px-3 text-xs text-[#171717] placeholder-[#8C95A6] outline-none transition disabled:bg-neutral-50 disabled:text-neutral-400 focus:ring-1 ${nameError
                 ? "border-red-400 focus:border-red-500 focus:ring-red-500"
                 : "border-[#E5E5E5] focus:border-[#171717] focus:ring-[#171717]"
                 }`}
@@ -134,14 +157,15 @@ export function CreateNewProjectModal({
               </label>
               <select
                 value={laravelVersion}
+                disabled={busy}
                 onChange={(e) => {
                   const newLaravel = e.target.value as "12.x" | "13.x";
                   setLaravelVersion(newLaravel);
-                  if (newLaravel === "13.x" && phpVersion !== "8.3" && phpVersion !== "8.4") {
-                    setPhpVersion("8.3");
+                  if (newLaravel === "13.x") {
+                    setPhpVersion("8.4");
                   }
                 }}
-                className="h-[34px] w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#171717] font-medium outline-none transition focus:border-[#171717] focus:ring-1 focus:ring-[#171717] cursor-pointer"
+                className="h-[34px] w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#171717] font-medium outline-none transition disabled:bg-neutral-50 disabled:text-neutral-400 focus:border-[#171717] focus:ring-1 focus:ring-[#171717] cursor-pointer"
               >
                 <option value="12.x">Laravel 12.x</option>
                 <option value="13.x">Laravel 13.x</option>
@@ -154,8 +178,9 @@ export function CreateNewProjectModal({
               </label>
               <select
                 value={phpVersion}
+                disabled={busy}
                 onChange={(e) => setPhpVersion(e.target.value)}
-                className="h-[34px] w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#171717] font-medium outline-none transition focus:border-[#171717] focus:ring-1 focus:ring-[#171717] cursor-pointer"
+                className="h-[34px] w-full rounded-lg border border-[#E5E5E5] bg-white px-2.5 text-xs text-[#171717] font-medium outline-none transition disabled:bg-neutral-50 disabled:text-neutral-400 focus:border-[#171717] focus:ring-1 focus:ring-[#171717] cursor-pointer"
               >
                 <option value="8.3">PHP 8.3</option>
                 <option value="8.4">PHP 8.4</option>
@@ -194,7 +219,7 @@ export function CreateNewProjectModal({
               disabled={busy}
               className="h-[38px] px-4 rounded-lg bg-[#EF3028] text-[13px] font-semibold text-white hover:bg-[#DC2626] transition disabled:opacity-50"
             >
-              Create Project
+              {busy ? "Creating Project…" : "Create Project"}
             </button>
           </div>
         </form>

@@ -60,5 +60,20 @@ describe("CreateNewProjectModal", () => {
     expect(html).toContain("text-[13px]");
     expect(html).toContain("bg-[#EF3028]");
   });
+
+  it("renders disabled state and 'Creating Project…' button when isSubmitting is true", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(CreateNewProjectModal, {
+        open: true,
+        onClose: vi.fn(),
+        onCreate: vi.fn(),
+        isSubmitting: true
+      })
+    );
+
+    expect(html).toContain("Creating Project…");
+    expect(html).not.toContain(">Create Project<");
+    expect(html).toContain("disabled=\"\"");
+  });
 });
 

@@ -11,6 +11,7 @@ export type FloatingPanelKind =
   | "email"
   | "playgrounds"
   | "export"
+  | "api-tester"
   | null;
 
 export function FloatingDock({
@@ -31,8 +32,10 @@ export function FloatingDock({
   onDuplicate,
   onOpenImport,
   onNewProject,
+  onOpenLocalFolder,
   filesOpen,
-  onToggleFiles
+  onToggleFiles,
+  activeComposerOp
 }: {
   previewPath: string;
   setPreviewPath: (path: string) => void;
@@ -51,8 +54,10 @@ export function FloatingDock({
   onDuplicate: () => void;
   onOpenImport: () => void;
   onNewProject?: () => void;
+  onOpenLocalFolder?: () => void;
   filesOpen?: boolean;
   onToggleFiles?: () => void;
+  activeComposerOp?: import("../../composer/composer-output-parser").ComposerOperationState | null;
 }) {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
@@ -233,6 +238,28 @@ export function FloatingDock({
                 <div className="text-[11px] text-slate-500">Load workspace archive</div>
               </div>
             </button>
+
+            {onOpenLocalFolder ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+                role="menuitem"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onOpenLocalFolder();
+                }}
+              >
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-blue-600 group-hover:bg-blue-100/70 transition shrink-0">
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" />
+                  </svg>
+                </div>
+                <div className="min-w-0 whitespace-nowrap">
+                  <div className="text-xs font-semibold text-slate-900">Open Local Folder</div>
+                  <div className="text-[11px] text-slate-500">Live two-way local sync</div>
+                </div>
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -250,9 +277,9 @@ export function FloatingDock({
         </button>
 
         {/* Address Pill */}
-        <div className="flex flex-1 min-w-[100px] max-w-xl items-center rounded-lg border border-white/10 bg-[#2e333d] px-3.5 py-1.5 focus-within:border-red-500/60 focus-within:ring-1 focus-within:ring-red-500/30 transition shadow-inner">
+        <div className="flex flex-1 min-w-0 items-center rounded-lg border border-white/10 bg-[#2e333d] px-3.5 py-1.5 focus-within:border-red-500/60 focus-within:ring-1 focus-within:ring-red-500/30 transition shadow-inner">
           <input
-            className="w-full bg-transparent text-[13px] text-slate-100 placeholder-slate-400 outline-none"
+            className="w-full min-w-0 bg-transparent text-[13px] text-slate-100 placeholder-slate-400 outline-none"
             value={previewPath}
             onChange={(e) => setPreviewPath(e.target.value)}
             onKeyDown={(e) => {
@@ -267,7 +294,7 @@ export function FloatingDock({
         </div>
 
         {/* Right side items */}
-        <div className="flex items-center gap-1.5 ml-auto shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {/* Layout Toggle Button */}
           <button
             className={`flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 transition ${
@@ -481,6 +508,7 @@ export function FloatingDock({
                   activePanel === "config" ||
                   activePanel === "site-settings" ||
                   activePanel === "packages" ||
+                  activePanel === "api-tester" ||
                   activePanel === "export"
                     ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
                     : "text-slate-300 hover:bg-white/10 hover:text-white"
@@ -498,11 +526,11 @@ export function FloatingDock({
                 <span className="text-[11px] font-medium tracking-tight mt-1">Tools</span>
               </button>
 
-              {/* Expandable secondary actions: Snapshots · Config · Packages · Export */}
+              {/* Expandable secondary actions: Snapshots · Config · Packages · API Tester · Export */}
               <div
                 className={`flex items-center gap-1.5 sm:gap-2 overflow-hidden transition-[max-width,opacity,margin] duration-200 motion-reduce:transition-none ease-out shrink-0 ${
                   toolsExpanded
-                    ? "max-w-[340px] opacity-100 ml-1.5 sm:ml-2 pointer-events-auto"
+                    ? "max-w-[420px] opacity-100 ml-1.5 sm:ml-2 pointer-events-auto"
                     : "max-w-0 opacity-0 ml-0 pointer-events-none"
                 }`}
               >
@@ -548,20 +576,50 @@ export function FloatingDock({
 
                 {/* Packages */}
                 <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
+                  className={`relative flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
                     activePanel === "packages"
                       ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
                       : "text-slate-300 hover:bg-white/10 hover:text-white"
                   }`}
-                  title="Composer Packages"
+                  title={
+                    activeComposerOp && activeComposerOp.status === "running"
+                      ? `Composer operation in progress: ${activeComposerOp.type} ${activeComposerOp.packageName}`
+                      : "Composer Packages"
+                  }
                   onClick={() => {
                     togglePanel("packages");
                   }}
                 >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
-                  </svg>
+                  <div className="relative">
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
+                    </svg>
+                    {activeComposerOp && activeComposerOp.status === "running" ? (
+                      <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                      </span>
+                    ) : null}
+                  </div>
                   <span className="text-[11px] font-medium tracking-tight mt-1">Packages</span>
+                </button>
+
+                {/* API Tester */}
+                <button
+                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
+                    activePanel === "api-tester"
+                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                      : "text-slate-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="API Tester"
+                  onClick={() => {
+                    togglePanel("api-tester");
+                  }}
+                >
+                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
+                  </svg>
+                  <span className="text-[11px] font-medium tracking-tight mt-1">API Tester</span>
                 </button>
 
                 {/* Export */}

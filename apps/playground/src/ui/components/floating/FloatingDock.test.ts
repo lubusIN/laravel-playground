@@ -121,20 +121,22 @@ describe("FloatingDock component", () => {
     expect(betweenToolsAndOptions).not.toContain("h-7 w-px");
   });
 
-  it("ensures expanded options (Snapshots, Config, Packages, Export) appear immediately after Tools", () => {
+  it("ensures expanded options (Snapshots, Config, Packages, API Tester, Export) appear immediately after Tools", () => {
     const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
 
     const toolsIdx = html.indexOf(">Tools</span>");
     const snapshotsIdx = html.indexOf(">Snapshots</span>");
     const configIdx = html.indexOf(">Config</span>");
     const packagesIdx = html.indexOf(">Packages</span>");
+    const apiTesterIdx = html.indexOf(">API Tester</span>");
     const exportIdx = html.indexOf(">Export</span>");
 
     // Tools appears before its expanded options, and options appear in exact order immediately after Tools
     expect(snapshotsIdx).toBeGreaterThan(toolsIdx);
     expect(configIdx).toBeGreaterThan(snapshotsIdx);
     expect(packagesIdx).toBeGreaterThan(configIdx);
-    expect(exportIdx).toBeGreaterThan(packagesIdx);
+    expect(apiTesterIdx).toBeGreaterThan(packagesIdx);
+    expect(exportIdx).toBeGreaterThan(apiTesterIdx);
   });
 
   it("renders toolbar with w-max to ensure width adapts to visible content without fixed 800px gap", () => {
@@ -262,6 +264,25 @@ describe("FloatingDock component", () => {
     expect(content).toContain("New Project");
     expect(content).toContain("Duplicate Current");
     expect(content).toContain("Import ZIP");
+  });
+
+  it("ensures URL field fills all available horizontal space without max-w-xl restrictions or ml-auto gap", () => {
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    // Address Pill wrapper must use flex-1 and min-w-0 without max-w-xl restriction
+    expect(content).toContain("flex flex-1 min-w-0 items-center rounded-lg border border-white/10");
+    expect(content).not.toContain("max-w-xl");
+    expect(html).not.toContain("max-w-xl");
+
+    // Right-side controls container must not have ml-auto pushing it away and leaving dead space
+    expect(content).not.toMatch(/gap-1\.5\s+ml-auto\s+shrink-0/);
+    expect(html).not.toMatch(/gap-1\.5\s+ml-auto\s+shrink-0/);
+
+    // Input must have w-full and min-w-0 so long URLs don't push controls outside toolbar
+    expect(content).toContain("w-full min-w-0 bg-transparent text-[13px]");
+    expect(html).toContain("w-full min-w-0 bg-transparent text-[13px]");
   });
 });
 

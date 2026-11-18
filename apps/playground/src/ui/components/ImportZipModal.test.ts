@@ -17,15 +17,37 @@ describe("ImportZipModal Component", () => {
   ];
 
   const baseAnalysis: ProjectAnalysis = {
+    isLaravel: true,
     hasComposer: true,
+    hasComposerLock: true,
+    hasVendorAutoload: true,
+    needsComposerInstall: false,
     hasPackageJson: true,
+    hasPackageLock: true,
+    hasNodeModules: true,
+    needsNpmInstall: false,
+    hasBuildScript: true,
+    buildScript: "build",
+    hasViteConfig: true,
+    hasValidBuildManifest: true,
+    needsBuild: false,
+    hasEnv: true,
     hasEnvExample: true,
+    hasAppKey: true,
+    dbConnection: "sqlite",
+    dbDatabase: "database.sqlite",
+    isRemoteDatabase: false,
+    hasSqliteDb: true,
+    hasExistingDatabase: false,
     hasMigrations: true,
+    migrationCount: 5,
     hasSeeders: true,
-    isFilament: false,
     availableSeeders: ["DatabaseSeeder", "UserSeeder"],
-    detectedFramework: "laravel",
-    recommendedMemoryLimit: "512M"
+    isFilament: false,
+    needsFilamentAssets: false,
+    summary: "Laravel project ready",
+    detectedSetupSteps: [],
+    fingerprint: { composerJsonHash: "h1", composerLockHash: "h2" }
   };
 
   const defaultProps: ImportZipModalProps = {

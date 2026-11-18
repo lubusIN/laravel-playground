@@ -359,12 +359,13 @@ async function zipProject({ projectDir, outZip }) {
   );
 }
 
-async function main() {
-  const clean = argFlag("--clean");
-  await fs.mkdir(BUILD_DIR, { recursive: true });
-  const projectDir = path.join(BUILD_DIR, "project-laravel");
-  const composerProject = "laravel/laravel:^12.0";
-  const outZip = path.join(ROOT, "apps", "playground", "public", "rootfs.zip");
+async function buildTarget(target, { clean = false } = {}) {
+  const projectDir = path.join(BUILD_DIR, target.dirName);
+  const composerProject = target.composerProject;
+  const phpPlatform = target.phpPlatform;
+  const outZip = target.outZip;
+
+  console.log(`\n=== Building base image for Laravel ${target.version} (${phpPlatform}) ===`);
 
   if (clean && (await exists(projectDir))) await fs.rm(projectDir, { recursive: true, force: true });
 
@@ -375,8 +376,8 @@ async function main() {
     console.log(`Reusing existing project at ${projectDir} (use --clean to rebuild)`);
   }
 
-  console.log(`Configuring composer platform.php=${PHP_PLATFORM}...`);
-  await run("composer", ["config", "platform.php", PHP_PLATFORM, "--no-interaction"], { cwd: projectDir });
+  console.log(`Configuring composer platform.php=${phpPlatform}...`);
+  await run("composer", ["config", "platform.php", phpPlatform, "--no-interaction"], { cwd: projectDir });
 
   console.log("Installing vendor/ (no-dev, optimized) ...");
   // Ensure we resolve deps for the pinned platform instead of reusing an incompatible lockfile.
@@ -384,19 +385,55 @@ async function main() {
   if (await exists(lockPath)) await fs.rm(lockPath, { force: true });
   await run("composer", ["install", "--no-dev", "--optimize-autoloader", "--no-interaction"], { cwd: projectDir });
 
+  // Unset platform.php from composer.json so playground projects dynamically adopt the runtime PHP version
+  await run("composer", ["config", "--unset", "platform.php", "--no-interaction"], { cwd: projectDir });
+
   await ensureEnvFiles(projectDir);
   await installAdminerTools(projectDir);
 
   const manifest = {
     template: "laravel",
     composerProject,
-    phpPlatform: PHP_PLATFORM,
+    phpPlatform,
     builtAt: new Date().toISOString()
   };
   await fs.writeFile(path.join(projectDir, "rootfs.manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
   await zipProject({ projectDir, outZip });
+}
 
-  console.log("Done.");
+async function main() {
+  const clean = argFlag("--clean");
+  const only12 = argFlag("--v12") || argFlag("--12");
+  const only13 = argFlag("--v13") || argFlag("--13");
+
+  await fs.mkdir(BUILD_DIR, { recursive: true });
+
+  const targets = [
+    {
+      version: "12",
+      dirName: "project-laravel",
+      composerProject: "laravel/laravel:^12.0",
+      phpPlatform: "8.3.0",
+      outZip: path.join(ROOT, "apps", "playground", "public", "rootfs.zip")
+    },
+    {
+      version: "13",
+      dirName: "project-laravel-13",
+      composerProject: "laravel/laravel:^13.0",
+      phpPlatform: "8.4.0",
+      outZip: path.join(ROOT, "apps", "playground", "public", "rootfs-13.x.zip")
+    }
+  ].filter((t) => {
+    if (only12) return t.version === "12";
+    if (only13) return t.version === "13";
+    return true;
+  });
+
+  for (const target of targets) {
+    await buildTarget(target, { clean });
+  }
+
+  console.log("\nDone.");
   console.log("Next: start the playground and refresh the page.");
   console.log("Tip: use Import to bring in a ZIP if you want a different project skeleton.");
 }

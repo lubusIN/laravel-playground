@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 
 export type RecentProjectItem = {
   id: string;
@@ -17,6 +18,17 @@ export type ProjectDropdownProps = {
   onDeleteProject: () => void;
   onOpenWelcome?: () => void;
   onNewProject?: () => void;
+  onOpenLocalFolder?: () => void;
+  // Local folder sync status & actions
+  isLocalFolder?: boolean;
+  localFolderName?: string;
+  syncStatus?: LocalFolderSyncStatus;
+  isSyncPaused?: boolean;
+  onSyncNow?: () => void;
+  onTogglePauseSync?: () => void;
+  onDisconnectLocalFolder?: () => void;
+  onResolveConflict?: () => void;
+  onRequestPermission?: () => void;
 };
 
 export function ProjectDropdown({
@@ -29,7 +41,17 @@ export function ProjectDropdown({
   onDuplicateProject,
   onDeleteProject,
   onOpenWelcome,
-  onNewProject
+  onNewProject,
+  onOpenLocalFolder,
+  isLocalFolder = false,
+  localFolderName,
+  syncStatus = "idle",
+  isSyncPaused = false,
+  onSyncNow,
+  onTogglePauseSync,
+  onDisconnectLocalFolder,
+  onResolveConflict,
+  onRequestPermission
 }: ProjectDropdownProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -232,6 +254,166 @@ export function ProjectDropdown({
                 </svg>
                 <span>New project</span>
               </button>
+            ) : null}
+
+            {onOpenLocalFolder ? (
+              <button
+                role="menuitem"
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenLocalFolder();
+                }}
+                className="flex w-[calc(100%-8px)] items-center gap-2.5 mx-1 px-2.5 py-1.5 rounded-lg text-left text-[#171717] hover:bg-[#F4F4F5] transition"
+              >
+                <svg
+                  className="h-3.5 w-3.5 text-blue-600 shrink-0"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"
+                  />
+                </svg>
+                <span>Open local folder</span>
+              </button>
+            ) : null}
+
+            {/* Section: Local Folder Sync Controls */}
+            {isLocalFolder ? (
+              <div className="border-t border-[#E5E7EB] my-1 pt-1.5 pb-1">
+                <div className="px-3.5 pb-1 flex items-center justify-between text-[10px] font-semibold text-[#71717A] uppercase tracking-wider">
+                  <span>Local Folder</span>
+                  <span
+                    className={`capitalize font-mono text-[10px] ${
+                      syncStatus === "synced"
+                        ? "text-emerald-600"
+                        : syncStatus === "syncing" || syncStatus === "restoring"
+                          ? "text-blue-600"
+                          : syncStatus === "conflict"
+                            ? "text-amber-600"
+                            : syncStatus === "permission_required" || syncStatus === "error"
+                              ? "text-red-600"
+                              : "text-[#71717A]"
+                    }`}
+                  >
+                    {syncStatus === "permission_required"
+                      ? "Permission needed"
+                      : syncStatus === "error"
+                        ? "Re-sync needed"
+                        : syncStatus === "conflict"
+                          ? "Conflict"
+                          : syncStatus}
+                  </span>
+                </div>
+                <div className="px-3.5 py-1 text-xs text-[#171717] font-medium truncate flex items-center gap-1.5">
+                  <svg className="h-3.5 w-3.5 text-blue-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                    <path d="M2 4.75C2 3.784 2.784 3 3.75 3h4.836c.464 0 .909.184 1.237.513l1.414 1.414a1.75 1.75 0 0 0 1.238.513h4.775c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0 1 17.25 17H3.75A1.75 1.75 0 0 1 2 15.25v-10.5Z" />
+                  </svg>
+                  <span className="truncate">{localFolderName || "Linked Folder"}</span>
+                </div>
+                <div className="space-y-0.5 mt-1">
+                  {(syncStatus === "permission_required" || syncStatus === "error") && onRequestPermission ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onRequestPermission();
+                      }}
+                      className="flex w-[calc(100%-8px)] items-center gap-2 mx-1 px-2.5 py-1.5 rounded-lg text-left text-red-600 hover:bg-red-50 font-medium transition"
+                    >
+                      <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                        <path fillRule="evenodd" d="M10 1a4.5 4.5 0 0 0-4.5 4.5V9H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-.5V5.5A4.5 4.5 0 0 0 10 1Zm3 8V5.5a3 3 0 1 0-6 0V9h6Z" clipRule="evenodd" />
+                      </svg>
+                      <span>{syncStatus === "error" ? "Re-sync Local Folder" : "Grant Folder Permission"}</span>
+                    </button>
+                  ) : null}
+
+                  {syncStatus === "conflict" && onResolveConflict ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onResolveConflict();
+                      }}
+                      className="flex w-[calc(100%-8px)] items-center gap-2 mx-1 px-2.5 py-1.5 rounded-lg text-left text-amber-700 hover:bg-amber-50 font-medium transition"
+                    >
+                      <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                        <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495ZM10 5a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 10 5Zm0 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd" />
+                      </svg>
+                      <span>Resolve Conflict</span>
+                    </button>
+                  ) : null}
+
+                  {onSyncNow ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onSyncNow();
+                      }}
+                      className="flex w-[calc(100%-8px)] items-center gap-2 mx-1 px-2.5 py-1.5 rounded-lg text-left text-[#171717] hover:bg-[#F4F4F5] transition"
+                    >
+                      <svg className="h-3.5 w-3.5 text-[#71717A] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                      </svg>
+                      <span>Sync Now</span>
+                    </button>
+                  ) : null}
+
+                  {onTogglePauseSync ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onTogglePauseSync();
+                      }}
+                      className="flex w-[calc(100%-8px)] items-center gap-2 mx-1 px-2.5 py-1.5 rounded-lg text-left text-[#171717] hover:bg-[#F4F4F5] transition"
+                    >
+                      {isSyncPaused ? (
+                        <>
+                          <svg className="h-3.5 w-3.5 text-emerald-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                            <path d="M6.3 2.841A1.5 1.5 0 0 0 4 4.11v11.78a1.5 1.5 0 0 0 2.3 1.269l9.344-5.89a1.5 1.5 0 0 0 0-2.538L6.3 2.84Z" />
+                          </svg>
+                          <span>Resume Sync</span>
+                        </>
+                      ) : (
+                        <>
+                          <svg className="h-3.5 w-3.5 text-amber-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                            <path d="M5.75 3a.75.75 0 0 0-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75V3.75A.75.75 0 0 0 7.25 3h-1.5ZM12.75 3a.75.75 0 0 0-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 0 0 .75-.75V3.75a.75.75 0 0 0-.75-.75h-1.5Z" />
+                          </svg>
+                          <span>Pause Sync</span>
+                        </>
+                      )}
+                    </button>
+                  ) : null}
+
+                  {onDisconnectLocalFolder ? (
+                    <button
+                      role="menuitem"
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onDisconnectLocalFolder();
+                      }}
+                      className="flex w-[calc(100%-8px)] items-center gap-2 mx-1 px-2.5 py-1.5 rounded-lg text-left text-[#71717A] hover:text-[#F52B26] hover:bg-red-50/50 transition"
+                    >
+                      <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
+                      </svg>
+                      <span>Disconnect Folder</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             ) : null}
 
             <button

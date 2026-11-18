@@ -2,9 +2,29 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ArtisanResult, PlaygroundApi, TerminalPromptEvent } from "../../php/client";
 import { onTerminalPrompt, onComposerOutput } from "../../php/client";
 import { fetchArtisanPageCommands, type ArtisanPageCommand } from "../artisanPage";
-import { nodeRuntime, ProjectSyncService, inspectRollupStage, verifyRollupInstallation } from "../../node";
+import {
+  nodeRuntime,
+  ProjectSyncService,
+  inspectRollupStage,
+  verifyRollupInstallation,
+  ensureTailwindOxideShim,
+  ensureLightningCssCompatibility,
+  ensureViteCompatibilityShim,
+} from "../../node";
 import { parsePhpCliArgs } from "../../php/phpCliParser";
+import {
+  parseTestCliArgs,
+  isTestCommand,
+  formatTestMetrics,
+  getTestOutcomeTitle,
+  type TestExecutionResult
+} from "../../php/testRunner";
 import { ModalTitle } from "./ModalTitle";
+import { ArtisanCommandExplorer } from "./ArtisanCommandExplorer";
+import { TerminalTestResults } from "./TerminalTestResults";
+import { invalidateCommandCache } from "../artisanExplorer/artisanDiscoveryService";
+import { getActiveProjectId } from "../projects/projectService";
+import { fileChangeNotifier } from "../preview/autoRefreshService";
 
 export type Suggestion = {
   value: string;
@@ -228,14 +248,38 @@ function getRawSuggestions(
     return [];
   }
 
-  // Handle generic `php` command suggestions
+  // 5. Handle test runner suggestions (pest / phpunit / vendor/bin)
+  if (lower.startsWith("pes") || lower.startsWith("vendor/bin/pest") || lower.startsWith("./vendor/bin/pest")) {
+    const pestCmds: Suggestion[] = [
+      { display: "pest", value: "pest", hint: "Run Pest test suite" },
+      { display: "pest --filter", value: "pest --filter=", hint: "Run tests matching filter" },
+      { display: "pest tests/Unit", value: "pest tests/Unit", hint: "Run Unit test suite" },
+      { display: "pest tests/Feature", value: "pest tests/Feature", hint: "Run Feature test suite" },
+      { display: "pest --bail", value: "pest --bail", hint: "Stop execution on first failure" }
+    ];
+    return pestCmds.filter((c) => c.value.toLowerCase().startsWith(lower) || c.value.toLowerCase().includes(lower)).slice(0, 5);
+  }
+
+  if (lower.startsWith("phpun") || lower.startsWith("phpunit") || lower.startsWith("vendor/bin/phpunit") || lower.startsWith("./vendor/bin/phpunit")) {
+    const phpunitCmds: Suggestion[] = [
+      { display: "phpunit", value: "phpunit", hint: "Run PHPUnit test suite" },
+      { display: "phpunit --filter", value: "phpunit --filter=", hint: "Run tests matching filter" },
+      { display: "phpunit --testsuite=Unit", value: "phpunit --testsuite=Unit", hint: "Run Unit test suite" },
+      { display: "phpunit --testsuite=Feature", value: "phpunit --testsuite=Feature", hint: "Run Feature test suite" },
+      { display: "phpunit --stop-on-failure", value: "phpunit --stop-on-failure", hint: "Stop execution on first failure" }
+    ];
+    return phpunitCmds.filter((c) => c.value.toLowerCase().startsWith(lower) || c.value.toLowerCase().includes(lower)).slice(0, 5);
+  }
+
+  // 6. Handle generic `php` command suggestions
   if (lower.startsWith("php")) {
     const phpCmds: Suggestion[] = [
       { display: "php -v", value: "php -v", hint: "Show PHP version" },
       { display: "php artisan", value: "php artisan ", hint: "Run Laravel Artisan command" },
+      { display: "php -r", value: 'php -r "echo \'Hello\';"', hint: "Run PHP code snippet" },
+      { display: "php artisan test", value: "php artisan test", hint: "Run test suite with Pest / PHPUnit" },
       { display: "php -d memory_limit=512M artisan", value: "php -d memory_limit=512M artisan ", hint: "Run Artisan with 512M memory limit" },
       { display: "php --memory-limit", value: "php --memory-limit", hint: "Show or set playground PHP memory limit" },
-      { display: "php -r", value: 'php -r "echo \'Hello\';"', hint: "Run PHP code snippet" },
       { display: "php -m", value: "php -m", hint: "Show loaded PHP extensions" },
       { display: "php --info", value: "php --info", hint: "Show PHP configuration" },
       { display: "php --ini", value: "php --ini", hint: "Show PHP INI file configuration" }
@@ -298,14 +342,36 @@ export function Terminal({
   onAfterRun,
   onClose,
   hideHeader = false,
-  initialCommand
+  initialCommand,
+  projectId,
+  onOpenFile
 }: {
   api: PlaygroundApi;
   onAfterRun: () => void;
   onClose?: () => void;
   hideHeader?: boolean;
   initialCommand?: string;
+  projectId?: string;
+  onOpenFile?: (filePath: string, line?: number) => void;
 }) {
+  const [showExplorer, setShowExplorer] = useState(false);
+  const [lastTestResult, setLastTestResult] = useState<TestExecutionResult | null>(null);
+  const [activeView, setActiveView] = useState<"terminal" | "test-results">("terminal");
+  const activeViewRef = useRef<"terminal" | "test-results">(activeView);
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  // Isolate test results per project
+  useEffect(() => {
+    setLastTestResult(null);
+    setActiveView("terminal");
+    lastTestCommandRef.current = null;
+  }, [projectId]);
+
+  const [isTesting, setIsTesting] = useState(false);
+  const lastTestCommandRef = useRef<{ tokens: string[]; rawCommandLine: string } | null>(null);
+
   const [lines, setLines] = useState<string[]>(["Ready. Enter a command below."]);
   const [input, setInput] = useState(initialCommand ?? "");
   const [busy, setBusy] = useState(false);
@@ -500,6 +566,13 @@ export function Terminal({
       } catch {
         // ignore
       }
+      fileChangeNotifier.notify({
+        projectId: projectId || getActiveProjectId() || "default",
+        path: "/workspace",
+        operation: "update",
+        source: "terminal",
+        timestamp: Date.now()
+      });
       onAfterRun();
     } catch (e) {
       setLines((prev) => [...prev, `[error] ${String(e)}`]);
@@ -559,11 +632,93 @@ export function Terminal({
           // ignore
         }
       }
+      fileChangeNotifier.notify({
+        projectId: projectId || getActiveProjectId() || "default",
+        path: "/workspace",
+        operation: "update",
+        source: "terminal",
+        timestamp: Date.now()
+      });
       onAfterRun();
     } catch (e) {
       setLines((prev) => [...prev, `[error] ${String(e)}`]);
     } finally {
       setBusy(false);
+      setTimeout(() => inputRef.current?.focus(), 10);
+    }
+  }
+
+  async function runTestCmd(tokens: string[], rawCommandLine: string) {
+    setBusy(true);
+    setIsTesting(true);
+    lastTestCommandRef.current = { tokens, rawCommandLine };
+    setActivePrompt(null);
+    userScrolledUpRef.current = false;
+    shownStdoutLengthRef.current = 0;
+    try {
+      setLines((prev) => [...prev, `$ ${rawCommandLine}`, "Running tests..."]);
+
+      let testRes: TestExecutionResult;
+
+      if (typeof (api as any).runTests === "function") {
+        const opts = parseTestCliArgs(tokens);
+        testRes = await (api as any).runTests(opts);
+      } else if (typeof api.runPhp === "function") {
+        const res = await api.runPhp(tokens);
+        testRes = {
+          exitCode: res.exitCode,
+          framework: "unknown",
+          summary: {
+            tests: 0,
+            assertions: 0,
+            passed: 0,
+            failed: 0,
+            errors: res.exitCode === 0 ? 0 : 1,
+            risky: 0,
+            skipped: 0,
+            duration: 0
+          },
+          cases: [],
+          stdout: res.stdout,
+          stderr: res.stderr,
+          isolatedDbUsed: false,
+          durationMs: 0
+        };
+      } else {
+        throw new Error("Test runner is unavailable in this environment.");
+      }
+
+      setLastTestResult(testRes);
+
+      const title = getTestOutcomeTitle(testRes);
+      const metrics = formatTestMetrics(testRes.summary, testRes.durationMs);
+
+      setLines((prev) => {
+        const cleaned = prev[prev.length - 1] === "Running tests..." ? prev.slice(0, -1) : prev;
+        const newLines: string[] = [title, metrics, "View Results", `Process exited with code ${testRes.exitCode}`];
+        return [...cleaned, ...newLines];
+      });
+
+      // Auto-open structured results if user is currently viewing the terminal and tests ran
+      if (activeViewRef.current === "terminal" && testRes.cases && testRes.cases.length > 0) {
+        setActiveView("test-results");
+      }
+    } catch (e: any) {
+      const errMsg = e?.message || String(e);
+      const cleanedErr = errMsg.replace(/^Error:\s*PHP\.run\(\)\s*failed\s*with\s*exit\s*code\s*\d+\s*/i, "");
+      setLines((prev) => {
+        const cleaned = prev[prev.length - 1] === "Running tests..." ? prev.slice(0, -1) : prev;
+        return [
+          ...cleaned,
+          "Test execution failed",
+          `[error] ${cleanedErr || errMsg}`,
+          "Process exited with code 1"
+        ];
+      });
+    } finally {
+      setBusy(false);
+      setIsTesting(false);
+      setActivePrompt(null);
       setTimeout(() => inputRef.current?.focus(), 10);
     }
   }
@@ -606,6 +761,22 @@ export function Terminal({
         setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
 
         if (result.exitCode === 0) {
+          invalidateCommandCache(projectId);
+          const effectiveProjectId = projectId || getActiveProjectId() || "default";
+          if (api.saveProjectDependencies) {
+            await api.saveProjectDependencies(effectiveProjectId).catch(() => {});
+          }
+          if (api.saveSnapshot) {
+            const snapName = `proj-snap-${effectiveProjectId}`;
+            await api.saveSnapshot(snapName, { includeVendor: true }).catch(() => {});
+          }
+          fileChangeNotifier.notify({
+            projectId: effectiveProjectId,
+            path: "/workspace",
+            operation: "update",
+            source: "terminal",
+            timestamp: Date.now()
+          });
           onAfterRun();
         }
       } finally {
@@ -677,6 +848,9 @@ export function Terminal({
         await inspectRollupStage(4, "After syncing workspace files into Vivari for next command", fs);
         // Stage 5: Immediately before executing npm run build
         await inspectRollupStage(5, "Immediately before executing npm run build", fs);
+        await ensureTailwindOxideShim(fs).catch(() => {});
+        await ensureLightningCssCompatibility(fs).catch(() => {});
+        await ensureViteCompatibilityShim(fs).catch(() => {});
       } else if (isInstall) {
         // Stage 1: Before npm install
         await inspectRollupStage(1, "Before npm install", fs);
@@ -684,7 +858,11 @@ export function Terminal({
 
       const result = await nodeRuntime.spawn(cmd, args, {
         cwd: "/project",
-        env: isInstall ? { npm_config_prefer_offline: "false" } : undefined,
+        env: isInstall
+          ? { npm_config_prefer_offline: "false" }
+          : isBuild
+          ? { NAPI_RS_FORCE_WASI: "true" }
+          : undefined,
         onOutput: handleChunk
       });
 
@@ -700,6 +878,9 @@ export function Terminal({
         await inspectRollupStage(2, "Immediately after npm finishes (before sync)", fs);
 
         if (result.exitCode === 0) {
+          await ensureTailwindOxideShim(fs).catch(() => {});
+          await ensureLightningCssCompatibility(fs).catch(() => {});
+          await ensureViteCompatibilityShim(fs).catch(() => {});
           const rollupCheck = await verifyRollupInstallation(nodeRuntime, fs);
           if (!rollupCheck.valid) {
             setLines((prev) => [...prev, `[error] ${rollupCheck.error}`]);
@@ -802,6 +983,8 @@ export function Terminal({
     // 1. Built-in shell commands
     if (raw === "clear") {
       setLines(["Ready. Enter a command below."]);
+      setLastTestResult(null);
+      setActiveView("terminal");
       return;
     }
     if (raw === "help") {
@@ -812,6 +995,7 @@ export function Terminal({
         "  composer <command> [args...] (e.g. `composer install`, `composer require <pkg>`)",
         "  php -v / php -r \"<code>\" / php -m",
         "  php artisan <command> [args...]",
+        "  php artisan test / pest / phpunit [options...]",
         "  artisan <command> [args...]",
         "  node <args...> (e.g. `node --version`, `node -e \"...\"`)",
         "  npm <args...> (e.g. `npm install`, `npm run build`, `npm ls vite`)",
@@ -826,6 +1010,12 @@ export function Terminal({
     const tokens = tokenize(raw);
     if (!tokens.length) return;
     const head = tokens[0];
+
+    // 2. Direct test runner execution (pest, phpunit, php artisan test, artisan test)
+    if (isTestCommand(head, tokens.slice(1))) {
+      await runTestCmd(tokens, raw);
+      return;
+    }
 
     // 2. Composer CLI -> PHP-WASM
     if (head === "composer") {
@@ -863,7 +1053,7 @@ export function Terminal({
       return;
     }
 
-    // 7. Unsupported command handling
+    // 8. Unsupported command handling
     setLines((prev) => [
       ...prev,
       `$ ${raw}`,
@@ -989,12 +1179,36 @@ export function Terminal({
   }
 
   function renderOutputLine(line: string, index: number) {
+    if (line === "View Results") {
+      return (
+        <div key={index} className="my-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveView("test-results")}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold bg-[#171717] text-white hover:bg-[#262626] transition cursor-pointer shadow-xs"
+            title="Open structured test results"
+          >
+            <svg className="w-3.5 h-3.5 text-current" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            <span>View Results</span>
+          </button>
+        </div>
+      );
+    }
+
     let colorClass = "text-[#171717]";
 
     if (line.startsWith("$ ")) {
       colorClass = "text-[#171717] font-semibold mt-2.5 first:mt-0";
     } else if (line.startsWith("> ")) {
       colorClass = "text-[#171717] font-medium";
+    } else if (line === "Tests completed with failures" || line === "Test execution failed") {
+      colorClass = "text-[#DC2626] font-semibold mt-1";
+    } else if (line === "All tests passed") {
+      colorClass = "text-[#15803D] font-semibold mt-1";
+    } else if (line === "Running tests...") {
+      colorClass = "text-[#6B6B6B] animate-pulse my-1";
     } else if (line.startsWith("[error]") || line.startsWith("Command not supported:")) {
       colorClass = "text-[#DC2626] font-medium";
     } else if (line.startsWith("[node]")) {
@@ -1016,28 +1230,106 @@ export function Terminal({
     );
   }
 
+  if (showExplorer) {
+    return (
+      <ArtisanCommandExplorer
+        api={api}
+        projectId={projectId}
+        onClose={() => {
+          setShowExplorer(false);
+          setTimeout(() => inputRef.current?.focus(), 10);
+        }}
+        onRunCommand={(cmdLine) => {
+          setShowExplorer(false);
+          executeCommand(cmdLine).catch((err) =>
+            setLines((prev) => [...prev, `[error] ${String(err)}`])
+          );
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full flex-col bg-white text-[#171717] font-sans">
-      {/* 1. Header: ModalTitle on left, Clear + Close on right */}
+      {/* 1. Header: ModalTitle on left, Browse Commands + Clear + Close on right */}
       {!hideHeader ? (
-        <div className="px-5 py-3.5 flex items-center justify-between border-b border-[#E5E5E5] bg-white shrink-0 font-sans">
-          <ModalTitle>Terminal</ModalTitle>
+        <div className="px-5 py-3.5 flex items-center justify-between border-b border-[#E5E5E5] bg-white shrink-0 font-sans gap-3">
+          <div className="flex items-center gap-3">
+            <ModalTitle>Terminal</ModalTitle>
+
+            {/* View Mode Toggle: Results vs Terminal */}
+            {lastTestResult && (
+              <div className="flex items-center bg-[#F5F5F5] p-0.5 rounded-lg border border-[#E5E5E5] text-xs">
+                <button
+                  type="button"
+                  onClick={() => setActiveView("test-results")}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                    activeView === "test-results"
+                      ? "bg-white text-[#171717] shadow-xs font-semibold"
+                      : "text-[#6B6B6B] hover:text-[#171717]"
+                  }`}
+                  title="View structured test results"
+                >
+                  <svg className="w-3.5 h-3.5 text-current" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  <span>Results</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveView("terminal");
+                    setTimeout(() => inputRef.current?.focus(), 10);
+                  }}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                    activeView === "terminal"
+                      ? "bg-white text-[#171717] shadow-xs font-semibold"
+                      : "text-[#6B6B6B] hover:text-[#171717]"
+                  }`}
+                  title="View raw terminal console"
+                >
+                  <svg className="w-3.5 h-3.5 text-current" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                  </svg>
+                  <span>Terminal</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <div className="flex items-center gap-2">
-            {/* Clear Output Button */}
-            <button
-              type="button"
-              className="rounded-lg border border-[#E5E5E5] bg-white px-2.5 py-1 text-xs font-medium text-[#6B6B6B] hover:text-[#171717] hover:bg-[#F5F5F5] transition cursor-pointer"
-              onClick={() => {
-                setLines(["Ready. Enter a command below."]);
-                setTimeout(() => inputRef.current?.focus(), 10);
-              }}
-              title="Clear terminal output"
-            >
-              Clear
-            </button>
+            {/* Context-aware actions: Browse Commands & Clear only in Terminal view */}
+            {activeView === "terminal" && (
+              <>
+                <button
+                  type="button"
+                  className="rounded-lg border border-[#E5E5E5] bg-white px-2.5 py-1 text-xs font-medium text-[#6B6B6B] hover:text-[#171717] hover:bg-[#F5F5F5] transition cursor-pointer flex items-center gap-1.5"
+                  onClick={() => setShowExplorer(true)}
+                  title="Browse Artisan commands"
+                >
+                  <svg className="w-3.5 h-3.5 text-[#6B6B6B]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h7" />
+                  </svg>
+                  <span>Browse Commands</span>
+                </button>
 
-            {/* Close Modal Button */}
+                <button
+                  type="button"
+                  className="rounded-lg border border-[#E5E5E5] bg-white px-2.5 py-1 text-xs font-medium text-[#6B6B6B] hover:text-[#171717] hover:bg-[#F5F5F5] transition cursor-pointer"
+                  onClick={() => {
+                    setLines(["Ready. Enter a command below."]);
+                    setLastTestResult(null);
+                    setActiveView("terminal");
+                    setTimeout(() => inputRef.current?.focus(), 10);
+                  }}
+                  title="Clear terminal output"
+                >
+                  Clear
+                </button>
+              </>
+            )}
+
+            {/* Close Modal Action */}
             {onClose ? (
               <button
                 type="button"
@@ -1055,32 +1347,31 @@ export function Terminal({
         </div>
       ) : null}
 
-      {/* 2. Examples Chips Row: Small, lightweight inline chips above the console */}
-      <div className="px-5 py-2 flex items-center gap-2 border-b border-[#E5E5E5] bg-white shrink-0 overflow-x-auto no-scrollbar font-sans">
-        <span className="text-[11px] font-medium text-[#8C95A6] select-none shrink-0">Examples:</span>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {EXAMPLE_COMMANDS.map((ex) => (
-            <button
-              key={ex.label}
-              type="button"
-              className="inline-flex shrink-0 items-center rounded-lg border border-[#E5E5E5] bg-[#F8F9FA] px-2 py-0.5 font-mono text-[11px] text-[#6B6B6B] hover:border-[#D4D4D4] hover:bg-white hover:text-[#171717] transition cursor-pointer"
-              onClick={() => {
-                setInput(ex.cmd);
-                setTimeout(() => inputRef.current?.focus(), 10);
-              }}
-              title={`Insert "${ex.cmd}" into prompt`}
-            >
-              {ex.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 3. One Continuous Terminal Console Surface (bg-[#F8F9FA]) */}
-      <div
-        className="flex-1 min-h-0 flex flex-col bg-[#F8F9FA] font-mono text-[13px] leading-[20px] text-[#171717] cursor-text select-text relative"
-        onClick={() => inputRef.current?.focus()}
-      >
+      {/* 2. Main Surface: Structured Results or Terminal Console Surface */}
+      {activeView === "test-results" && lastTestResult ? (
+        <TerminalTestResults
+          result={lastTestResult}
+          isRunning={isTesting}
+          onRerun={() => {
+            if (lastTestCommandRef.current) {
+              runTestCmd(
+                lastTestCommandRef.current.tokens,
+                lastTestCommandRef.current.rawCommandLine
+              ).catch((e) => setLines((prev) => [...prev, `[error] ${String(e)}`]));
+            } else {
+              executeCommand("php artisan test").catch((e) =>
+                setLines((prev) => [...prev, `[error] ${String(e)}`])
+              );
+            }
+          }}
+          onOpenFile={onOpenFile}
+        />
+      ) : (
+        /* One Continuous Terminal Console Surface (bg-[#F8F9FA]) */
+        <div
+          className="flex-1 min-h-0 flex flex-col bg-[#F8F9FA] font-mono text-[13px] leading-[20px] text-[#171717] cursor-text select-text relative"
+          onClick={() => inputRef.current?.focus()}
+        >
         {/* Scrollable output area */}
         <div
           ref={outputRef}
@@ -1201,27 +1492,30 @@ export function Terminal({
           </div>
         </div>
       </div>
+      )}
 
-      {/* 4. Footer: Short keyboard hints on left, running/ready state on right */}
-      <div className="px-5 py-2 flex items-center justify-between text-[11px] text-[#8C95A6] font-sans border-t border-[#E5E5E5] bg-white shrink-0 select-none">
-        {activePrompt ? (
-          <span className="text-amber-700 font-medium">
-            Waiting for input · Enter to submit · Esc to cancel
+      {/* 4. Footer: Terminal keyboard hints and ready state (visible only in Terminal view) */}
+      {activeView === "terminal" && (
+        <div className="px-5 py-2 flex items-center justify-between text-[11px] text-[#8C95A6] font-sans border-t border-[#E5E5E5] bg-white shrink-0 select-none">
+          {activePrompt ? (
+            <span className="text-amber-700 font-medium">
+              Waiting for input · Enter to submit · Esc to cancel
+            </span>
+          ) : (
+            <span>
+              Enter to run · ↑↓ history · Tab autocomplete
+            </span>
+          )}
+          <span className="flex items-center gap-1.5 text-[#6B6B6B]">
+            <span
+              className={`inline-block w-1.5 h-1.5 rounded-full ${
+                busy ? "bg-amber-500 animate-pulse" : "bg-emerald-500"
+              }`}
+            />
+            <span>{busy ? "Running…" : "Ready"}</span>
           </span>
-        ) : (
-          <span>
-            Enter to run · ↑↓ history · Tab autocomplete
-          </span>
-        )}
-        <span className="flex items-center gap-1.5 text-[#6B6B6B]">
-          <span
-            className={`inline-block w-1.5 h-1.5 rounded-full ${
-              busy ? "bg-amber-500 animate-pulse" : "bg-emerald-500"
-            }`}
-          />
-          <span>{busy ? "Running…" : "Ready"}</span>
-        </span>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

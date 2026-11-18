@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
+import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
+import { formatElapsedTime } from "../composer/composer-output-parser";
 
 export type HeaderProps = {
   projectName: string;
@@ -16,6 +18,17 @@ export type HeaderProps = {
   onDeleteProject: () => void;
   onOpenWelcome?: () => void;
   onNewProject?: () => void;
+  onOpenLocalFolder?: () => void;
+  // Local folder sync status & actions
+  isLocalFolder?: boolean;
+  localFolderName?: string;
+  syncStatus?: LocalFolderSyncStatus;
+  isSyncPaused?: boolean;
+  onSyncNow?: () => void;
+  onTogglePauseSync?: () => void;
+  onDisconnectLocalFolder?: () => void;
+  onResolveConflict?: () => void;
+  onRequestPermission?: () => void;
   // Workspace / project actions (optional/overflow)
   onReset?: () => void;
   onOpenImport?: () => void;
@@ -46,6 +59,9 @@ export type HeaderProps = {
   onOpenTerminal?: () => void;
   onOpenDatabase?: () => void;
   onOpenLogs?: () => void;
+  // Composer operation persistent indicator
+  activeComposerOp?: import("../composer/composer-output-parser").ComposerOperationState | null;
+  composerDialogOpen?: boolean;
 };
 
 export function Header({
@@ -62,6 +78,16 @@ export function Header({
   onDeleteProject,
   onOpenWelcome,
   onNewProject,
+  onOpenLocalFolder,
+  isLocalFolder = false,
+  localFolderName,
+  syncStatus = "idle",
+  isSyncPaused = false,
+  onSyncNow,
+  onTogglePauseSync,
+  onDisconnectLocalFolder,
+  onResolveConflict,
+  onRequestPermission,
   onReset,
   onOpenImport,
   onOpenExport,
@@ -85,10 +111,20 @@ export function Header({
   onOpenPackages,
   onOpenTerminal,
   onOpenDatabase,
-  onOpenLogs
+  onOpenLogs,
+  activeComposerOp,
+  composerDialogOpen = false,
 }: HeaderProps) {
+  const [composerNow, setComposerNow] = useState(Date.now());
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Live timer tick for composer operation
+  useEffect(() => {
+    if (!activeComposerOp || activeComposerOp.status !== "running") return;
+    const interval = window.setInterval(() => setComposerNow(Date.now()), 500);
+    return () => window.clearInterval(interval);
+  }, [activeComposerOp?.status]);
 
   // Close overflow menu on outside click or Escape, and support Arrow navigation
   useEffect(() => {
@@ -166,7 +202,87 @@ export function Header({
           onDeleteProject={onDeleteProject}
           onOpenWelcome={onOpenWelcome}
           onNewProject={onNewProject}
+          onOpenLocalFolder={onOpenLocalFolder}
+          isLocalFolder={isLocalFolder}
+          localFolderName={localFolderName}
+          syncStatus={syncStatus}
+          isSyncPaused={isSyncPaused}
+          onSyncNow={onSyncNow}
+          onTogglePauseSync={onTogglePauseSync}
+          onDisconnectLocalFolder={onDisconnectLocalFolder}
+          onResolveConflict={onResolveConflict}
+          onRequestPermission={onRequestPermission}
         />
+
+        {/* Compact Local Folder Sync Status Pill */}
+        {isLocalFolder ? (
+          <div className="hidden sm:flex items-center">
+            {syncStatus === "synced" ? (
+              <span
+                className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 shadow-2xs"
+                title={`Synced with local folder "${localFolderName}"`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span>Synced</span>
+              </span>
+            ) : syncStatus === "syncing" ? (
+              <span className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-800 shadow-2xs">
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-ping" />
+                <span>Syncing…</span>
+              </span>
+            ) : syncStatus === "restoring" ? (
+              <span className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-800 shadow-2xs">
+                <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-spin" />
+                <span>Restoring…</span>
+              </span>
+            ) : syncStatus === "error" ? (
+              <button
+                type="button"
+                onClick={onRequestPermission}
+                className="flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-100 px-2.5 py-1 text-[11px] font-semibold text-red-900 hover:bg-red-200 transition shadow-2xs"
+                title="Folder sync error. Click to re-sync folder."
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-red-600 animate-pulse" />
+                <span>Re-sync Folder</span>
+              </button>
+            ) : syncStatus === "paused" ? (
+              <button
+                type="button"
+                onClick={onTogglePauseSync}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 transition shadow-2xs"
+                title="Sync paused. Click to resume."
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span>Paused</span>
+              </button>
+            ) : syncStatus === "conflict" ? (
+              <button
+                type="button"
+                onClick={onResolveConflict}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-200 animate-pulse transition shadow-2xs"
+                title="File conflict detected. Click to resolve."
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-600" />
+                <span>Conflict</span>
+              </button>
+            ) : syncStatus === "permission_required" ? (
+              <button
+                type="button"
+                onClick={onRequestPermission}
+                className="flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-100 px-2.5 py-1 text-[11px] font-semibold text-red-900 hover:bg-red-200 transition shadow-2xs"
+                title="Folder permission needed. Click to grant."
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-red-600" />
+                <span>Grant Access</span>
+              </button>
+            ) : (
+              <span className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600">
+                <span className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+                <span>Local Sync</span>
+              </span>
+            )}
+          </div>
+        ) : null}
       </div>
 
       {/* CENTER: Global Search Bar (True centered) */}
@@ -261,6 +377,68 @@ export function Header({
             </span>
           ) : null}
         </button>
+
+        {/* Persistent Composer Operation Indicator (visible when dialog is closed or active) */}
+        {activeComposerOp && !composerDialogOpen ? (
+          <button
+            type="button"
+            data-testid="composer-persistent-indicator"
+            onClick={onOpenPackages}
+            title={
+              activeComposerOp.status === "running"
+                ? `Composer operation in progress: ${activeComposerOp.type} ${activeComposerOp.packageName}. Click to view.`
+                : activeComposerOp.status === "completed"
+                ? `Composer operation completed: ${activeComposerOp.packageName}. Click to view.`
+                : `Composer operation failed: ${activeComposerOp.packageName}. Click to view.`
+            }
+            className={`flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition shadow-2xs ${
+              activeComposerOp.status === "running"
+                ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/80 animate-in fade-in"
+                : activeComposerOp.status === "completed"
+                ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100/80 animate-in fade-in"
+                : "border-red-300 bg-red-50 text-red-800 hover:bg-red-100/80 animate-in fade-in"
+            }`}
+          >
+            {activeComposerOp.status === "running" ? (
+              <svg className="h-3.5 w-3.5 animate-spin text-amber-600 shrink-0" viewBox="0 0 24 24" fill="none">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+              </svg>
+            ) : activeComposerOp.status === "completed" ? (
+              <svg className="h-3.5 w-3.5 text-emerald-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
+              </svg>
+            ) : (
+              <svg className="h-3.5 w-3.5 text-red-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                <path fillRule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clipRule="evenodd" />
+              </svg>
+            )}
+
+            <span className="truncate max-w-[150px] sm:max-w-[220px]">
+              {activeComposerOp.status === "running" ? (
+                <>
+                  {activeComposerOp.type === "remove" ? "Removing" : activeComposerOp.type === "update" ? "Updating" : "Installing"}{" "}
+                  <span className="font-mono">{activeComposerOp.packageName === "*" ? "packages" : activeComposerOp.packageName}…</span>
+                </>
+              ) : activeComposerOp.status === "completed" ? (
+                <>
+                  <span className="font-mono">{activeComposerOp.packageName === "*" ? "Packages" : activeComposerOp.packageName}</span>{" "}
+                  {activeComposerOp.type === "remove" ? "removed" : activeComposerOp.type === "update" ? "updated" : "installed"}
+                </>
+              ) : (
+                <>
+                  <span className="font-mono">{activeComposerOp.packageName}</span> failed
+                </>
+              )}
+            </span>
+
+            {activeComposerOp.status === "running" ? (
+              <span className="font-mono text-[11px] text-amber-700/90 shrink-0">
+                {formatElapsedTime(activeComposerOp.startedAt, composerNow)}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
 
         {/* Build Assets Button (Primary recognized action) */}
         <button

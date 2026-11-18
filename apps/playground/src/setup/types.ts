@@ -1,4 +1,5 @@
 import type { MemoryDiagnostic } from "../php/memoryDiagnostics";
+import type { ProjectPhpCompatibilityResult } from "../php/phpVersionCompatibility";
 
 export type SetupStepStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 
@@ -81,6 +82,9 @@ export interface ProjectAnalysis {
 
   isFilament: boolean;
   needsFilamentAssets: boolean;
+
+  phpCompatibility?: ProjectPhpCompatibilityResult;
+  targetPhpVersion?: "8.3" | "8.4";
 
   summary: string;
   detectedSetupSteps: SetupStepDefinition[];

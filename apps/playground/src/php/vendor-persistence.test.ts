@@ -89,6 +89,32 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(workerContent).toContain("!$app->bound('view')");
       expect(workerContent).toContain("msg.action === \"bootstrap_error\"");
     });
+
+    it("handles metapackages, custom install paths, and preserves phpVersion across settings updates", () => {
+      // Metapackages must be skipped when validating packages on disk
+      expect(workerContent).toContain('if (p.type === "metapackage") continue;');
+      expect(workerContent).toContain('if (inst?.type === "metapackage")');
+
+      // Uses effectiveRuntimeVersion based on activePhpTargetVersion
+      expect(workerContent).toContain("const effectiveRuntimeVersion = cachedRuntimePhpVersion || (activePhpTargetVersion === \"8.4\" ? \"8.4.17\" : \"8.3.30\");");
+
+      // IDB settings updates in setPersistVendor and setMemoryLimit preserve phpVersion
+      expect(workerContent).toContain("phpVersion: activePhpTargetVersion,");
+
+      // Guards against duplicate concurrent restoreDependencies operations
+      expect(workerContent).toContain("let isRestoringDependencies = false;");
+      expect(workerContent).toContain("if (isRestoringDependencies)");
+
+      // Ensures runComposer prevents premature auto-restore
+      expect(workerContent).toContain("await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });");
+
+      // Checks active filesystem first before failing restoration
+      expect(workerContent).toContain("const currentCheck: any = validateDependenciesInstalled();");
+      expect(workerContent).toContain("if (currentCheck.complete) {");
+      expect(workerContent).toContain("if (finalCheck.phpCompatible === false && finalCheck.phpIncompatibility)");
+      expect(workerContent).toContain("if (finalCheck.missingPackages && finalCheck.missingPackages.length > 0)");
+      expect(workerContent).toContain("No local snapshot found with complete dependencies.");
+    });
   });
 
   describe("Dependency Recovery UI & Preview Integration", () => {
@@ -105,6 +131,12 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(appContent).toContain("status.dependenciesComplete === false");
     });
 
+    it("refreshes status on terminal command completion and preview reload to eliminate stale status", () => {
+      // Terminal onReloadPreview re-fetches getStatus to clear stale status after composer install
+      expect(appContent).toContain("const freshStatus = await api.getStatus();");
+      expect(appContent).toContain("setStatus(freshStatus);");
+    });
+
     it("renders PreviewErrorCard without destructive Reset Playground button", () => {
       expect(appContent).toContain("<PreviewErrorCard");
       expect(appContent).not.toContain("Reset Playground");
@@ -113,6 +145,55 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
     it("wires Back to Editor to switch view preserving project state", () => {
       expect(appContent).toContain('onBackToEditor={() => {');
       expect(appContent).toContain('setView("code");');
+    });
+
+    it("passes projectId and onOpenFile to FloatingTerminalCard in App.tsx", () => {
+      expect(appContent).toContain('projectId={activeProjectId || "default"}');
+      expect(appContent).toContain('onOpenFile={(p, l) => openFile(p, l ? { lineNumber: l } : undefined).catch(() => {})}');
+    });
+  });
+
+  describe("Laravel Framework Freshness & Prevention of Stale Snapshot Overwrite", () => {
+    const termPath = path.resolve(__dirname, "../ui/components/Terminal.tsx");
+    const termContent = fs.readFileSync(termPath, "utf-8");
+
+    it("validates installed package major versions against locked versions in validateDependenciesInstalled", () => {
+      expect(workerContent).toContain("const lockedMajor = p.version.replace(/^v/i, \"\").split(\".\")[0];");
+      expect(workerContent).toContain("const installedMajor = inst.version.replace(/^v/i, \"\").split(\".\")[0];");
+      expect(workerContent).toContain("version mismatch: locked");
+    });
+
+    it("verifies Middleware class contains preventRequestForgery when Laravel 13 is expected", () => {
+      expect(workerContent).toContain("isL13Expected");
+      expect(workerContent).toContain("preventRequestForgery");
+      expect(workerContent).toContain("outdated Middleware class missing preventRequestForgery");
+    });
+
+    it("filters out outdated snapshot candidates during restoreDependencies before unpacking vendor", () => {
+      expect(workerContent).toContain('candMajor && lockedLaravelMajor && candMajor !== lockedLaravelMajor');
+      expect(workerContent).toContain('Skipping snapshot candidate');
+      expect(workerContent).toContain('missing preventRequestForgery for Laravel 13');
+    });
+
+    it("synchronizes current named project snapshot on successful composer modification", () => {
+      expect(workerContent).toContain("if (currentProjectSnapshotName)");
+      expect(workerContent).toContain("await saveSnapshot(currentProjectSnapshotName, { includeVendor: true });");
+    });
+
+    it("reattaches PHP bridge and recreates request handler on runtime rotation", () => {
+      expect(workerContent).toContain("requestHandler = createRequestHandler();");
+      expect(workerContent).toContain("registerPhpBridge(php);");
+    });
+
+    it("self-heals stale Middleware class in preview by detecting preventRequestForgery and rotating runtime", () => {
+      expect(workerContent).toContain("function responseIndicatesUndefinedMethodPreventRequestForgery(res: any)");
+      expect(workerContent).toContain('await rotatePhpRuntime("stale-middleware-method");');
+    });
+
+    it("persists named project snapshot with vendor in Terminal after exit code 0", () => {
+      expect(termContent).toContain("const effectiveProjectId = projectId || getActiveProjectId() || \"default\";");
+      expect(termContent).toContain("const snapName = `proj-snap-${effectiveProjectId}`;");
+      expect(termContent).toContain("await api.saveSnapshot(snapName, { includeVendor: true })");
     });
   });
 });

@@ -240,6 +240,22 @@ describe("WelcomeScreen & Create New Project Dialog", () => {
     });
   });
 
+  describe("New Project modal lifecycle and submission resilience", () => {
+    const filePath = path.resolve(__dirname, "WelcomeScreen.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+
+    it("wires isSubmittingNewProject to prevent closing modal prematurely", () => {
+      expect(content).toContain("const [isSubmittingNewProject, setIsSubmittingNewProject] = useState(false);");
+      expect(content).toContain("isSubmitting={isSubmittingNewProject}");
+      expect(content).toContain("if (!isSubmittingNewProject)");
+      expect(content).toContain("await onNewProject(name, env)");
+    });
+
+    it("verifies onNewProject prop supports returning a Promise", () => {
+      expect(content).toContain("onNewProject: (projectName?: string, environment?: ProjectEnvironment) => void | Promise<void>;");
+    });
+  });
+
   describe("All Projects Modal specifications", () => {
     const filePath = path.resolve(__dirname, "WelcomeScreen.tsx");
     const content = fs.readFileSync(filePath, "utf-8");

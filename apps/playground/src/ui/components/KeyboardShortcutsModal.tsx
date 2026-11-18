@@ -56,6 +56,11 @@ export function KeyboardShortcutsModal({ open, onClose }: KeyboardShortcutsModal
           winKeys: ["Ctrl", "Shift", "F"]
         },
         {
+          description: "Search & Replace across project",
+          macKeys: ["⌘", "⇧", "H"],
+          winKeys: ["Ctrl", "Shift", "H"]
+        },
+        {
           description: "Toggle files sidebar",
           macKeys: ["⌘", "B"],
           winKeys: ["Ctrl", "B"]

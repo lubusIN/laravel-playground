@@ -127,6 +127,17 @@ export async function isStaleNativePackage(pkgName: string, fs: any): Promise<bo
       }
       return true;
     }
+
+    if (pkgName === "@tailwindcss/oxide" || pkgName === "oxide") {
+      if (json.name === "@tailwindcss/oxide-wasm32-wasi") {
+        return false;
+      }
+      const hasWasm = await fs.exists(`${modDir}/tailwindcss-oxide.wasm32-wasi.wasm`).catch(() => false);
+      if (hasWasm) {
+        return false;
+      }
+      return true;
+    }
   } catch {
     return true; // Corrupted package.json
   }

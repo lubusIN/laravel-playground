@@ -1,6 +1,7 @@
 import type { PlaygroundApi } from "../php/client";
 import type { NodeRuntimeManager } from "./nodeRuntime";
 import { isStaleNativePackage, inspectRollupStage, verifyRollupInstallation } from "./rollupDiagnostics";
+import { NAPI_WASM_PACKAGE_JSON, NAPI_WASM_INDEX_JS } from "./napiWasmBundle";
 
 export interface SyncFromNodeResult {
   manifestCopied: boolean;
@@ -53,13 +54,14 @@ export const WASM_ALIASES: Record<string, { target: string; tarballBase: string 
   rollup: { target: "@rollup/wasm-node", tarballBase: "wasm-node" },
   esbuild: { target: "esbuild-wasm", tarballBase: "esbuild-wasm" },
   lightningcss: { target: "lightningcss-wasm", tarballBase: "lightningcss-wasm" },
+  "@tailwindcss/oxide": { target: "@tailwindcss/oxide-wasm32-wasi", tarballBase: "oxide-wasm32-wasi" },
 };
 
 export const isNativeBinaryPkg = (name: string): boolean =>
   name.startsWith("@rollup/rollup-") ||
   name.startsWith("@esbuild/") ||
   name.startsWith("@lightningcss/") ||
-  name.startsWith("lightningcss-") ||
+  (name.startsWith("lightningcss-") && !name.endsWith("-wasm")) ||
   (name.startsWith("@tailwindcss/oxide-") && !name.endsWith("-wasm32-wasi"));
 
 /**
@@ -214,6 +216,9 @@ export function preparePackageJsonForVivari(raw: string): string {
     for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
       pkg.overrides[pkgName] = `npm:${alias.target}@*`;
     }
+    if (!pkg.overrides["napi-wasm"]) {
+      pkg.overrides["napi-wasm"] = "^1.1.3";
+    }
     for (const depSection of ["optionalDependencies", "dependencies", "devDependencies"] as const) {
       if (pkg[depSection] && typeof pkg[depSection] === "object") {
         for (const depName of Object.keys(pkg[depSection])) {
@@ -266,6 +271,9 @@ export function cleanPackageJsonFromVivari(raw: string, originalRaw?: string): s
           delete pkg.overrides[pkgName];
         }
       }
+      if (pkg.overrides["napi-wasm"] === "^1.1.3") {
+        delete pkg.overrides["napi-wasm"];
+      }
       if (Object.keys(pkg.overrides).length === 0) {
         delete pkg.overrides;
       }
@@ -290,6 +298,9 @@ export function preparePackageLockForVivari(raw: string): string {
         for (const [pkgName, alias] of Object.entries(WASM_ALIASES)) {
           lock.packages[""].overrides[pkgName] = `npm:${alias.target}@*`;
         }
+        if (!lock.packages[""].overrides["napi-wasm"]) {
+          lock.packages[""].overrides["napi-wasm"] = "^1.1.3";
+        }
         for (const depSection of ["optionalDependencies", "dependencies", "devDependencies"] as const) {
           if (lock.packages[""][depSection] && typeof lock.packages[""][depSection] === "object") {
             for (const depName of Object.keys(lock.packages[""][depSection])) {
@@ -313,17 +324,49 @@ export function preparePackageLockForVivari(raw: string): string {
           }
           delete (pkg as any).integrity;
           delete (pkg as any).optionalDependencies;
+          delete (pkg as any).cpu;
+          delete (pkg as any).os;
         }
+
+        // For wasm targets or alias targets, remove cpu: ["wasm32"] and os restrictions so npm doesn't throw EBADPLATFORM
+        if (
+          pkgName === "@tailwindcss/oxide-wasm32-wasi" ||
+          pkgName === "lightningcss-wasm" ||
+          pkgName === "@rollup/wasm-node" ||
+          pkgName === "esbuild-wasm"
+        ) {
+          delete (pkg as any).cpu;
+          delete (pkg as any).os;
+        }
+
+        // Ensure lightningcss has napi-wasm dependency and bundleDependencies
+        if (pkgName === "lightningcss" || pkgName === "lightningcss-wasm") {
+          (pkg as any).dependencies = {
+            ...((pkg as any).dependencies || {}),
+            "napi-wasm": "^1.1.3",
+          };
+          (pkg as any).bundleDependencies = ["napi-wasm"];
+        }
+
         // Remove platform-specific native binaries that fail on wasm32 / cause unneeded downloads
+        // Make sure NOT to prune lightningcss-wasm or @tailwindcss/oxide-wasm32-wasi!
         if (
           key.includes("node_modules/@rollup/rollup-") ||
           key.includes("node_modules/@esbuild/") ||
           key.includes("node_modules/@lightningcss/") ||
-          key.includes("node_modules/lightningcss-") ||
-          key.includes("node_modules/@tailwindcss/oxide-")
+          (key.includes("node_modules/lightningcss-") && !key.includes("node_modules/lightningcss-wasm")) ||
+          (key.includes("node_modules/@tailwindcss/oxide-") && !key.includes("node_modules/@tailwindcss/oxide-wasm32-wasi"))
         ) {
           delete lock.packages[key];
         }
+      }
+
+      // Ensure node_modules/napi-wasm exists in lock.packages
+      if (!lock.packages["node_modules/napi-wasm"]) {
+        lock.packages["node_modules/napi-wasm"] = {
+          version: "1.1.3",
+          resolved: "https://registry.npmjs.org/napi-wasm/-/napi-wasm-1.1.3.tgz",
+        };
       }
     }
 
@@ -377,6 +420,9 @@ export function cleanPackageLockFromVivari(raw: string): string {
             delete lock.packages[""].overrides[pkgName];
           }
         }
+        if (lock.packages[""].overrides["napi-wasm"] === "^1.1.3") {
+          delete lock.packages[""].overrides["napi-wasm"];
+        }
         if (Object.keys(lock.packages[""].overrides).length === 0) {
           delete lock.packages[""].overrides;
         }
@@ -390,7 +436,8 @@ export function cleanPackageLockFromVivari(raw: string): string {
             delete (pkg as any).name;
           }
           if ((pkg as any).resolved && (pkg as any).resolved.includes(`/${alias.target}/`)) {
-            (pkg as any).resolved = `https://registry.npmjs.org/${pkgName}/-/${pkgName}-${(pkg as any).version}.tgz`;
+            const baseName = pkgName.includes("/") ? pkgName.split("/")[1] : pkgName;
+            (pkg as any).resolved = `https://registry.npmjs.org/${pkgName}/-/${baseName}-${(pkg as any).version}.tgz`;
           }
         }
       }
@@ -404,7 +451,8 @@ export function cleanPackageLockFromVivari(raw: string): string {
             (entry as any).version = String((entry as any).version).replace(`npm:${alias.target}@`, "");
           }
           if ((entry as any).resolved && (entry as any).resolved.includes(`/${alias.target}/`)) {
-            (entry as any).resolved = `https://registry.npmjs.org/${name}/-/${name}-${(entry as any).version}.tgz`;
+            const baseName = name.includes("/") ? name.split("/")[1] : name;
+            (entry as any).resolved = `https://registry.npmjs.org/${name}/-/${baseName}-${(entry as any).version}.tgz`;
           }
         }
       }
@@ -556,6 +604,7 @@ module.exports.default = { Scanner };
 
 export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
   const oxideDir = "/project/node_modules/@tailwindcss/oxide";
+  const wasiDir = "/project/node_modules/@tailwindcss/oxide-wasm32-wasi";
   const oxidePkgPath = `${oxideDir}/package.json`;
   const oxideIndexPath = `${oxideDir}/index.js`;
 
@@ -564,13 +613,35 @@ export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
 
   const hasViteTailwind = await fs.exists("/project/node_modules/@tailwindcss/vite").catch(() => false);
   const hasOxide = await fs.exists(oxideDir).catch(() => false);
+  const hasWasiPkg = await fs.exists(wasiDir).catch(() => false);
 
-  if (hasViteTailwind || hasOxide) {
+  if (hasViteTailwind || hasOxide || hasWasiPkg) {
     if (!hasOxide) {
       await fs.mkdir("/project/node_modules/@tailwindcss", { recursive: true }).catch(() => {});
       await fs.mkdir(oxideDir, { recursive: true }).catch(() => {});
     }
 
+    // Check if official WASI binary exists in oxideDir or wasiDir
+    const hasWasmInOxide = await fs.exists(`${oxideDir}/tailwindcss-oxide.wasm32-wasi.wasm`).catch(() => false);
+    const hasWasmInWasiPkg = await fs.exists(`${wasiDir}/tailwindcss-oxide.wasm32-wasi.wasm`).catch(() => false);
+
+    if (hasWasmInOxide) {
+      // @tailwindcss/oxide is the WASI package directly; route index.js to tailwindcss-oxide.wasi.cjs
+      const indexCjs = `module.exports = require('./tailwindcss-oxide.wasi.cjs');\n`;
+      await fs.writeFile(oxideIndexPath, indexCjs).catch(() => {});
+      console.log("[ProjectSync] Enabled official @tailwindcss/oxide WASI engine");
+      return true;
+    }
+
+    if (hasWasmInWasiPkg) {
+      // Forward @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi
+      const indexCjs = `module.exports = require('@tailwindcss/oxide-wasm32-wasi');\n`;
+      await fs.writeFile(oxideIndexPath, indexCjs).catch(() => {});
+      console.log("[ProjectSync] Forwarded @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi");
+      return true;
+    }
+
+    // WASM binary not yet downloaded/installed; provide pure JS Scanner fallback
     const pkgExists = await fs.exists(oxidePkgPath).catch(() => false);
     if (!pkgExists) {
       await fs.writeFile(
@@ -595,10 +666,76 @@ export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
     }
 
     await fs.writeFile(oxideIndexPath, TAILWIND_OXIDE_JS_SCANNER);
-    console.log("[ProjectSync] Injected @tailwindcss/oxide WebAssembly/JS Scanner fallback");
+    console.log("[ProjectSync] Injected @tailwindcss/oxide JS Scanner fallback");
     return true;
   }
   return false;
+}
+
+/**
+ * Ensure Lightning CSS WASM and napi-wasm compatibility in Vivari node runtime.
+ */
+export async function ensureLightningCssCompatibility(fs: any): Promise<boolean> {
+  const nodeModulesExists = await fs.exists("/project/node_modules").catch(() => false);
+  if (!nodeModulesExists) return false;
+
+  const hasLightning = await fs.exists("/project/node_modules/lightningcss").catch(() => false);
+  const hasLightningWasm = await fs.exists("/project/node_modules/lightningcss-wasm").catch(() => false);
+  const hasVite = await fs.exists("/project/node_modules/vite").catch(() => false);
+  const hasTailwind =
+    (await fs.exists("/project/node_modules/tailwindcss").catch(() => false)) ||
+    (await fs.exists("/project/node_modules/@tailwindcss/vite").catch(() => false));
+
+  if (!hasLightning && !hasLightningWasm && !hasVite && !hasTailwind) {
+    return false;
+  }
+
+  // 1. Ensure /project/node_modules/napi-wasm exists with valid CJS + ESM exports
+  const napiDir = "/project/node_modules/napi-wasm";
+  await fs.mkdir(napiDir, { recursive: true }).catch(() => {});
+  await fs.writeFile(`${napiDir}/package.json`, NAPI_WASM_PACKAGE_JSON).catch(() => {});
+  await fs.writeFile(`${napiDir}/index.js`, NAPI_WASM_INDEX_JS).catch(() => {});
+  await fs.writeFile(
+    `${napiDir}/index.mjs`,
+    `import cjs from './index.js';\nexport const { Environment, napi } = cjs;\nexport default cjs;\n`
+  ).catch(() => {});
+
+  // 2. Ensure nested napi-wasm under lightningcss and lightningcss-wasm for resilient resolution
+  if (hasLightning) {
+    const nestedDir = "/project/node_modules/lightningcss/node_modules/napi-wasm";
+    await fs.mkdir(nestedDir, { recursive: true }).catch(() => {});
+    await fs.writeFile(`${nestedDir}/package.json`, NAPI_WASM_PACKAGE_JSON).catch(() => {});
+    await fs.writeFile(`${nestedDir}/index.js`, NAPI_WASM_INDEX_JS).catch(() => {});
+  }
+
+  if (hasLightningWasm) {
+    const nestedWasmDir = "/project/node_modules/lightningcss-wasm/node_modules/napi-wasm";
+    await fs.mkdir(nestedWasmDir, { recursive: true }).catch(() => {});
+    await fs.writeFile(`${nestedWasmDir}/package.json`, NAPI_WASM_PACKAGE_JSON).catch(() => {});
+    await fs.writeFile(`${nestedWasmDir}/index.js`, NAPI_WASM_INDEX_JS).catch(() => {});
+  }
+
+  // 3. If lightningcss exists without WASM binary but lightningcss-wasm is present, forward it
+  if (hasLightning && hasLightningWasm) {
+    const hasWasm = await fs.exists("/project/node_modules/lightningcss/lightningcss_node.wasm").catch(() => false);
+    if (!hasWasm) {
+      try {
+        const pkgPath = "/project/node_modules/lightningcss/package.json";
+        const pkgRaw = await fs.readFile(pkgPath, "utf8").catch(() => null);
+        if (pkgRaw) {
+          const pkg = JSON.parse(pkgRaw);
+          await fs.writeFile("/project/node_modules/lightningcss/index.js", `module.exports = require('lightningcss-wasm');\n`);
+          pkg.main = "index.js";
+          await fs.writeFile(pkgPath, JSON.stringify(pkg, null, 2));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  console.log("[ProjectSync] Ensured Lightning CSS and napi-wasm compatibility");
+  return true;
 }
 
 /**
@@ -743,6 +880,20 @@ export class ProjectSyncService {
       } catch {
         // File does not exist in project; ignore
       }
+    }
+
+    // Ensure /project/.npmrc configures force = true so npm accepts wasm32 cpu architecture packages without EBADPLATFORM
+    try {
+      let npmrc = "";
+      if (await fs.exists("/project/.npmrc").catch(() => false)) {
+        npmrc = await fs.readFile("/project/.npmrc", "utf8").catch(() => "");
+      }
+      if (!npmrc.includes("force = true") && !npmrc.includes("force=true")) {
+        npmrc += (npmrc && !npmrc.endsWith("\n") ? "\n" : "") + "force = true\nprefer-offline = false\n";
+        await fs.writeFile("/project/.npmrc", npmrc);
+      }
+    } catch {
+      // ignore
     }
 
     // 2. Discover all project files
@@ -935,8 +1086,9 @@ export class ProjectSyncService {
       }
     }
 
-    // Ensure @tailwindcss/oxide has WebAssembly/JS Scanner fallback and Vite exports createIdResolver
+    // Ensure @tailwindcss/oxide, lightningcss, and Vite have compatibility shims
     await ensureTailwindOxideShim(fs).catch(() => {});
+    await ensureLightningCssCompatibility(fs).catch(() => {});
     await ensureViteCompatibilityShim(fs).catch(() => {});
   }
 
@@ -1205,6 +1357,10 @@ export class ProjectSyncService {
           };
         }
 
+        await ensureTailwindOxideShim(fs).catch(() => {});
+        await ensureLightningCssCompatibility(fs).catch(() => {});
+        await ensureViteCompatibilityShim(fs).catch(() => {});
+
         // Stage 3: After syncing Vivari files back to workspace
         await inspectRollupStage(3, "After syncing Vivari files back to workspace", fs);
       }
@@ -1212,12 +1368,14 @@ export class ProjectSyncService {
       // Stage 5: Immediately before executing npm run build
       await inspectRollupStage(5, "Immediately before executing npm run build", fs);
       await ensureTailwindOxideShim(fs).catch(() => {});
+      await ensureLightningCssCompatibility(fs).catch(() => {});
       await ensureViteCompatibilityShim(fs).catch(() => {});
 
       // 4. Run real npm run build
       appendOutput("[build] Executing npm run build...\n");
       const buildResult = await this.nodeRuntime.spawn("npm", ["run", "build"], {
         cwd: "/project",
+        env: { NAPI_RS_FORCE_WASI: "true" },
         onOutput: appendOutput,
       });
 

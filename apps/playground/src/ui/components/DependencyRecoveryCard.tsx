@@ -8,6 +8,7 @@ export interface DependencyRecoveryCardProps {
   hasLocalSnapshot?: boolean;
   onRestoreDependencies?: () => Promise<{ ok: boolean; error?: string }>;
   onInstallDependencies?: () => void;
+  onSwitchPhpVersion?: (version: "8.3" | "8.4") => void | Promise<void>;
   onBackToEditor?: () => void;
 }
 
@@ -18,12 +19,26 @@ export function DependencyRecoveryCard({
   hasLocalSnapshot = false,
   onRestoreDependencies,
   onInstallDependencies,
+  onSwitchPhpVersion,
   onBackToEditor
 }: DependencyRecoveryCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
+
+  const handleSwitchPhp = async (version: "8.3" | "8.4") => {
+    if (isRecovering || !onSwitchPhpVersion) return;
+    setIsRecovering(true);
+    setRecoveryError(null);
+    try {
+      await onSwitchPhpVersion(version);
+    } catch (err) {
+      setRecoveryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRecovering(false);
+    }
+  };
 
   const packages = missingPackages.length > 0
     ? missingPackages
@@ -68,14 +83,21 @@ export function DependencyRecoveryCard({
 
   // Scenario A: Fresh import without installed dependencies
   // Scenario B: Previously installed dependencies unavailable after refresh
-  const isSetupRequired = isScenarioA || !status?.dependenciesInstalledOnce;
-  const canLocalRestore = !isSetupRequired && hasLocalSnapshot && !recoveryError;
+  const phpIncompat = status?.phpIncompatibility;
+  const isPhpIncompatible = Boolean(status?.phpCompatible === false || phpIncompat);
 
-  const title = isSetupRequired
+  const isSetupRequired = isScenarioA || !status?.dependenciesInstalledOnce;
+  const canLocalRestore = !isPhpIncompatible && !isSetupRequired && hasLocalSnapshot && !recoveryError;
+
+  const title = isPhpIncompatible
+    ? "PHP version incompatibility"
+    : isSetupRequired
     ? "Project setup required"
     : "Project dependencies unavailable";
 
-  const description = isSetupRequired
+  const description = isPhpIncompatible
+    ? (phpIncompat?.summary || "Project dependencies require a different PHP version than the active runtime.")
+    : isSetupRequired
     ? "This imported project requires Composer packages that have not yet been installed."
     : "Some Composer packages required by this project could not be restored.";
 
@@ -88,6 +110,28 @@ export function DependencyRecoveryCard({
       <p className="mt-2 text-[14px] font-normal text-[#6B6B6B] leading-relaxed">
         {description}
       </p>
+
+      {isPhpIncompatible && phpIncompat?.incompatiblePackages && phpIncompat.incompatiblePackages.length > 0 ? (
+        <div className="mt-4 rounded-lg border border-amber-200/80 bg-amber-50/60 p-3 text-[12px] text-amber-900">
+          <p className="font-semibold text-amber-950 mb-1.5">Incompatible packages ({phpIncompat.incompatiblePackages.length}):</p>
+          <ul className="space-y-1 font-mono">
+            {phpIncompat.incompatiblePackages.map((pkg) => (
+              <li key={pkg.name} className="font-['JetBrains_Mono',monospace]">
+                <strong>{pkg.name}</strong> {pkg.version ? `(${pkg.version})` : ""}: requires PHP {pkg.requiredPhp}
+              </li>
+            ))}
+          </ul>
+          {phpIncompat.rootRequiresNewerPhp ? (
+            <p className="mt-2 text-[11.5px] text-amber-800">
+              Root <code className="font-mono">composer.json</code> requires PHP {phpIncompat.rootPhpRequirement}. The playground runtime ({phpIncompat.runtimeVersion}) cannot execute this project. Project constraints were not modified.
+            </p>
+          ) : phpIncompat.canInstallCompatible ? (
+            <p className="mt-2 text-[11.5px] text-amber-800">
+              Root <code className="font-mono">composer.json</code> allows PHP {phpIncompat.runtimeVersion}. Compatible package versions can be resolved and installed.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       {missingCount > 0 ? (
         <div className="mt-4">
@@ -147,7 +191,52 @@ export function DependencyRecoveryCard({
       ) : null}
 
       <div className="mt-6 flex items-center gap-3">
-        {canLocalRestore ? (
+        {isPhpIncompatible ? (
+          phpIncompat?.canSwitchRuntime ? (
+            <button
+              type="button"
+              disabled={isRecovering}
+              onClick={() => handleSwitchPhp(phpIncompat.recommendedRuntime || "8.4")}
+              className="inline-flex items-center justify-center rounded-lg bg-[#FF2D20] px-4 py-2 text-[13px] font-semibold text-white shadow-2xs hover:bg-[#E02619] transition active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isRecovering ? (
+                <>
+                  <svg
+                    className="mr-2 h-3.5 w-3.5 animate-spin"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle
+                      className="opacity-25"
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      stroke="currentColor"
+                      strokeWidth="4"
+                    />
+                    <path
+                      className="opacity-75"
+                      fill="currentColor"
+                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                    />
+                  </svg>
+                  <span>Switching to PHP {phpIncompat.recommendedRuntime || "8.4"}…</span>
+                </>
+              ) : (
+                `Switch to PHP ${phpIncompat.recommendedRuntime || "8.4"}`
+              )}
+            </button>
+          ) : phpIncompat?.canInstallCompatible ? (
+            <button
+              type="button"
+              disabled={isRecovering}
+              onClick={() => onInstallDependencies?.()}
+              className="inline-flex items-center justify-center rounded-lg bg-[#FF2D20] px-4 py-2 text-[13px] font-semibold text-white shadow-2xs hover:bg-[#E02619] transition active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Install Compatible Dependencies
+            </button>
+          ) : null
+        ) : canLocalRestore ? (
           <button
             type="button"
             disabled={isRecovering}

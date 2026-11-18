@@ -39,7 +39,7 @@ export const SUPPORTED_LARAVEL_VERSIONS: SupportedLaravelVersion[] = [
 
 export const SUPPORTED_PHP_RUNTIMES: SupportedPhpRuntime[] = [
   { id: "8.3", label: "PHP 8.3", version: "8.3.30" },
-  { id: "8.4", label: "PHP 8.4", version: "8.4.1" }
+  { id: "8.4", label: "PHP 8.4", version: "8.4.17" }
 ];
 
 export function isPhpCompatible(phpVersion: string, laravelVersion: string): boolean {

@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { bestSuggestions, tokenize, EXAMPLE_COMMANDS } from "./components/Terminal";
+import React from "react";
+import { describe, expect, it, vi } from "vitest";
+import { renderToString } from "react-dom/server";
+import { bestSuggestions, tokenize, EXAMPLE_COMMANDS, Terminal } from "./components/Terminal";
 import type { ArtisanPageCommand } from "./artisanPage";
 
 const mockArtisanCommands: ArtisanPageCommand[] = [
@@ -181,5 +183,43 @@ describe("Terminal EXAMPLE_COMMANDS", () => {
 
     const composerInstall = EXAMPLE_COMMANDS.find((e) => e.label === "composer install");
     expect(composerInstall?.cmd).toBe("composer install");
+  });
+});
+
+describe("Terminal Compact Test Output & Navigation", () => {
+  const mockApi: any = {
+    readText: vi.fn().mockResolvedValue("{}"),
+    runArtisan: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }),
+    runPhp: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }),
+    runTests: vi.fn()
+  };
+
+  it("renders terminal with prompt and title", () => {
+    const html = renderToString(
+      React.createElement(Terminal, {
+        api: mockApi,
+        onAfterRun: vi.fn(),
+        projectId: "proj-1"
+      })
+    );
+
+    expect(html).toContain("Terminal");
+    expect(html).toContain("Ready. Enter a command below.");
+    expect(html).toContain("Browse Commands");
+    expect(html).toContain("Clear");
+  });
+
+  it("suggests test runner commands when typing test prefixes", () => {
+    const pesRes = bestSuggestions("pes", mockArtisanCommands);
+    expect(pesRes.length).toBeGreaterThan(0);
+    expect(pesRes.some((s) => s.value === "pest")).toBe(true);
+
+    const pestRes = bestSuggestions("pest", mockArtisanCommands);
+    expect(pestRes.length).toBeGreaterThan(0);
+    expect(pestRes.some((s) => s.value.startsWith("pest --filter"))).toBe(true);
+
+    const phpunitRes = bestSuggestions("phpuni", mockArtisanCommands);
+    expect(phpunitRes.length).toBeGreaterThan(0);
+    expect(phpunitRes.some((s) => s.value === "phpunit")).toBe(true);
   });
 });

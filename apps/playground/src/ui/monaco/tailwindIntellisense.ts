@@ -106,10 +106,11 @@ function buildSuggestions(monaco: Monaco, range: any, token: string) {
   return combined.slice(0, 80);
 }
 
+const tailwindInstalledInstances = new WeakSet<object>();
+
 export function installTailwindMonacoProviders(monaco: Monaco) {
-  const key = "__lp_tailwind_intellisense_installed__";
-  if ((monaco as any)[key]) return () => {};
-  (monaco as any)[key] = true;
+  if (!monaco || typeof monaco !== "object" || tailwindInstalledInstances.has(monaco)) return () => {};
+  tailwindInstalledInstances.add(monaco);
 
   const disposables: any[] = [];
 
@@ -142,6 +143,6 @@ export function installTailwindMonacoProviders(monaco: Monaco) {
         // ignore
       }
     }
-    (monaco as any)[key] = false;
+    tailwindInstalledInstances.delete(monaco);
   };
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ToolingJobView } from "../remoteTooling/jobs";
 import { ToolingJobPanel } from "./ToolingJobPanel";
 import type { ComposerOperationState } from "../composer/composer-output-parser";
+import { ComposerOperationPanel } from "../composer/ComposerOperationPanel";
 import { ModalTitle } from "./ModalTitle";
 
 export type ComposerPackage = {
@@ -96,6 +97,11 @@ export function ComposerPackagesModal({
   onRemove,
   onCancelJob,
   onOpenActiveOperation,
+  onDismissOperation,
+  onRetryOperation,
+  onCancelOperation,
+  onOpenLogs,
+  onClearNotice,
 }: {
   open: boolean;
   connected: boolean;
@@ -122,6 +128,11 @@ export function ComposerPackagesModal({
   onRemove: (packageName: string, dev: boolean) => void;
   onCancelJob: () => void;
   onOpenActiveOperation?: () => void;
+  onDismissOperation?: () => void;
+  onRetryOperation?: () => void;
+  onCancelOperation?: () => void;
+  onOpenLogs?: () => void;
+  onClearNotice?: () => void;
 }) {
   const [tab, setTab] = useState<"installed" | "search">(initialTab || "installed");
   const [filter, setFilter] = useState("");
@@ -170,12 +181,17 @@ export function ComposerPackagesModal({
 
   const prevOpenRef = useRef(false);
   const prevInitialTabRef = useRef(initialTab);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
 
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     const initialTabChanged = initialTab !== prevInitialTabRef.current;
     if ((justOpened || initialTabChanged) && initialTab) {
       setTab(initialTab);
+    }
+    if (justOpened) {
+      onRefreshRef.current();
     }
     prevOpenRef.current = open;
     prevInitialTabRef.current = initialTab;
@@ -195,13 +211,13 @@ export function ComposerPackagesModal({
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
+      if (event.key === "Escape") {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, busy, onClose]);
+  }, [open, onClose]);
 
   // Fast lookup for installed packages
   const installedMap = useMemo(() => {
@@ -244,7 +260,7 @@ export function ComposerPackagesModal({
   };
 
   const handleCheckAndInstall = () => {
-    if (!selectedPackage || busy) return;
+    if (!selectedPackage || busy || activeOperation?.status === "running") return;
     const rawConstraint = itemConstraints[selectedPackage.name] ?? "";
     const constraint = sanitizeComposerConstraint(rawConstraint);
     const dev = itemDevs[selectedPackage.name] ?? false;
@@ -289,7 +305,6 @@ export function ComposerPackagesModal({
             type="button"
             className="rounded-lg p-1.5 text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717] transition"
             onClick={onClose}
-            disabled={busy}
             aria-label="Close"
           >
             <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -298,23 +313,36 @@ export function ComposerPackagesModal({
           </button>
         </div>
 
-        {/* Active Composer Operation Live Banner */}
-        {activeOperation && activeOperation.status === "running" ? (
-          <div className="flex items-center justify-between border-b border-amber-200/80 bg-amber-50 px-6 py-2.5 text-xs text-amber-900 animate-in fade-in shrink-0">
-            <div className="flex items-center gap-2 min-w-0 truncate">
-              <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
-              <span className="truncate">
-                Composer operation in progress: <strong className="font-mono">{activeOperation.packageName}</strong> (
-                {activeOperation.stageMessage})
-              </span>
+        {/* Compact Single-Row Activity Indicator */}
+        {activeOperation && activeOperation.status !== "completed" ? (
+          <div className="shrink-0">
+            <ComposerOperationPanel
+              operation={activeOperation}
+              onDismiss={onDismissOperation || (() => {})}
+              onRetry={onRetryOperation}
+              onCancel={onCancelOperation}
+              onOpenLogs={onOpenLogs}
+            />
+          </div>
+        ) : null}
+
+        {/* Brief Success Toast Banner */}
+        {notice ? (
+          <div className="flex items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-50/90 px-6 py-2.5 text-xs font-medium text-emerald-900 animate-in fade-in duration-150 shrink-0">
+            <div className="flex items-center gap-2 truncate">
+              <svg className="h-4 w-4 text-emerald-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+                <path fillRule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clipRule="evenodd" />
+              </svg>
+              <span className="truncate">{notice}</span>
             </div>
-            {onOpenActiveOperation ? (
+            {onClearNotice ? (
               <button
                 type="button"
-                onClick={onOpenActiveOperation}
-                className="shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 transition ml-3 shadow-2xs"
+                onClick={onClearNotice}
+                className="text-emerald-700 hover:text-emerald-900 p-0.5 rounded text-xs leading-none shrink-0"
+                title="Dismiss notification"
               >
-                View Output
+                ✕
               </button>
             ) : null}
           </div>
@@ -333,7 +361,11 @@ export function ComposerPackagesModal({
           >
             <span>Installed</span>
             <span className="rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]">
-              {installed.length}
+              {loading && !installed.length ? (
+                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[#71717A]" title="Loading..." />
+              ) : (
+                installed.length
+              )}
             </span>
             {tab === "installed" ? (
               <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#FF2D20]" />
@@ -420,9 +452,9 @@ export function ComposerPackagesModal({
                   type="button"
                   className="h-[38px] rounded-lg border border-[#E5E7EB] bg-white px-3.5 text-xs font-medium text-[#171717] hover:bg-[#F4F4F5] hover:border-slate-300 transition shadow-2xs flex items-center gap-1.5 disabled:opacity-50"
                   onClick={onRefresh}
-                  disabled={loading || busy}
+                  disabled={loading || busy || activeOperation?.status === "running"}
                 >
-                  <svg className="h-3.5 w-3.5 text-[#71717A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <svg className={`h-3.5 w-3.5 text-[#71717A] ${loading ? "animate-spin" : ""}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
                   </svg>
                   <span>Refresh</span>
@@ -432,7 +464,7 @@ export function ComposerPackagesModal({
                     type="button"
                     className="h-[38px] rounded-lg bg-[#171717] hover:bg-[#262626] text-white px-4 text-xs font-medium flex items-center gap-1.5 shadow-2xs transition disabled:opacity-50"
                     onClick={onUpdateAll}
-                    disabled={loading || busy || !connected}
+                    disabled={loading || busy || !connected || activeOperation?.status === "running"}
                     title="Run composer update to update all installed packages"
                   >
                     <svg className="h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -446,13 +478,34 @@ export function ComposerPackagesModal({
 
             {/* Three-Column Grid */}
             <div className="min-h-0 flex-1 overflow-y-auto p-6 bg-[#FAFAFA]">
-              {loading ? (
-                <div className="py-16 text-center text-xs text-[#71717A]">
-                  Reading composer packages…
+              {loading && !installed.length ? (
+                <div className="py-16 text-center text-xs text-[#71717A] flex flex-col items-center justify-center gap-2">
+                  <svg className="h-5 w-5 animate-spin text-[#71717A]" viewBox="0 0 24 24" fill="none">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+                  </svg>
+                  <span>Reading composer packages…</span>
                 </div>
               ) : null}
 
-              {!loading && !visibleInstalled.length ? (
+              {!loading && error && !visibleInstalled.length ? (
+                <div className="py-16 text-center text-xs text-[#71717A]">
+                  <div className="font-semibold text-[#DC2626] mb-1">Failed to read packages</div>
+                  <p className="text-[#71717A] max-w-md mx-auto mb-4">{error}</p>
+                  <button
+                    type="button"
+                    onClick={onRefresh}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[#E5E7EB] bg-white text-xs font-medium text-[#171717] hover:bg-[#F4F4F5] hover:border-slate-300 transition shadow-2xs"
+                  >
+                    <svg className="h-3.5 w-3.5 text-[#71717A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                    </svg>
+                    <span>Retry</span>
+                  </button>
+                </div>
+              ) : null}
+
+              {!loading && !error && !visibleInstalled.length ? (
                 <div className="py-16 text-center text-xs text-[#71717A]">
                   <div className="font-semibold text-[#171717] mb-1">No packages found</div>
                   <p className="text-[#71717A]">
@@ -461,7 +514,7 @@ export function ComposerPackagesModal({
                 </div>
               ) : null}
 
-              {!loading && visibleInstalled.length ? (
+              {visibleInstalled.length ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {visibleInstalled.map((item) => {
                     const isProtected = item.name === "laravel/framework";
@@ -471,8 +524,9 @@ export function ComposerPackagesModal({
                       ? "Required"
                       : "Transitive";
                     const isConfirming = pendingRemoval === item.name;
-                    const canUpdate = !isProtected && item.direct && !busy && connected && !!onUpdate;
-                    const canRemove = !isProtected && item.direct && !busy && connected;
+                    const isOpRunning = busy || activeOperation?.status === "running";
+                    const canUpdate = !isProtected && item.direct && !isOpRunning && connected && !!onUpdate;
+                    const canRemove = !isProtected && item.direct && !isOpRunning && connected;
 
                     return (
                       <div
@@ -528,7 +582,7 @@ export function ComposerPackagesModal({
                               <button
                                 type="button"
                                 className="flex-1 h-9 rounded-lg border border-[#E5E7EB] bg-white text-[13px] font-medium text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#171717] transition text-center shadow-2xs"
-                                disabled={busy}
+                                disabled={isOpRunning}
                                 onClick={() => setPendingRemoval(null)}
                               >
                                 Cancel
@@ -536,7 +590,7 @@ export function ComposerPackagesModal({
                               <button
                                 type="button"
                                 className="flex-1 h-9 rounded-lg border border-red-200 bg-red-50 text-[13px] font-medium text-[#DC2626] hover:bg-red-100/70 transition text-center shadow-2xs"
-                                disabled={busy || !connected}
+                                disabled={isOpRunning || !connected}
                                 onClick={() => {
                                   setPendingRemoval(null);
                                   onRemove(item.name, item.dev);
@@ -603,7 +657,7 @@ export function ComposerPackagesModal({
               className="border-b border-[#E5E7EB] px-6 py-4 bg-white shrink-0"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (query.trim() && !busy) {
+                if (query.trim() && !busy && activeOperation?.status !== "running") {
                   setSelectedPackageName(null);
                   setPendingInstallPackage(null);
                   onSearch(query);
@@ -636,7 +690,7 @@ export function ComposerPackagesModal({
                 <button
                   type="submit"
                   className="h-10 px-5 rounded-lg bg-[#FF2D20] hover:bg-[#E02619] text-xs font-semibold text-white transition disabled:opacity-50 shrink-0 shadow-2xs active:scale-[0.98]"
-                  disabled={busy || query.trim().length < 2}
+                  disabled={busy || activeOperation?.status === "running" || query.trim().length < 2}
                 >
                   {loading ? "Searching…" : "Search"}
                 </button>
@@ -823,7 +877,7 @@ export function ComposerPackagesModal({
                             setItemConstraints((prev) => ({ ...prev, [selectedPackage.name]: val }));
                             onClearPreflight();
                           }}
-                          disabled={busy}
+                          disabled={busy || activeOperation?.status === "running"}
                         />
                       </div>
 
@@ -838,7 +892,7 @@ export function ComposerPackagesModal({
                             setItemDevs((prev) => ({ ...prev, [selectedPackage.name]: val }));
                             onClearPreflight();
                           }}
-                          disabled={busy}
+                          disabled={busy || activeOperation?.status === "running"}
                         />
                         <span className="text-[#52525B]">Development</span>
                       </label>
@@ -849,7 +903,7 @@ export function ComposerPackagesModal({
                       <button
                         type="button"
                         className="h-[38px] px-4 rounded-[8px] bg-[#171717] hover:bg-[#303030] text-[13px] font-semibold text-white font-sans transition shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#171717]/30 flex items-center gap-1.5"
-                        disabled={busy}
+                        disabled={busy || activeOperation?.status === "running"}
                         onClick={handleCheckAndInstall}
                         title="Inspect compatibility and install package"
                       >
@@ -975,15 +1029,10 @@ export function ComposerPackagesModal({
           </div>
         ) : null}
 
-        {/* Error / Notice feedback */}
+        {/* Error feedback */}
         {error ? (
           <div className="border-t border-red-200 bg-red-50 px-6 py-2.5 text-xs text-red-700 shrink-0">
             {error}
-          </div>
-        ) : null}
-        {notice ? (
-          <div className="border-t border-emerald-200 bg-emerald-50 px-6 py-2.5 text-xs text-emerald-800 shrink-0">
-            {notice}
           </div>
         ) : null}
 
@@ -991,7 +1040,9 @@ export function ComposerPackagesModal({
         <div className="flex items-center justify-between border-t border-[#E5E7EB] bg-white px-6 py-3 shrink-0">
           <div className="text-xs text-[#71717A] font-normal">
             {tab === "installed"
-              ? `${installed.length} packages installed`
+              ? loading && !installed.length
+                ? "Reading composer packages…"
+                : `${installed.length} packages installed`
               : `${searchResults.length} search results found`}
           </div>
         </div>

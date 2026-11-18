@@ -4,16 +4,63 @@
  * coordinates optional Vivari Auto Build, and triggers non-disruptive preview refreshes.
  */
 
+export type FileChangeSource =
+  | "editor"
+  | "explorer"
+  | "terminal"
+  | "import"
+  | "runtime"
+  | "external"
+  | "revert"
+  | "snapshot"
+  | "search-replace";
+
 export interface ProjectFileChange {
   projectId: string;
   path: string;
   operation: "create" | "update" | "delete" | "rename";
   oldPath?: string;
-  source: "editor" | "explorer" | "terminal" | "import" | "runtime";
+  source: FileChangeSource;
   timestamp: number;
+  /** When true, open clean buffers (or confirmed user-reverted buffers) force-reload from disk cleanly. */
+  forceReload?: boolean;
+  /** Optional list of affected paths for batch operations (revert, snapshot, terminal, import). */
+  paths?: string[];
+  /** Optional known new text to avoid redundant reads when already in memory. */
+  content?: string;
 }
 
 export type FileChangeCategory = "ignore" | "laravel" | "frontend" | "public";
+
+/**
+ * Normalize any workspace file path into canonical `/workspace/...` form.
+ * Relative paths like `routes/web.php` or `/routes/web.php` map to `/workspace/routes/web.php`.
+ */
+export function canonicalizeWorkspacePath(rawPath: string): string {
+  if (!rawPath) return "/workspace";
+  let p = String(rawPath).replace(/\\/g, "/").replace(/\/+/g, "/").trim();
+  p = p.replace(/^lp:/, "").replace(/^(?:\.\/)+/, "");
+  if (!p || p === "/" || p === ".") return "/workspace";
+  if (p.length > 1 && p.endsWith("/")) {
+    p = p.slice(0, -1);
+  }
+  if (p === "/workspace" || p === "workspace") return "/workspace";
+  if (p.startsWith("/workspace/")) return p;
+  if (p.startsWith("workspace/")) return `/${p}`;
+  const stripped = p.replace(/^\/+/, "").replace(/^(?:\.\/)+/, "");
+  return stripped ? `/workspace/${stripped}` : "/workspace";
+}
+
+/**
+ * Return true when `candidatePath` equals `targetPath`, or `targetPath` is `/workspace`
+ * or a parent directory of `candidatePath`.
+ */
+export function isSameOrDescendantWorkspacePath(candidatePath: string, targetPath: string): boolean {
+  const candidate = canonicalizeWorkspacePath(candidatePath);
+  const target = canonicalizeWorkspacePath(targetPath);
+  if (target === "/workspace") return true;
+  return candidate === target || candidate.startsWith(`${target}/`);
+}
 
 /**
  * Classifies a workspace file path to determine whether and how it should trigger a refresh or build.
@@ -113,7 +160,7 @@ type FileChangeListener = (change: ProjectFileChange) => void;
  */
 export class FileChangeNotifier {
   private listeners = new Set<FileChangeListener>();
-  private recentEvents = new Map<string, { operation: string; timestamp: number }>();
+  private recentEvents = new Map<string, { operation: string; source: string; timestamp: number }>();
 
   subscribe(listener: FileChangeListener): () => void {
     this.listeners.add(listener);
@@ -123,16 +170,24 @@ export class FileChangeNotifier {
   }
 
   notify(change: ProjectFileChange): void {
-    const key = `${change.projectId}:${change.path}`;
+    const canonicalPath = canonicalizeWorkspacePath(change.path);
+    const key = `${change.projectId}:${canonicalPath}:${change.source}`;
     const now = change.timestamp || Date.now();
     const prev = this.recentEvents.get(key);
 
-    // Deduplicate rapid identical notifications (< 80ms)
-    if (prev && prev.operation === change.operation && Math.abs(now - prev.timestamp) < 80) {
+    // Deduplicate rapid identical notifications (< 80ms) from the same source,
+    // unless forceReload is explicitly requested (e.g., rapid revert/reload).
+    if (
+      !change.forceReload &&
+      prev &&
+      prev.operation === change.operation &&
+      prev.source === change.source &&
+      Math.abs(now - prev.timestamp) < 80
+    ) {
       return;
     }
 
-    this.recentEvents.set(key, { operation: change.operation, timestamp: now });
+    this.recentEvents.set(key, { operation: change.operation, source: change.source, timestamp: now });
 
     // Clean up old entries periodically
     if (this.recentEvents.size > 200) {

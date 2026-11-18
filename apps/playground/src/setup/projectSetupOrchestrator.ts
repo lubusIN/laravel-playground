@@ -1,7 +1,12 @@
 import type { PlaygroundApi, ArtisanResult } from "../php/client";
 import { onComposerOutput } from "../php/client";
 import type { NodeRuntimeManager } from "../node/nodeRuntime";
-import { ProjectSyncService, ensureTailwindOxideShim, ensureViteCompatibilityShim } from "../node/projectSyncService";
+import {
+  ProjectSyncService,
+  ensureTailwindOxideShim,
+  ensureLightningCssCompatibility,
+  ensureViteCompatibilityShim,
+} from "../node/projectSyncService";
 import { verifyRollupInstallation } from "../node/rollupDiagnostics";
 import {
   hasValidAppKey,
@@ -299,13 +304,39 @@ export class ProjectSetupOrchestrator {
     effectiveLimit = normalizeMemoryLimit(effectiveLimit) || DEFAULT_PHP_MEMORY_LIMIT;
     step.effectiveMemoryLimit = effectiveLimit;
 
+    // Switch runtime to target version if needed before running composer
+    const targetPhp = this.options.analysis?.targetPhpVersion;
+    if (targetPhp && typeof this.options.api.setPhpVersion === "function") {
+      try {
+        await this.options.api.setPhpVersion(targetPhp);
+      } catch (err) {
+        this.appendStepLog(step.id, `[warn] Failed to switch PHP runtime to ${targetPhp}: ${String(err)}`);
+      }
+    }
+
+    // Check PHP version compatibility before attempting Composer install
+    const phpCompat = this.options.analysis?.phpCompatibility;
+    if (phpCompat && !phpCompat.compatible) {
+      if (phpCompat.rootRequiresNewerPhp) {
+        const errorMsg = `This project requires PHP ${phpCompat.rootPhpRequirement}, but Laravel Playground runtime is PHP ${phpCompat.runtimeVersion}. The current runtime cannot execute this project.`;
+        this.appendStepLog(step.id, `[error] ${errorMsg}`);
+        throw new Error(errorMsg);
+      }
+      if (phpCompat.canInstallCompatible) {
+        this.appendStepLog(
+          step.id,
+          `[compatibility] Detected dependencies requiring newer PHP. Resolving and installing compatible packages for PHP ${phpCompat.runtimeVersion}…`
+        );
+      }
+    }
+
+    const command = phpCompat?.canInstallCompatible ? "update" : "install";
     const baseArgs = [
-      "install",
+      command,
       "--prefer-dist",
       "--no-interaction",
       "--no-plugins",
       "--no-scripts",
-      "--ignore-platform-req=php",
     ];
 
     const composerArgs = effectiveLimit !== DEFAULT_PHP_MEMORY_LIMIT
@@ -376,6 +407,9 @@ export class ProjectSetupOrchestrator {
       this.appendStepLog(step.id, "Composer dependencies installed successfully.");
     } finally {
       cleanup();
+      try {
+        await api.resetComposerLock?.();
+      } catch {}
     }
   }
 
@@ -949,8 +983,9 @@ export class ProjectSetupOrchestrator {
       throw new Error(rollupCheck.error || "Rollup installation verification failed");
     }
 
-    // Ensure @tailwindcss/oxide has JS Scanner fallback and Vite exports createIdResolver in Vivari
+    // Ensure @tailwindcss/oxide, lightningcss, and Vite compatibility shims in Vivari
     await ensureTailwindOxideShim(nodeRuntime.getFs()).catch(() => {});
+    await ensureLightningCssCompatibility(nodeRuntime.getFs()).catch(() => {});
     await ensureViteCompatibilityShim(nodeRuntime.getFs()).catch(() => {});
 
     this.appendStepLog(step.id, "npm dependencies installed successfully.");
@@ -966,6 +1001,7 @@ export class ProjectSetupOrchestrator {
 
     this.appendStepLog(step.id, "Executing frontend build with Vite...");
     await ensureTailwindOxideShim(nodeRuntime.getFs()).catch(() => {});
+    await ensureLightningCssCompatibility(nodeRuntime.getFs()).catch(() => {});
     await ensureViteCompatibilityShim(nodeRuntime.getFs()).catch(() => {});
     const syncService = new ProjectSyncService(api, nodeRuntime);
     const buildResult = await syncService.build({

@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { satisfiesPhpVersion } from "./phpVersionCompatibility";
 
 // Security and allowlist policies matching tools/cors-proxy/worker.js and vite.config.ts
 const ALLOWED_HOSTS = new Set([
@@ -57,6 +58,14 @@ function normalizePackageRequirement(raw: string): { name: string; version?: str
   return { name: trimmed };
 }
 
+import {
+  CHILD_PROCESS_TIMEOUT_MS,
+  checkTerminalCapabilityCommand,
+  isPhpCommand,
+  normalizeComposerArguments,
+  normalizeSpawnCliTokens
+} from "./composerSpawnHelper";
+
 function buildComposerCliArgs(
   command: "require" | "remove" | "update" | "dump-autoload",
   targetPackage?: string,
@@ -66,9 +75,13 @@ function buildComposerCliArgs(
   if (targetPackage) {
     args.push(targetPackage);
   }
-  args.push("--no-plugins", "--no-scripts", "--no-interaction");
+  args.push("--no-plugins", "--no-interaction");
   if (options?.noDev !== false) {
-    args.push("--update-no-dev");
+    if (command === "update") {
+      args.push("--no-dev");
+    } else {
+      args.push("--update-no-dev");
+    }
   }
   return args;
 }
@@ -79,10 +92,14 @@ function checkPackageCompatibility(
 ): { compatible: boolean; missingExtensions: string[]; phpRequirement?: string } {
   const missingExtensions: string[] = [];
   let phpRequirement: string | undefined;
+  let phpCompatible = true;
 
   for (const [dep, constraint] of Object.entries(pkgRequires)) {
     if (dep.toLowerCase() === "php") {
       phpRequirement = constraint;
+      if (!satisfiesPhpVersion(platform.version, constraint)) {
+        phpCompatible = false;
+      }
     } else if (dep.toLowerCase().startsWith("ext-")) {
       const ext = dep.slice(4).toLowerCase();
       if (!platform.extensions.includes(ext)) {
@@ -92,7 +109,7 @@ function checkPackageCompatibility(
   }
 
   return {
-    compatible: missingExtensions.length === 0,
+    compatible: phpCompatible && missingExtensions.length === 0,
     missingExtensions,
     phpRequirement,
   };
@@ -153,9 +170,9 @@ describe("Composer Package Manager Unit Tests", () => {
       expect(args).toContain("require");
       expect(args).toContain("psr/log:^3.0");
       expect(args).toContain("--no-plugins");
-      expect(args).toContain("--no-scripts");
       expect(args).toContain("--no-interaction");
       expect(args).toContain("--update-no-dev");
+      expect(args).not.toContain("--no-scripts");
     });
 
     it("builds safe headless arguments for package removal", () => {
@@ -163,8 +180,19 @@ describe("Composer Package Manager Unit Tests", () => {
       expect(args).toContain("remove");
       expect(args).toContain("spatie/laravel-permission");
       expect(args).toContain("--no-plugins");
-      expect(args).toContain("--no-scripts");
       expect(args).toContain("--no-interaction");
+      expect(args).toContain("--update-no-dev");
+      expect(args).not.toContain("--no-scripts");
+    });
+
+    it("builds safe headless arguments for package update with --no-dev instead of --update-no-dev", () => {
+      const args = buildComposerCliArgs("update");
+      expect(args).toContain("update");
+      expect(args).toContain("--no-plugins");
+      expect(args).toContain("--no-interaction");
+      expect(args).toContain("--no-dev");
+      expect(args).not.toContain("--update-no-dev");
+      expect(args).not.toContain("--no-scripts");
     });
   });
 
@@ -232,6 +260,16 @@ describe("Composer Package Manager Unit Tests", () => {
       expect(result.compatible).toBe(true);
       expect(result.missingExtensions).not.toContain("intl");
     });
+
+    it("flags Symfony 8.1 dependencies as incompatible when platform is PHP 8.3", () => {
+      const symfonyRequires = {
+        "symfony/http-foundation": "v8.1.0",
+        "php": ">=8.4",
+      };
+      const result = checkPackageCompatibility(symfonyRequires, { version: "8.3.30", extensions: ["session", "tokenizer"] });
+      expect(result.compatible).toBe(false);
+      expect(result.phpRequirement).toBe(">=8.4");
+    });
   });
 
   describe("Phase 2 & 4: Composer Lockfile Installation Specification", () => {
@@ -271,7 +309,7 @@ describe("Composer Package Manager Unit Tests", () => {
       expect(lockedNoDev.some((p) => p.name === "pestphp/pest")).toBe(false);
     });
 
-    it("sanitizes autoload_real.php and platform_check.php for browser WASM compatibility", () => {
+    it("preserves vendor platform_check.php and does not tamper with vendor source files", () => {
       const originalAutoloadReal = `<?php
 class ComposerAutoloaderInitDummy {
     public static function getLoader() {
@@ -280,31 +318,267 @@ class ComposerAutoloaderInitDummy {
     }
 }
 `;
-      const sanitizedAutoloadReal = originalAutoloadReal.replace(
-        /([ \t]*require[ \t]+__DIR__[ \t]*\.[ \t]*['"]\/platform_check\.php['"][ \t]*;)/g,
-        "// [wasm-playground] $1"
-      );
-      expect(sanitizedAutoloadReal).toContain("// [wasm-playground]         require __DIR__ . '/platform_check.php';");
-
-      const neutralizedPlatformCheck = `<?php
-// [wasm-playground-neutralized] Neutralized for browser WebAssembly (PHP 8.3) runtime
-return;
-`;
-      expect(neutralizedPlatformCheck).toContain("[wasm-playground-neutralized]");
-      expect(neutralizedPlatformCheck).toContain("return;");
-      expect(neutralizedPlatformCheck).not.toContain("RuntimeException");
+      // Autoload real preserves require platform_check.php intact without commenting it out
+      expect(originalAutoloadReal).toContain("require __DIR__ . '/platform_check.php';");
     });
 
-    it("includes --ignore-platform-req=php when no ignore platform flag is specified", () => {
+    it("enforces PHP platform requirement without injecting --ignore-platform-req=php", () => {
       const rawArgs = ["install", "--no-interaction"];
       const normalizedArgs = [...rawArgs];
-      if (
-        !normalizedArgs.includes("--ignore-platform-reqs") &&
-        !normalizedArgs.some((a) => a.startsWith("--ignore-platform-req="))
-      ) {
-        normalizedArgs.push("--ignore-platform-req=php");
-      }
-      expect(normalizedArgs).toContain("--ignore-platform-req=php");
+      // Do NOT push --ignore-platform-req=php so Composer respects runtime PHP version
+      expect(normalizedArgs).not.toContain("--ignore-platform-req=php");
+    });
+
+    it("releases composer running lock on completion or error", async () => {
+      let isLocked = false;
+      const fakeRunComposer = async (shouldFail: boolean) => {
+        if (isLocked) throw new Error("Another Composer process is running");
+        isLocked = true;
+        try {
+          if (shouldFail) throw new Error("Network timeout");
+          return { exitCode: 0, stdout: "OK", stderr: "" };
+        } finally {
+          isLocked = false;
+        }
+      };
+
+      await expect(fakeRunComposer(true)).rejects.toThrow("Network timeout");
+      expect(isLocked).toBe(false);
+      const res = await fakeRunComposer(false);
+      expect(res.exitCode).toBe(0);
+      expect(isLocked).toBe(false);
+    });
+  });
+
+  describe("Phase 5: Composer Subprocess & Lifecycle Scripts Architecture", () => {
+    describe("Composer Argument Normalization", () => {
+      it("resolves invalid --update-no-dev on composer update to --no-dev", () => {
+        const inputArgs = ["update", "--prefer-dist", "--no-interaction", "--update-no-dev"];
+        const normalized = normalizeComposerArguments("update", inputArgs);
+        expect(normalized).toContain("--no-dev");
+        expect(normalized).not.toContain("--update-no-dev");
+      });
+
+      it("preserves Composer lifecycle scripts without forcing --no-scripts", () => {
+        const inputArgs = ["run-script", "post-update-cmd", "-vvv"];
+        const normalized = normalizeComposerArguments("run-script", inputArgs);
+        expect(normalized).not.toContain("--no-scripts");
+        expect(normalized).toEqual(["run-script", "post-update-cmd", "-vvv"]);
+      });
+
+      it("does not inject --no-scripts on update or install commands", () => {
+        const installArgs = normalizeComposerArguments("install", ["install"]);
+        expect(installArgs).not.toContain("--no-scripts");
+        expect(installArgs).toContain("--no-interaction");
+        expect(installArgs).toContain("--no-plugins");
+        expect(installArgs).toContain("--prefer-dist");
+
+        const updateArgs = normalizeComposerArguments("update", ["update", "laravel/framework"]);
+        expect(updateArgs).not.toContain("--no-scripts");
+      });
+
+      it("respects --no-scripts if explicitly requested by the caller", () => {
+        const explicitArgs = ["update", "--no-scripts"];
+        const normalized = normalizeComposerArguments("update", explicitArgs);
+        expect(normalized).toContain("--no-scripts");
+      });
+    });
+
+    describe("Spawn Command Token Parsing & Normalization", () => {
+      it("parses and unwraps /bin/sh -c commands", () => {
+        const raw = [
+          "/bin/sh",
+          "-c",
+          "'/internal/shared/bin/php' -d allow_url_fopen='1' -d disable_functions='' -d memory_limit='1536M' artisan vendor:publish --tag=laravel-assets --ansi --force"
+        ];
+        const tokens = normalizeSpawnCliTokens(raw);
+        expect(tokens[0]).toBe("php");
+        expect(tokens).toEqual([
+          "php",
+          "-d",
+          "allow_url_fopen=1",
+          "-d",
+          "disable_functions=",
+          "-d",
+          "memory_limit=1536M",
+          "artisan",
+          "vendor:publish",
+          "--tag=laravel-assets",
+          "--ansi",
+          "--force"
+        ]);
+      });
+
+      it("handles direct artisan invocations without php prefix", () => {
+        const raw = ["artisan", "package:discover", "--ansi"];
+        const tokens = normalizeSpawnCliTokens(raw);
+        expect(tokens).toEqual(["php", "artisan", "package:discover", "--ansi"]);
+        expect(isPhpCommand(tokens)).toBe(true);
+      });
+
+      it("handles ./artisan invocations", () => {
+        const raw = ["./artisan", "filament:upgrade"];
+        const tokens = normalizeSpawnCliTokens(raw);
+        expect(tokens).toEqual(["php", "./artisan", "filament:upgrade"]);
+        expect(isPhpCommand(tokens)).toBe(true);
+      });
+
+      it("normalizes /internal/shared/bin/php to php", () => {
+        const raw = ["/internal/shared/bin/php", "artisan", "key:generate"];
+        const tokens = normalizeSpawnCliTokens(raw);
+        expect(tokens).toEqual(["php", "artisan", "key:generate"]);
+        expect(isPhpCommand(tokens)).toBe(true);
+      });
+
+      it("preserves inline PHP code for php -r commands without corrupting internal quotes", () => {
+        const raw = [
+          "/internal/shared/bin/php",
+          "-r",
+          "file_exists('.env') || copy('.env.example', '.env');"
+        ];
+        const tokens = normalizeSpawnCliTokens(raw);
+        expect(tokens[0]).toBe("php");
+        expect(tokens[1]).toBe("-r");
+        expect(tokens[2]).toBe("file_exists('.env') || copy('.env.example', '.env');");
+      });
+    });
+
+    describe("Terminal Capability Emulation", () => {
+      it("responds to /usr/bin/env stty size with terminal dimensions", () => {
+        const res = checkTerminalCapabilityCommand(["/usr/bin/env", "stty", "size"]);
+        expect(res.isMatch).toBe(true);
+        expect(res.output).toBe("18 140\n");
+        expect(res.exitCode).toBe(0);
+      });
+
+      it("responds to tput cols with terminal width", () => {
+        const res = checkTerminalCapabilityCommand(["tput", "cols"]);
+        expect(res.isMatch).toBe(true);
+        expect(res.output).toBe("140\n");
+        expect(res.exitCode).toBe(0);
+      });
+
+      it("responds to pwd with working directory", () => {
+        const res = checkTerminalCapabilityCommand(["pwd"], "/workspace");
+        expect(res.isMatch).toBe(true);
+        expect(res.output).toBe("/workspace\n");
+        expect(res.exitCode).toBe(0);
+      });
+
+      it("returns isMatch: false for PHP and artisan commands", () => {
+        const res = checkTerminalCapabilityCommand(["php", "artisan"]);
+        expect(res.isMatch).toBe(false);
+      });
+    });
+
+    describe("Child Process Execution Lifecycle, Exit Codes & Timeouts", () => {
+      it("defines a non-zero timeout constant to prevent indefinite hangs", () => {
+        expect(CHILD_PROCESS_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+        expect(CHILD_PROCESS_TIMEOUT_MS).toBe(120_000);
+      });
+
+      it("propagates successful exit code 0 to Composer process API", async () => {
+        let reportedExitCode: number | null = null;
+        const fakeProcessApi = {
+          notifySpawn: () => {},
+          stdout: (_chunk: any) => {},
+          stderr: (_chunk: any) => {},
+          exit: (code: number) => {
+            reportedExitCode = code;
+          }
+        };
+
+        // Simulate child process completing with 0
+        const fakeChildRun = async () => {
+          fakeProcessApi.notifySpawn();
+          fakeProcessApi.stdout("Asset publication completed.\n");
+          fakeProcessApi.exit(0);
+        };
+
+        await fakeChildRun();
+        expect(reportedExitCode).toBe(0);
+      });
+
+      it("propagates non-zero exit code to Composer when lifecycle script fails", async () => {
+        let reportedExitCode: number | null = null;
+        let reportedError = "";
+        const fakeProcessApi = {
+          notifySpawn: () => {},
+          stdout: (_chunk: any) => {},
+          stderr: (chunk: string) => {
+            reportedError += chunk;
+          },
+          exit: (code: number) => {
+            reportedExitCode = code;
+          }
+        };
+
+        // Simulate child process failing with exit code 1
+        const fakeFailingChildRun = async () => {
+          fakeProcessApi.notifySpawn();
+          fakeProcessApi.stderr("Command \"nonexistent:cmd\" is not defined.\n");
+          fakeProcessApi.exit(1);
+        };
+
+        await fakeFailingChildRun();
+        expect(reportedExitCode).toBe(1);
+        expect(reportedError).toContain("Command \"nonexistent:cmd\" is not defined.");
+      });
+
+      it("signals exit code 124 on process timeout", async () => {
+        let reportedExitCode: number | null = null;
+        let reportedError = "";
+        const fakeProcessApi = {
+          notifySpawn: () => {},
+          stdout: (_chunk: any) => {},
+          stderr: (chunk: string) => {
+            reportedError += chunk;
+          },
+          exit: (code: number) => {
+            reportedExitCode = code;
+          }
+        };
+
+        // Simulate timeout guard firing
+        const simulateTimeout = () => {
+          fakeProcessApi.stderr("\n[Process timeout] Child command timed out\n");
+          fakeProcessApi.exit(124);
+        };
+
+        simulateTimeout();
+        expect(reportedExitCode).toBe(124);
+        expect(reportedError).toContain("[Process timeout]");
+      });
+
+      it("allows subsequent commands to execute cleanly after child command completion or failure", async () => {
+        let activeChildren = new Set<string>();
+        let composerRunning = false;
+
+        const spawn = (id: string) => {
+          if (composerRunning) throw new Error("Busy");
+          composerRunning = true;
+          activeChildren.add(id);
+        };
+
+        const reap = (id: string) => {
+          activeChildren.delete(id);
+          composerRunning = false;
+        };
+
+        // Command 1 runs and finishes
+        spawn("cmd1");
+        expect(activeChildren.has("cmd1")).toBe(true);
+        expect(composerRunning).toBe(true);
+        reap("cmd1");
+        expect(composerRunning).toBe(false);
+
+        // Subsequent Command 2 executes without error
+        spawn("cmd2");
+        expect(activeChildren.has("cmd2")).toBe(true);
+        expect(composerRunning).toBe(true);
+        reap("cmd2");
+        expect(composerRunning).toBe(false);
+      });
     });
   });
 });

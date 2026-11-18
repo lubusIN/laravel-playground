@@ -45,23 +45,42 @@ import {
   saveProjectWorkspaceState,
   removeProjectWorkspaceState,
   cloneProjectWorkspaceState,
+  generateProjectId,
   generateProjectSnapshotName,
   getProjectSnapshotCandidates,
   STORAGE_KEY_ACTIVE_PROJECT_ID,
+  DEFAULT_PROJECT_ENVIRONMENT,
+  syncProjectEnvironment,
   type ProjectRecord,
   type ProjectEnvironment,
   type ProjectId,
   type SnapshotId
 } from "./projects/projectService";
 import {
+  resolveTargetPhpVersion,
+  satisfiesPhpVersion
+} from "../php/phpVersionCompatibility";
+import {
   fileChangeNotifier,
+  canonicalizeWorkspacePath,
+  isSameOrDescendantWorkspacePath,
   AutoRefreshCoordinator,
   getProjectAutoRefresh,
   setProjectAutoRefresh,
   getProjectAutoBuild,
   setProjectAutoBuild,
-  classifyFileChange
+  classifyFileChange,
+  type FileChangeSource
 } from "./preview/autoRefreshService";
+import {
+  DocumentRevisionTracker,
+  evaluateExternalFileUpdate,
+  syncMonacoModelContent,
+  disposeStaleMonacoModels,
+  type EditorBufferEntry,
+  type ExternalFileConflict
+} from "./editor/documentSyncService";
+import { ExternalFileConflictBanner } from "./components/ExternalFileConflictBanner";
 import { isExcludedFromTracking } from "../php/trackingExclusions";
 import { RemoteToolingModal } from "./components/RemoteToolingModal";
 import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
@@ -71,13 +90,13 @@ import { SiteSettingsModal } from "./components/SiteSettingsModal";
 import { DependencyRecoveryCard } from "./components/DependencyRecoveryCard";
 import { PreviewErrorCard } from "./components/PreviewErrorCard";
 import { ExportModal } from "./components/ExportModal";
+import { ApiTesterModal } from "./components/ApiTesterModal";
 import {
   ComposerPackagesModal,
   type ComposerPackage,
   type ComposerPreflight,
   type ComposerSearchResult
 } from "./components/ComposerPackagesModal";
-import { ComposerInstallModal } from "./components/ComposerInstallModal";
 import {
   type ComposerOperationState,
   type ComposerOperationType,
@@ -98,7 +117,27 @@ import { FloatingLogsCard } from "./components/floating/FloatingLogsCard";
 import { FloatingDatabaseCard } from "./components/floating/FloatingDatabaseCard";
 import { installLaravelMonacoProviders, type LaravelIndex } from "./monaco/laravelIntellisense";
 import { installTailwindMonacoProviders } from "./monaco/tailwindIntellisense";
-import { setupPlaygroundMonaco, PLAYGROUND_THEME_NAME } from "./monaco/playgroundEditorSetup";
+import {
+  installEmmetMonaco,
+  installHtmlAutoClosingTags,
+  languageForPath,
+  setupPlaygroundMonaco,
+  PLAYGROUND_THEME_NAME
+} from "./monaco/playgroundEditorSetup";
+import { initMonacoEnvironment } from "./monaco/monacoEnvironment";
+import {
+  localFolderSync,
+  isFileSystemAccessSupported,
+  inspectLocalLaravelFolder,
+  findProjectForDirectoryHandle,
+  removeLocalFolderHandle,
+  getLocalFolderHandle,
+  type LocalFolderSyncStatus,
+  type SyncConflict,
+  type SyncListenerState,
+  type FolderInspectionResult
+} from "./sync/localFolderSyncService";
+import { ConflictResolutionModal } from "./components/ConflictResolutionModal";
 import type { RemoteToolingConfig, ToolingCacheStats } from "./remoteTooling/types";
 import { loadRemoteToolingConfig, saveRemoteToolingConfig } from "./remoteTooling/storage";
 import {
@@ -113,14 +152,7 @@ import {
 } from "./remoteTooling/jobs";
 import { nodeRuntime, ProjectSyncService } from "../node";
 
-function languageForPath(path: string): string {
-  if (path.endsWith(".blade.php")) return "html";
-  if (path.endsWith(".php")) return "php";
-  if (path.endsWith(".json")) return "json";
-  if (path.endsWith(".ts") || path.endsWith(".tsx")) return "typescript";
-  if (path.endsWith(".css")) return "css";
-  return "plaintext";
-}
+initMonacoEnvironment();
 
 export function App() {
   // Lightweight synchronous check on initial render
@@ -186,16 +218,24 @@ export function App() {
   const [composerPackagesError, setComposerPackagesError] = useState<string | null>(null);
   const [composerPackagesNotice, setComposerPackagesNotice] = useState<string | null>(null);
   const [composerPackages, setComposerPackages] = useState<ComposerPackage[]>([]);
+  const packagesProjectIdRef = useRef<string | null>(null);
+  const refreshComposerSeqRef = useRef<number>(0);
+  const isRefreshingComposerRef = useRef<boolean>(false);
   const [composerSearchResults, setComposerSearchResults] = useState<ComposerSearchResult[]>([]);
   const [composerPreflight, setComposerPreflight] = useState<ComposerPreflight | null>(null);
   const [activeComposerOp, setActiveComposerOp] = useState<ComposerOperationState | null>(null);
-  const [composerInstallModalOpen, setComposerInstallModalOpen] = useState(false);
   const [composerInitialTab, setComposerInitialTab] = useState<"installed" | "search">("installed");
   const [toolingJob, setToolingJob] = useState<ToolingJobView | null>(null);
   const activeToolingJobRef = useRef<{ base: URL; token: string; id: string; kind: ToolingJobKind } | null>(null);
 
   useEffect(() => {
     const cleanup = onComposerOutput((event) => {
+      // Stream output directly to Playground Logs so complete execution logs are available in Logs panel
+      const lines = event.chunk.split("\n").map((l) => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        emitUiLog("info", `Composer: ${line}`);
+      }
+
       setActiveComposerOp((prev) => {
         if (!prev || prev.status !== "running") return prev;
 
@@ -230,6 +270,7 @@ export function App() {
   const [emailOpen, setEmailOpen] = useState(false);
   const [siteSettingsOpen, setSiteSettingsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [apiTesterOpen, setApiTesterOpen] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
   const autoSaveTimerRef = useRef<number | null>(null);
   const [activeFloatingPanel, setActiveFloatingPanel] = useState<FloatingPanelKind>(null);
@@ -255,7 +296,9 @@ export function App() {
   const [switchStages, setSwitchStages] = useState<InitStage[] | null>(null);
   const [switchProgress, setSwitchProgress] = useState<ProgressState | null>(null);
   const [switchSourceProjectId, setSwitchSourceProjectId] = useState<string | null>(null);
+  const [switchTargetProjectId, setSwitchTargetProjectId] = useState<string | null>(null);
   const isSwitchingProjectRef = useRef(false);
+  const projectSwitchEpochRef = useRef(0);
   const [createNewProjectModalOpen, setCreateNewProjectModalOpen] = useState(false);
   const [isDuplicatingProject, setIsDuplicatingProject] = useState(false);
   const [isDeletingProject, setIsDeletingProject] = useState(false);
@@ -274,7 +317,21 @@ export function App() {
   const [initLogs, setInitLogs] = useState<LogEntryItem[]>([]);
   const [initError, setInitError] = useState<string | null>(null);
   const [pendingSetupOptions, setPendingSetupOptions] = useState<AdvancedSetupOptions>(DEFAULT_ADVANCED_SETUP_OPTIONS);
+  const [pendingProjectEnv, setPendingProjectEnv] = useState<ProjectEnvironment | null>(null);
+  const [isCreatingProject, setIsCreatingProject] = useState(false);
+  const isCreatingProjectRef = useRef(false);
   const [importInitialFile, setImportInitialFile] = useState<File | null>(null);
+
+  // Local folder sync state
+  const [syncState, setSyncState] = useState<SyncListenerState>(() => localFolderSync.getState());
+  const [activeSyncConflict, setActiveSyncConflict] = useState<SyncConflict | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = localFolderSync.subscribe((state) => {
+      setSyncState(state);
+    });
+    return unsubscribe;
+  }, []);
 
   const [openFiles, setOpenFiles] = useState<string[]>(() =>
     initialWsState?.openFiles && initialWsState.openFiles.length > 0
@@ -288,6 +345,11 @@ export function App() {
   useEffect(() => {
     if (startupAutoRestoreRef.current) return;
     startupAutoRestoreRef.current = true;
+
+    // Warm up the Playground API in the background so SW and worker initialize early
+    getPlaygroundApi().catch((err) => {
+      console.warn("Background API warmup failed:", err);
+    });
 
     const records = loadProjectRecords();
     if (records.length === 0) {
@@ -343,7 +405,53 @@ export function App() {
   const lastPreviewInteractionRef = useRef<number>(0);
   const coordinatorRef = useRef<AutoRefreshCoordinator | null>(null);
   const isBuildingRef = useRef<boolean>(false);
-  const [fileBuffers, setFileBuffers] = useState<Record<string, { text: string; dirty: boolean }>>({});
+  const [fileBuffers, setFileBuffers] = useState<Record<string, EditorBufferEntry>>({});
+  const [externalConflicts, setExternalConflicts] = useState<Record<string, ExternalFileConflict>>({});
+
+  const apiRef = useRef<PlaygroundApi | null>(api);
+  apiRef.current = api;
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const activeSessionIdRef = useRef<string>(crypto.randomUUID());
+  const selectedPathRef = useRef<string>(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const textRef = useRef<string>(text);
+  textRef.current = text;
+  const dirtyRef = useRef<boolean>(dirty);
+  dirtyRef.current = dirty;
+  const openFilesRef = useRef<string[]>(openFiles);
+  openFilesRef.current = openFiles;
+  const fileBuffersRef = useRef<Record<string, EditorBufferEntry>>(fileBuffers);
+  fileBuffersRef.current = fileBuffers;
+  const externalConflictsRef = useRef<Record<string, ExternalFileConflict>>(externalConflicts);
+  externalConflictsRef.current = externalConflicts;
+
+  const revisionTrackerRef = useRef<DocumentRevisionTracker>(new DocumentRevisionTracker());
+  const suppressEditorChangeRef = useRef<boolean>(false);
+
+  function cancelPendingAutoSave() {
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }
+
+  function updateFileBuffers(
+    updater: (prev: Record<string, EditorBufferEntry>) => Record<string, EditorBufferEntry>
+  ) {
+    const next = updater(fileBuffersRef.current);
+    fileBuffersRef.current = next;
+    setFileBuffers(next);
+  }
+
+  function updateExternalConflicts(
+    updater: (prev: Record<string, ExternalFileConflict>) => Record<string, ExternalFileConflict>
+  ) {
+    const next = updater(externalConflictsRef.current);
+    externalConflictsRef.current = next;
+    setExternalConflicts(next);
+  }
+
   const dirtyFiles = useMemo(() => {
     const set = new Set<string>();
     if (dirty && selectedPath) set.add(selectedPath);
@@ -377,6 +485,7 @@ export function App() {
   const editorRef = useRef<any>(null);
   const monacoRef = useRef<any>(null);
   const monacoDisposeRef = useRef<null | (() => void)>(null);
+  const autoCloseDisposeRef = useRef<null | (() => void)>(null);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
   const laravelIndexRef = useRef<LaravelIndex>({
     views: [],
@@ -719,6 +828,19 @@ export function App() {
     customName?: string,
     zipFile?: File
   ) {
+    if (action === "new") {
+      if (isCreatingProjectRef.current) {
+        console.warn("Project creation is already in progress.");
+        return;
+      }
+      isCreatingProjectRef.current = true;
+      setIsCreatingProject(true);
+      (window as any).__lpCreatingProject = true;
+      if (environmentOrOptions && "laravelVersion" in environmentOrOptions) {
+        setPendingProjectEnv(environmentOrOptions);
+      }
+    }
+
     setInitActionType(action);
     setInitError(null);
     setBootError(null);
@@ -728,6 +850,13 @@ export function App() {
 
     const name = customName?.trim() || (action === "continue" && targetProject ? targetProject.name : "My Laravel Project");
     setInitProjectName(name);
+    setInitLogs([
+      {
+        ts: new Date().toISOString(),
+        level: "info",
+        message: action === "new" ? `Creating project "${name}"…` : `Starting ${action} initialization…`
+      }
+    ]);
 
     if (action === "import") {
       if (zipFile) {
@@ -780,61 +909,170 @@ export function App() {
           }
         }
 
-        await a.reset();
-        nodeRuntime.cleanProject().catch(() => {});
+        // CRITICAL: Detach local folder sync when creating a new project!
+        localFolderSync.detach();
 
-        const newId = `project-${Date.now()}`;
-        const finalName = customName?.trim() || "My Laravel Project";
         const env: ProjectEnvironment =
           environmentOrOptions && "laravelVersion" in environmentOrOptions
             ? environmentOrOptions
             : { laravelVersion: "12.x", phpVersion: "8.3", database: "sqlite" };
+
+        if (env.laravelVersion === "13.x" && (!env.phpVersion || env.phpVersion === "8.3")) {
+          env.phpVersion = "8.4";
+        }
+
+        const newId = generateProjectId();
+        const finalName = customName?.trim() || "My Laravel Project";
+        const snapshotName = generateProjectSnapshotName(newId);
+
+        const nextSession = crypto.randomUUID();
+        activeSessionIdRef.current = nextSession;
+        setActiveProjectId(newId);
+        setActiveProjectIdState(newId);
+        if (a.setCurrentProject) {
+          await a.setCurrentProject(newId, snapshotName, nextSession);
+        }
+
+        setInitLogs((prev) => [
+          ...prev,
+          { ts: new Date().toISOString(), level: "info", message: "Resetting workspace environment…" }
+        ]);
+
+        await a.reset({ laravelVersion: env.laravelVersion, phpVersion: env.phpVersion as "8.3" | "8.4" });
+        nodeRuntime.cleanProject().catch(() => {});
 
         const newRecord: ProjectRecord = {
           id: newId,
           name: finalName,
           createdAt: Date.now(),
           lastOpenedAt: Date.now(),
-          snapshotName: `proj-snap-${newId}`,
+          snapshotName,
           environment: env
         };
 
-        if (env.laravelVersion === "13.x") {
+        // Persist and verify project record immediately so project identity is preserved
+        const freshList = loadProjectRecords();
+        const updated = [newRecord, ...freshList.filter((rec) => rec.id !== newId)];
+        saveProjectRecords(updated);
+        // Verify storage
+        const verifiedRecords = loadProjectRecords();
+        if (!verifiedRecords.some((r) => r.id === newId)) {
+          throw new Error("Failed to verify saved project in browser storage.");
+        }
+        setProjectRecords(updated);
+        setProjectName(finalName);
+
+        try {
+          await a.setBaseline({ includeVendor: false });
+          await a.saveSnapshot(snapshotName);
+        } catch (baseErr) {
+          console.warn("Initial baseline save warning:", baseErr);
+        }
+
+        setInitLogs((prev) => [
+          ...prev,
+          { ts: new Date().toISOString(), level: "info", message: `Project record created: ${finalName}` }
+        ]);
+
+        // Apply PHP runtime version if requested and supported
+        if (a.setPhpVersion && (env.phpVersion === "8.3" || env.phpVersion === "8.4")) {
           try {
-            const composerText = await a.readText("/workspace/composer.json");
+            await a.setPhpVersion(env.phpVersion as "8.3" | "8.4");
+            setInitLogs((prev) => [
+              ...prev,
+              { ts: new Date().toISOString(), level: "info", message: `PHP runtime set to ${env.phpVersion}` }
+            ]);
+          } catch (phpErr) {
+            console.warn("Could not set PHP version:", phpErr);
+          }
+        }
+
+        // Configure composer.json according to environment requirements
+        try {
+          let composerText = "";
+          try {
+            composerText = await a.readText("/workspace/composer.json");
+          } catch {
+            composerText = "";
+          }
+          if (composerText) {
             const composer = JSON.parse(composerText);
             if (composer && typeof composer === "object") {
               composer.require = composer.require || {};
-              composer.require["laravel/framework"] = "^13.0";
-              composer.require["php"] = "^8.3";
+              if (env.laravelVersion === "13.x") {
+                composer.require["laravel/framework"] = "^13.0";
+                if (composer.require["laravel/tinker"]) {
+                  composer.require["laravel/tinker"] = "^3.0";
+                }
+              } else {
+                composer.require["laravel/framework"] = "^12.0";
+                if (composer.require["laravel/tinker"]) {
+                  composer.require["laravel/tinker"] = "^2.10.1";
+                }
+              }
+              composer.require["php"] = env.phpVersion === "8.4" ? "^8.4" : "^8.3";
+
+              // Keep config.platform.php synchronized with project's PHP runtime
+              if (composer.config?.platform?.php) {
+                composer.config.platform.php = env.phpVersion === "8.4" ? "8.4.17" : "8.3.30";
+              }
+
               await a.writeText("/workspace/composer.json", JSON.stringify(composer, null, 4));
             }
-          } catch (e) {
-            console.warn("Could not configure Laravel 13 composer.json:", e);
           }
+        } catch (e) {
+          console.warn("Could not configure composer.json:", e);
+        }
+
+        // Validate starter template consistency before marking project creation complete
+        try {
+          const lockRaw = await a.readText("/workspace/composer.lock");
+          const lock = JSON.parse(lockRaw);
+          const lockedFw = lock?.packages?.find((p: any) => p?.name === "laravel/framework");
+          const lockedTinker = lock?.packages?.find((p: any) => p?.name === "laravel/tinker");
+          const expectedMajor = env.laravelVersion === "13.x" ? "13" : "12";
+          const actualMajor = lockedFw?.version ? String(lockedFw.version).replace(/^v/i, "").split(".")[0] : null;
+
+          if (actualMajor && actualMajor !== expectedMajor) {
+            throw new Error(`Starter template mismatch: composer.lock contains Laravel ${lockedFw?.version || "unknown"}, but project requires Laravel ${expectedMajor}.x.`);
+          }
+          if (env.laravelVersion === "13.x" && lockedTinker?.version && String(lockedTinker.version).startsWith("v2.")) {
+            throw new Error(`Starter template mismatch: composer.lock contains outdated Laravel Tinker ${lockedTinker.version} incompatible with Laravel 13.`);
+          }
+          if (env.laravelVersion === "12.x" && lockedTinker?.version && String(lockedTinker.version).startsWith("v3.")) {
+            throw new Error(`Starter template mismatch: composer.lock contains Laravel Tinker ${lockedTinker.version} incompatible with Laravel 12.`);
+          }
+
+          const postInitStatus = await a.getStatus();
+          if (!postInitStatus.installedLaravel || !postInitStatus.dependenciesComplete) {
+            throw new Error(`Starter template dependency validation failed: ${postInitStatus.missingPackages?.join(", ") || "incomplete dependencies"}`);
+          }
+        } catch (validationErr) {
+          console.error("Starter template validation error:", validationErr);
+          throw validationErr;
         }
 
         // Run standard initial migrations on the fresh SQLite database
         try {
           await a.runArtisan(["migrate", "--force"]);
+          setInitLogs((prev) => [
+            ...prev,
+            { ts: new Date().toISOString(), level: "info", message: "Initial database migrations completed" }
+          ]);
         } catch (err) {
           console.warn("Initial migration failed:", err);
+          setInitLogs((prev) => [
+            ...prev,
+            { ts: new Date().toISOString(), level: "warn", message: `Database migration notice: ${err instanceof Error ? err.message : String(err)}` }
+          ]);
         }
 
         // Checkpoint the fresh project snapshot
         try {
-          await a.saveSnapshot(`proj-snap-${newId}`);
+          await a.saveSnapshot(snapshotName, { includeVendor: true });
         } catch (snapErr) {
           console.warn("Initial snapshot save failed:", snapErr);
         }
-
-        const freshList = loadProjectRecords();
-        const updated = [newRecord, ...freshList.filter((rec) => rec.id !== newId)];
-        setProjectRecords(updated);
-        saveProjectRecords(updated);
-        setActiveProjectId(newId);
-        setActiveProjectIdState(newId);
-        setProjectName(finalName);
 
         setOpenFiles(["/workspace/routes/web.php"]);
         setSelectedPath("/workspace/routes/web.php");
@@ -853,7 +1091,13 @@ export function App() {
       } else if (action === "continue") {
         const proj = targetProject || lastProject;
         if (proj) {
+          const nextSession = crypto.randomUUID();
+          activeSessionIdRef.current = nextSession;
           const currentActive = activeProjectId || getActiveProjectId();
+          const snapCandidate = proj.snapshotName || `proj-snap-${proj.id}`;
+          if (a.setCurrentProject) {
+            await a.setCurrentProject(proj.id, snapCandidate, nextSession);
+          }
           if (proj.snapshotName && proj.id !== currentActive) {
             try {
               await a.loadSnapshot(proj.snapshotName);
@@ -861,6 +1105,20 @@ export function App() {
               console.warn("Snapshot restore failed, continuing with active workspace:", snapErr);
             }
           }
+
+          // Ensure project-configured PHP version is active
+          const targetPhp = proj.environment?.phpVersion as "8.3" | "8.4" | undefined;
+          if (targetPhp && (targetPhp === "8.3" || targetPhp === "8.4") && a.setPhpVersion) {
+            try {
+              await a.setPhpVersion(targetPhp);
+              a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+            } catch (phpErr) {
+              console.warn("Could not set PHP version during continue:", phpErr);
+            }
+          }
+
+          // Automatically sync project metadata (e.g. Laravel framework version) without touching composer files
+          detectAndSyncProjectEnvironment(proj.id).catch(() => {});
 
           // On refresh/startup, if dependencies are incomplete, attempt local restoration from snapshot
           try {
@@ -905,25 +1163,21 @@ export function App() {
       setAppScreen("workspace");
     } catch (e) {
       console.error("Initialization failed:", e);
-      setInitError(e instanceof Error ? e.message : String(e));
-      // In case of new project creation failure, attempt safe rollback to previous project
-      if (action === "new") {
-        const currentActiveId = activeProjectId || getActiveProjectId();
-        const records = loadProjectRecords();
-        const prev = records.find((p) => p.id === currentActiveId);
-        if (prev) {
-          const targetApi = api || (window as any).__lpApi;
-          if (targetApi && prev.snapshotName) {
-            try {
-              await targetApi.loadSnapshot(prev.snapshotName);
-              setActiveProjectId(prev.id);
-              setActiveProjectIdState(prev.id);
-              setProjectName(prev.name);
-            } catch (rollErr) {
-              console.warn("Rollback failed:", rollErr);
-            }
-          }
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      setInitError(errorMsg);
+      setInitLogs((prev) => [
+        ...prev,
+        {
+          ts: new Date().toISOString(),
+          level: "error",
+          message: `Project initialization failed: ${errorMsg}`
         }
+      ]);
+    } finally {
+      if (action === "new") {
+        isCreatingProjectRef.current = false;
+        setIsCreatingProject(false);
+        (window as any).__lpCreatingProject = false;
       }
     }
   }
@@ -993,38 +1247,381 @@ export function App() {
     }
   }
 
-  async function loadFile(
-    a: PlaygroundApi,
-    path: string,
-    options?: { discardCurrentBuffer?: boolean; setAsOnlyTab?: boolean }
-  ) {
-    setLoadingFile(true);
+  function refreshLaravelHints(rawPath: string, content: string) {
+    const targetPath = canonicalizeWorkspacePath(rawPath);
     try {
-      if (!options?.discardCurrentBuffer) {
-        // Persist current buffer before switching.
-        setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text, dirty } }));
+      if ((targetPath === "/workspace/composer.json" || targetPath === "/workspace/.env") && apiRef.current) {
+        refreshProjectName(apiRef.current).catch(() => {});
+      }
+      if (targetPath === "/workspace/routes/web.php") {
+        laravelIndexRef.current = { ...laravelIndexRef.current, routeNames: extractRouteNames(content) };
+      } else if (targetPath === "/workspace/.env") {
+        laravelIndexRef.current = { ...laravelIndexRef.current, envKeys: extractEnvKeys(content) };
+      } else if (targetPath.startsWith("/workspace/config/") && targetPath.endsWith(".php")) {
+        const file = targetPath.split("/").pop()!.replace(/\.php$/, "");
+        const nextKeys = extractConfigKeysFromFile(file, content);
+        const keepOther = laravelIndexRef.current.configKeys.filter((k) => !k.startsWith(file + "."));
+        laravelIndexRef.current = { ...laravelIndexRef.current, configKeys: [...keepOther, ...nextKeys] };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function applyDiskContentToOpenDocument(rawPath: string, diskText: string) {
+    const canonical = canonicalizeWorkspacePath(rawPath);
+    const prevRev = fileBuffersRef.current[canonical]?.revision ?? 0;
+
+    updateFileBuffers((prev) => ({
+      ...prev,
+      [canonical]: {
+        text: diskText,
+        dirty: false,
+        baseDiskText: diskText,
+        revision: prevRev + 1
+      }
+    }));
+
+    if (externalConflictsRef.current[canonical]) {
+      updateExternalConflicts((prev) => {
+        const { [canonical]: _removed, ...rest } = prev;
+        return rest;
+      });
+    }
+
+    syncMonacoModelContent(
+      monacoRef.current,
+      editorRef.current,
+      canonical,
+      diskText,
+      (suppressed) => {
+        suppressEditorChangeRef.current = suppressed;
+      },
+      activeProjectIdRef.current || undefined
+    );
+
+    if (canonical === canonicalizeWorkspacePath(selectedPathRef.current)) {
+      textRef.current = diskText;
+      dirtyRef.current = false;
+      setText(diskText);
+      setDirty(false);
+      setAutoSaveStatus("saved");
+    }
+
+    refreshLaravelHints(canonical, diskText);
+  }
+
+  async function reconcileOpenFilesFromDisk(options: {
+    paths: string[];
+    forceReload: boolean;
+    source: FileChangeSource;
+    knownContents?: Map<string, string>;
+  }) {
+    const currentApi = apiRef.current;
+    if (!currentApi) return;
+
+    const targetPaths = options.paths.length > 0 ? options.paths : ["/workspace"];
+    const candidateSet = new Set<string>([
+      ...openFilesRef.current.map(canonicalizeWorkspacePath),
+      canonicalizeWorkspacePath(selectedPathRef.current),
+      ...Object.keys(fileBuffersRef.current).map(canonicalizeWorkspacePath)
+    ]);
+
+    const affected = Array.from(candidateSet).filter((candidate) =>
+      targetPaths.some((target) => isSameOrDescendantWorkspacePath(candidate, target))
+    );
+    if (affected.length === 0) return;
+
+    if (options.forceReload) {
+      cancelPendingAutoSave();
+      revisionTrackerRef.current.bumpPathsEpoch(affected);
+    }
+
+    for (const canonical of affected) {
+      let diskExists = true;
+      let diskText = "";
+
+      if (options.knownContents?.has(canonical)) {
+        diskText = options.knownContents.get(canonical)!;
+      } else {
+        try {
+          diskText = await currentApi.readText(canonical);
+        } catch {
+          const bin = await currentApi.readBinary(canonical).catch(() => new Uint8Array());
+          if (bin === null) {
+            diskExists = false;
+          } else {
+            continue;
+          }
+        }
       }
 
-      if (options?.setAsOnlyTab) setOpenFiles([path]);
-      else setOpenFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      const isActive = canonical === canonicalizeWorkspacePath(selectedPathRef.current);
+      const storedBuf = fileBuffersRef.current[canonical];
+      const currentBuf: EditorBufferEntry | undefined = isActive
+        ? {
+            text: textRef.current,
+            dirty: dirtyRef.current,
+            baseDiskText: storedBuf?.baseDiskText,
+            revision: storedBuf?.revision ?? 0
+          }
+        : storedBuf;
+
+      const decision = evaluateExternalFileUpdate({
+        rawPath: canonical,
+        diskExists,
+        diskText,
+        buffer: currentBuf,
+        forceReload: options.forceReload,
+        source: options.source
+      });
+
+      if (decision.type === "noop") {
+        continue;
+      }
+
+      if (decision.type === "sync-base") {
+        const rev = (storedBuf?.revision ?? 0) + 1;
+        updateFileBuffers((prev) => ({
+          ...prev,
+          [canonical]: {
+            text: decision.diskText,
+            dirty: false,
+            baseDiskText: decision.diskText,
+            revision: rev
+          }
+        }));
+        if (isActive) {
+          dirtyRef.current = false;
+          setDirty(false);
+          setAutoSaveStatus("saved");
+        }
+        continue;
+      }
+
+      if (decision.type === "update") {
+        applyDiskContentToOpenDocument(canonical, decision.text);
+        continue;
+      }
+
+      if (decision.type === "conflict") {
+        if (isActive) {
+          cancelPendingAutoSave();
+          setAutoSaveStatus("unsaved");
+        }
+        updateExternalConflicts((prev) => ({
+          ...prev,
+          [canonical]: decision.conflict
+        }));
+        continue;
+      }
+
+      if (decision.type === "deleted") {
+        updateFileBuffers((prev) => {
+          const { [canonical]: _removed, ...rest } = prev;
+          return rest;
+        });
+        if (externalConflictsRef.current[canonical]) {
+          updateExternalConflicts((prev) => {
+            const { [canonical]: _removed, ...rest } = prev;
+            return rest;
+          });
+        }
+        const remaining = openFilesRef.current.filter((p) => canonicalizeWorkspacePath(p) !== canonical);
+        openFilesRef.current = remaining;
+        setOpenFiles(remaining);
+        if (isActive) {
+          const fallback = remaining[remaining.length - 1] ?? "/workspace/routes/web.php";
+          if (fallback !== canonical) {
+            await loadFile(currentApi, fallback, { discardCurrentBuffer: true }).catch(() => {});
+          } else {
+            textRef.current = "";
+            dirtyRef.current = false;
+            setText("");
+            setDirty(false);
+            setAutoSaveStatus("saved");
+          }
+        }
+        disposeStaleMonacoModels(monacoRef.current, remaining, editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
+      }
+    }
+  }
+
+  async function resolveExternalConflict(rawPath: string, choice: "reload" | "keep") {
+    const canonical = canonicalizeWorkspacePath(rawPath);
+    const conflict = externalConflictsRef.current[canonical];
+    if (!conflict) return;
+
+    updateExternalConflicts((prev) => {
+      const { [canonical]: _removed, ...rest } = prev;
+      return rest;
+    });
+
+    if (choice === "reload") {
+      cancelPendingAutoSave();
+      revisionTrackerRef.current.bumpPathEpoch(canonical);
+      if (conflict.kind === "deleted") {
+        await reconcileOpenFilesFromDisk({
+          paths: [canonical],
+          forceReload: true,
+          source: conflict.source
+        });
+      } else {
+        let latestDiskText = conflict.diskText;
+        if (apiRef.current) {
+          try {
+            latestDiskText = await apiRef.current.readText(canonical);
+          } catch {
+            // fallback to snapshot conflict diskText
+          }
+        }
+        applyDiskContentToOpenDocument(canonical, latestDiskText);
+      }
+      return;
+    }
+
+    // choice === "keep": keep editor's unsaved text, update baseDiskText to current disk, mark dirty so user can save
+    const rev = (fileBuffersRef.current[canonical]?.revision ?? 0) + 1;
+    const editorText =
+      canonical === canonicalizeWorkspacePath(selectedPathRef.current)
+        ? textRef.current
+        : (fileBuffersRef.current[canonical]?.text ?? conflict.editorText);
+    updateFileBuffers((prev) => ({
+      ...prev,
+      [canonical]: {
+        text: editorText,
+        dirty: true,
+        baseDiskText: conflict.diskText,
+        revision: rev
+      }
+    }));
+    if (canonical === canonicalizeWorkspacePath(selectedPathRef.current)) {
+      dirtyRef.current = true;
+      setDirty(true);
+      setAutoSaveStatus("unsaved");
+    }
+  }
+
+  async function loadFile(
+    a: PlaygroundApi,
+    rawPath: string,
+    options?: { discardCurrentBuffer?: boolean; setAsOnlyTab?: boolean }
+  ) {
+    const path = canonicalizeWorkspacePath(rawPath);
+    const currentSelected = canonicalizeWorkspacePath(selectedPathRef.current);
+    setLoadingFile(true);
+    try {
+      if (!options?.discardCurrentBuffer && currentSelected) {
+        const prevEntry = fileBuffersRef.current[currentSelected];
+        updateFileBuffers((prev) => ({
+          ...prev,
+          [currentSelected]: {
+            text: textRef.current,
+            dirty: dirtyRef.current,
+            baseDiskText: prevEntry?.baseDiskText,
+            revision: prevEntry?.revision ?? 0
+          }
+        }));
+      }
+
+      if (options?.setAsOnlyTab) {
+        openFilesRef.current = [path];
+        setOpenFiles([path]);
+      } else {
+        const nextOpen = openFilesRef.current.includes(path) ? openFilesRef.current : [...openFilesRef.current, path];
+        openFilesRef.current = nextOpen;
+        setOpenFiles(nextOpen);
+      }
+
       const t = await a.readText(path);
+      const rev = (fileBuffersRef.current[path]?.revision ?? 0) + 1;
+
+      selectedPathRef.current = path;
+      textRef.current = t;
+      dirtyRef.current = false;
       setSelectedPath(path);
       setText(t);
       setDirty(false);
-      if (options?.setAsOnlyTab) setFileBuffers({ [path]: { text: t, dirty: false } });
-      else setFileBuffers((prev) => ({ ...prev, [path]: { text: t, dirty: false } }));
+      setAutoSaveStatus("saved");
+
+      if (options?.setAsOnlyTab) {
+        const nextBuffers: Record<string, EditorBufferEntry> = {
+          [path]: { text: t, dirty: false, baseDiskText: t, revision: rev }
+        };
+        fileBuffersRef.current = nextBuffers;
+        setFileBuffers(nextBuffers);
+        updateExternalConflicts(() => ({}));
+        disposeStaleMonacoModels(monacoRef.current, [path], editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
+      } else {
+        updateFileBuffers((prev) => ({
+          ...prev,
+          [path]: { text: t, dirty: false, baseDiskText: t, revision: rev }
+        }));
+        if (options?.discardCurrentBuffer && externalConflictsRef.current[path]) {
+          updateExternalConflicts((prev) => {
+            const { [path]: _removed, ...rest } = prev;
+            return rest;
+          });
+        }
+      }
+
+      syncMonacoModelContent(
+        monacoRef.current,
+        editorRef.current,
+        path,
+        t,
+        (suppressed) => {
+          suppressEditorChangeRef.current = suppressed;
+        },
+        activeProjectIdRef.current || undefined
+      );
+      refreshLaravelHints(path, t);
     } catch {
       // Default to public/index.php if the requested file doesn't exist yet.
       const fallback = "/workspace/public/index.php";
       try {
         const t2 = await a.readText(fallback);
-        if (options?.setAsOnlyTab) setOpenFiles([fallback]);
-        else setOpenFiles((prev) => (prev.includes(fallback) ? prev : [...prev, fallback]));
+        const rev = (fileBuffersRef.current[fallback]?.revision ?? 0) + 1;
+        if (options?.setAsOnlyTab) {
+          openFilesRef.current = [fallback];
+          setOpenFiles([fallback]);
+        } else {
+          const nextOpen = openFilesRef.current.includes(fallback)
+            ? openFilesRef.current
+            : [...openFilesRef.current, fallback];
+          openFilesRef.current = nextOpen;
+          setOpenFiles(nextOpen);
+        }
+        selectedPathRef.current = fallback;
+        textRef.current = t2;
+        dirtyRef.current = false;
         setSelectedPath(fallback);
         setText(t2);
         setDirty(false);
-        if (options?.setAsOnlyTab) setFileBuffers({ [fallback]: { text: t2, dirty: false } });
-        else setFileBuffers((prev) => ({ ...prev, [fallback]: { text: t2, dirty: false } }));
+        setAutoSaveStatus("saved");
+        if (options?.setAsOnlyTab) {
+          const nextBuffers: Record<string, EditorBufferEntry> = {
+            [fallback]: { text: t2, dirty: false, baseDiskText: t2, revision: rev }
+          };
+          fileBuffersRef.current = nextBuffers;
+          setFileBuffers(nextBuffers);
+          disposeStaleMonacoModels(monacoRef.current, [fallback], editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
+        } else {
+          updateFileBuffers((prev) => ({
+            ...prev,
+            [fallback]: { text: t2, dirty: false, baseDiskText: t2, revision: rev }
+          }));
+        }
+        syncMonacoModelContent(
+          monacoRef.current,
+          editorRef.current,
+          fallback,
+          t2,
+          (suppressed) => {
+            suppressEditorChangeRef.current = suppressed;
+          },
+          activeProjectIdRef.current || undefined
+        );
       } catch {
         // ignore
       }
@@ -1033,50 +1630,108 @@ export function App() {
     }
   }
 
-  async function saveFile() {
-    if (!api || isDeletingProjectRef.current) return;
-    setAutoSaveStatus("saving");
-    try {
-      await api.writeText(selectedPath, text);
-      setDirty(false);
-      setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text, dirty: false } }));
-      setAutoSaveStatus("saved");
+  async function saveFile(options?: { path?: string; text?: string }) {
+    const currentApi = apiRef.current;
+    if (!currentApi || isDeletingProjectRef.current) return;
 
-      // Notify centralized file-change notification system
-      fileChangeNotifier.notify({
-        projectId: activeProjectId || "default",
-        path: selectedPath,
-        operation: "update",
-        source: "editor",
-        timestamp: Date.now()
-      });
-
-      // Fallback reload if AutoRefreshCoordinator is not mounted
-      if (!coordinatorRef.current) {
-        schedulePreviewReload();
-      }
-    } catch {
+    const targetPath = canonicalizeWorkspacePath(options?.path ?? selectedPathRef.current);
+    if (externalConflictsRef.current[targetPath]) {
       setAutoSaveStatus("unsaved");
+      return;
     }
 
-    // Best-effort: keep IntelliSense hints up-to-date for common Laravel files.
-    try {
-      if (selectedPath === "/workspace/composer.json" || selectedPath === "/workspace/.env") {
-        refreshProjectName(api).catch(() => {});
-      }
-      if (selectedPath === "/workspace/routes/web.php") {
-        laravelIndexRef.current = { ...laravelIndexRef.current, routeNames: extractRouteNames(text) };
-      } else if (selectedPath === "/workspace/.env") {
-        laravelIndexRef.current = { ...laravelIndexRef.current, envKeys: extractEnvKeys(text) };
-      } else if (selectedPath.startsWith("/workspace/config/") && selectedPath.endsWith(".php")) {
-        const file = selectedPath.split("/").pop()!.replace(/\.php$/, "");
-        const nextKeys = extractConfigKeysFromFile(file, text);
-        const keepOther = laravelIndexRef.current.configKeys.filter((k) => !k.startsWith(file + "."));
-        laravelIndexRef.current = { ...laravelIndexRef.current, configKeys: [...keepOther, ...nextKeys] };
-      }
-    } catch {
-      // ignore
+    const contentToSave = options?.text ?? textRef.current;
+    const token = revisionTrackerRef.current.captureSaveToken(targetPath, activeProjectIdRef.current);
+
+    if (!revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current)) {
+      return;
     }
+
+    setAutoSaveStatus("saving");
+    const savePromise = (async () => {
+      try {
+        await currentApi.writeText(targetPath, contentToSave, {
+          projectId: activeProjectIdRef.current || undefined,
+          sessionId: activeSessionIdRef.current
+        });
+
+        // If a revert, snapshot restore, or project switch invalidated this save while in flight,
+        // do NOT mark the buffer clean or overwrite newer state.
+        if (!revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current)) {
+          return;
+        }
+
+        const stillMatchesActive =
+          canonicalizeWorkspacePath(selectedPathRef.current) === targetPath && textRef.current === contentToSave;
+        const storedBuf = fileBuffersRef.current[targetPath];
+        const stillMatchesBuffer = !storedBuf || storedBuf.text === contentToSave;
+        const nextRev = (storedBuf?.revision ?? 0) + 1;
+
+        if (stillMatchesBuffer) {
+          updateFileBuffers((prev) => ({
+            ...prev,
+            [targetPath]: {
+              text: contentToSave,
+              dirty: false,
+              baseDiskText: contentToSave,
+              revision: nextRev
+            }
+          }));
+        } else {
+          // User continued editing while save was in flight: advance baseDiskText only
+          updateFileBuffers((prev) => ({
+            ...prev,
+            [targetPath]: {
+              ...(prev[targetPath] ?? { text: contentToSave, dirty: true }),
+              baseDiskText: contentToSave
+            }
+          }));
+        }
+
+        if (stillMatchesActive) {
+          dirtyRef.current = false;
+          setDirty(false);
+          setAutoSaveStatus("saved");
+        } else if (canonicalizeWorkspacePath(selectedPathRef.current) === targetPath) {
+          setAutoSaveStatus("unsaved");
+        }
+
+        fileChangeNotifier.notify({
+          projectId: token.projectId || "default",
+          path: targetPath,
+          operation: "update",
+          source: "editor",
+          timestamp: Date.now()
+        });
+
+        if (localFolderSync.isLinkedForProject(activeProjectId)) {
+          localFolderSync
+            .writePlaygroundFileToLocal(targetPath, contentToSave, activeProjectId, {
+              sessionId: activeSessionIdRef.current,
+              api: currentApi
+            })
+            .catch((err) => {
+              console.error("Failed to sync file to local folder:", err);
+            });
+        }
+
+        if (!coordinatorRef.current) {
+          schedulePreviewReload();
+        }
+      } catch {
+        if (
+          revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current) &&
+          canonicalizeWorkspacePath(selectedPathRef.current) === targetPath
+        ) {
+          setAutoSaveStatus("unsaved");
+        }
+      }
+
+      refreshLaravelHints(targetPath, contentToSave);
+    })();
+
+    revisionTrackerRef.current.trackInFlightSave(targetPath, savePromise);
+    await savePromise;
   }
 
   async function executeBuild(options?: { isAuto?: boolean }): Promise<boolean> {
@@ -1157,27 +1812,29 @@ export function App() {
   }
 
   useEffect(() => {
+    const canonicalSelected = canonicalizeWorkspacePath(selectedPath);
     if (!dirty) {
       setAutoSaveStatus("saved");
       return;
     }
-    setAutoSaveStatus("unsaved");
-    if (autoSaveTimerRef.current) {
-      window.clearTimeout(autoSaveTimerRef.current);
+    if (externalConflicts[canonicalSelected]) {
+      cancelPendingAutoSave();
+      setAutoSaveStatus("unsaved");
+      return;
     }
+    setAutoSaveStatus("unsaved");
+    cancelPendingAutoSave();
+    const scheduledPath = canonicalSelected;
+    const scheduledText = text;
     autoSaveTimerRef.current = window.setTimeout(async () => {
-      setAutoSaveStatus("saving");
-      try {
-        await saveFile();
-      } catch {
-        setAutoSaveStatus("unsaved");
-      }
+      autoSaveTimerRef.current = null;
+      await saveFile({ path: scheduledPath, text: scheduledText });
     }, 1200);
 
     return () => {
-      if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+      cancelPendingAutoSave();
     };
-  }, [dirty, text, selectedPath]);
+  }, [dirty, text, selectedPath, externalConflicts]);
 
   async function exportCleanZip() {
     if (!api) return;
@@ -1196,20 +1853,54 @@ export function App() {
     }
   }
 
-  async function openFile(path: string, options?: { lineNumber?: number; column?: number }) {
+  async function openFile(rawPath: string, options?: { lineNumber?: number; column?: number }) {
     if (!api) return;
+    const path = canonicalizeWorkspacePath(rawPath);
     if (view === "preview") {
       setView(lastEditorViewRef.current || "split");
       setFilesOpen(true);
     }
-    // If we have a buffer for it, use it immediately (no async flicker).
-    const cached = fileBuffers[path];
+    const prevSelected = canonicalizeWorkspacePath(selectedPathRef.current);
+    const cached = fileBuffersRef.current[path];
     if (cached) {
-      setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text, dirty } }));
-      setOpenFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      if (prevSelected && prevSelected !== path) {
+        const prevBuf = fileBuffersRef.current[prevSelected];
+        updateFileBuffers((prev) => ({
+          ...prev,
+          [prevSelected]: {
+            text: textRef.current,
+            dirty: dirtyRef.current,
+            baseDiskText: prevBuf?.baseDiskText,
+            revision: prevBuf?.revision ?? 0
+          }
+        }));
+      }
+      const nextOpen = openFilesRef.current.includes(path) ? openFilesRef.current : [...openFilesRef.current, path];
+      openFilesRef.current = nextOpen;
+      setOpenFiles(nextOpen);
+      selectedPathRef.current = path;
+      textRef.current = cached.text;
+      dirtyRef.current = cached.dirty;
       setSelectedPath(path);
       setText(cached.text);
       setDirty(cached.dirty);
+      setAutoSaveStatus(cached.dirty ? "unsaved" : "saved");
+
+      syncMonacoModelContent(
+        monacoRef.current,
+        editorRef.current,
+        path,
+        cached.text,
+        (suppressed) => {
+          suppressEditorChangeRef.current = suppressed;
+        },
+        activeProjectIdRef.current || undefined
+      );
+
+      // Verify clean buffer against disk asynchronously in case an external tool modified it
+      if (!cached.dirty) {
+        reconcileOpenFilesFromDisk({ paths: [path], forceReload: false, source: "runtime" }).catch(() => {});
+      }
     } else {
       await loadFile(api, path);
     }
@@ -1247,61 +1938,114 @@ export function App() {
       .catch(() => {});
   }
 
-  async function closeTab(path: string) {
-    setOpenFiles((prev) => {
-      const next = prev.filter((p) => p !== path);
-      return next.length ? next : prev;
-    });
-    setFileBuffers((prev) => {
-      const { [path]: _removed, ...rest } = prev;
-      return rest;
-    });
-    if (path === selectedPath) {
-      const idx = openFiles.indexOf(path);
-      const fallback = openFiles[idx - 1] ?? openFiles[idx + 1] ?? "/workspace/routes/web.php";
-      if (fallback && fallback !== path) openFile(fallback).catch(() => {});
+  async function closeTab(rawPath: string) {
+    const path = canonicalizeWorkspacePath(rawPath);
+    const prevOpen = openFilesRef.current;
+    const filtered = prevOpen.filter((p) => canonicalizeWorkspacePath(p) !== path);
+    const nextOpen = filtered.length ? filtered : prevOpen;
+    openFilesRef.current = nextOpen;
+    setOpenFiles(nextOpen);
+
+    if (filtered.length > 0) {
+      revisionTrackerRef.current.bumpPathEpoch(path);
+      updateFileBuffers((prev) => {
+        const { [path]: _removed, ...rest } = prev;
+        return rest;
+      });
+      if (externalConflictsRef.current[path]) {
+        updateExternalConflicts((prev) => {
+          const { [path]: _removed, ...rest } = prev;
+          return rest;
+        });
+      }
+      if (path === canonicalizeWorkspacePath(selectedPathRef.current)) {
+        cancelPendingAutoSave();
+        const idx = prevOpen.findIndex((p) => canonicalizeWorkspacePath(p) === path);
+        const fallback = prevOpen[idx - 1] ?? prevOpen[idx + 1] ?? "/workspace/routes/web.php";
+        if (fallback && canonicalizeWorkspacePath(fallback) !== path) {
+          await openFile(fallback).catch(() => {});
+        }
+      }
+      disposeStaleMonacoModels(monacoRef.current, nextOpen, editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
     }
   }
 
-  async function renameOpenFile(fromPath: string, toPath: string) {
+  async function renameOpenFile(rawFromPath: string, rawToPath: string) {
     if (!api) return;
-    if (fromPath === selectedPath && dirty) {
+    const fromPath = canonicalizeWorkspacePath(rawFromPath);
+    const toPath = canonicalizeWorkspacePath(rawToPath);
+    const isFromActive = fromPath === canonicalizeWorkspacePath(selectedPathRef.current);
+    if (isFromActive && dirtyRef.current) {
       const ok = confirm("This file has unsaved changes. Save before renaming?");
       if (ok) {
-        await api.writeText(selectedPath, text);
-        setDirty(false);
+        await saveFile({ path: fromPath, text: textRef.current });
       }
     }
-    await api.renamePath(fromPath, toPath);
-    setOpenFiles((prev) => prev.map((p) => (p === fromPath ? toPath : p)));
-    setFileBuffers((prev) => {
-      const buf = prev[fromPath] ?? (fromPath === selectedPath ? { text, dirty } : undefined);
+    cancelPendingAutoSave();
+    revisionTrackerRef.current.bumpPathsEpoch([fromPath, toPath]);
+    await api.renamePath(fromPath, toPath, {
+      projectId: activeProjectIdRef.current || undefined,
+      sessionId: activeSessionIdRef.current
+    });
+    const nextOpen = openFilesRef.current.map((p) => (canonicalizeWorkspacePath(p) === fromPath ? toPath : p));
+    openFilesRef.current = nextOpen;
+    setOpenFiles(nextOpen);
+    updateFileBuffers((prev) => {
+      const buf =
+        prev[fromPath] ?? (isFromActive ? { text: textRef.current, dirty: dirtyRef.current } : undefined);
       const { [fromPath]: _removed, ...rest } = prev;
       return buf ? { ...rest, [toPath]: buf } : rest;
     });
-    if (selectedPath === fromPath) {
+    if (isFromActive) {
+      selectedPathRef.current = toPath;
       setSelectedPath(toPath);
     }
+    disposeStaleMonacoModels(monacoRef.current, nextOpen, editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
     setExplorerKey((k) => k + 1);
   }
 
-  async function deleteOpenPath(path: string) {
+  async function deleteOpenPath(rawPath: string) {
     if (!api) return;
-    if (path === selectedPath && dirty) {
+    const path = canonicalizeWorkspacePath(rawPath);
+    const isActive = path === canonicalizeWorkspacePath(selectedPathRef.current);
+    if (isActive && dirtyRef.current) {
       const ok = confirm("This file has unsaved changes. Delete anyway?");
       if (!ok) return;
     }
-    await api.deletePath(path);
-    setOpenFiles((prev) => prev.filter((p) => p !== path));
-    setFileBuffers((prev) => {
+    cancelPendingAutoSave();
+    revisionTrackerRef.current.bumpPathEpoch(path);
+    await api.deletePath(path, {
+      projectId: activeProjectIdRef.current || undefined,
+      sessionId: activeSessionIdRef.current
+    });
+    if (localFolderSync.isLinkedForProject(activeProjectId)) {
+      localFolderSync
+        .deletePlaygroundFileFromLocal(path, activeProjectId, {
+          sessionId: activeSessionIdRef.current,
+          api
+        })
+        .catch((err) => {
+          console.error("Failed to delete file from local folder:", err);
+        });
+    }
+    const remaining = openFilesRef.current.filter((p) => canonicalizeWorkspacePath(p) !== path);
+    openFilesRef.current = remaining;
+    setOpenFiles(remaining);
+    updateFileBuffers((prev) => {
       const { [path]: _removed, ...rest } = prev;
       return rest;
     });
-    if (selectedPath === path) {
-      const remaining = openFiles.filter((p) => p !== path);
-      const next = remaining[remaining.length - 1] ?? "/workspace/routes/web.php";
-      openFile(next).catch(() => {});
+    if (externalConflictsRef.current[path]) {
+      updateExternalConflicts((prev) => {
+        const { [path]: _removed, ...rest } = prev;
+        return rest;
+      });
     }
+    if (isActive) {
+      const next = remaining[remaining.length - 1] ?? "/workspace/routes/web.php";
+      await openFile(next).catch(() => {});
+    }
+    disposeStaleMonacoModels(monacoRef.current, remaining, editorRef.current?.getModel?.(), activeProjectIdRef.current || undefined);
     setExplorerKey((k) => k + 1);
   }
 
@@ -1312,6 +2056,11 @@ export function App() {
       ? "Install base image? This will reset the playground (clears filesystem + DB)."
       : "Reset playground? This clears filesystem + DB.";
     if (!confirm(msg)) return;
+    cancelPendingAutoSave();
+    revisionTrackerRef.current.bumpWorkspaceEpoch();
+    await revisionTrackerRef.current.awaitInFlightSaves();
+    updateFileBuffers(() => ({}));
+    updateExternalConflicts(() => ({}));
     await api.reset();
     nodeRuntime.cleanProject().catch(() => {});
     await refreshProjectName(api);
@@ -1327,6 +2076,13 @@ export function App() {
     setExplorerKey((k) => k + 1);
     setSearchResults(null);
     await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+    if (monacoRef.current) {
+      disposeStaleMonacoModels(
+        monacoRef.current,
+        [canonicalizeWorkspacePath("/workspace/routes/web.php")],
+        editorRef.current?.getModel?.() ?? null
+      );
+    }
   }
 
   async function installBaseImage() {
@@ -1334,6 +2090,11 @@ export function App() {
     if (installBusy) return;
     setInstallBusy(true);
     try {
+      cancelPendingAutoSave();
+      revisionTrackerRef.current.bumpWorkspaceEpoch();
+      await revisionTrackerRef.current.awaitInFlightSaves();
+      updateFileBuffers(() => ({}));
+      updateExternalConflicts(() => ({}));
       await api.reset();
       nodeRuntime.cleanProject().catch(() => {});
       const s = await api.getStatus();
@@ -1348,11 +2109,78 @@ export function App() {
       setExplorerKey((k) => k + 1);
       setSearchResults(null);
       await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      if (monacoRef.current) {
+        disposeStaleMonacoModels(
+          monacoRef.current,
+          [canonicalizeWorkspacePath("/workspace/routes/web.php")],
+          editorRef.current?.getModel?.() ?? null
+        );
+      }
       refreshChanges().catch(() => {});
     } finally {
       setInstallBusy(false);
     }
   }
+
+  // Register editor callbacks with LocalFolderSync
+  useEffect(() => {
+    localFolderSync.setEditorHooks({
+      getDirtyFile: (path: string) => {
+        const canonical = canonicalizeWorkspacePath(path);
+        const buf = fileBuffersRef.current[canonical];
+        if (buf) {
+          return { isDirty: buf.dirty, text: buf.text };
+        }
+        if (canonical === canonicalizeWorkspacePath(selectedPathRef.current)) {
+          return { isDirty: dirtyRef.current, text: textRef.current };
+        }
+        return { isDirty: false };
+      },
+      onExternalFileUpdated: (path: string, newText: string) => {
+        applyDiskContentToOpenDocument(path, newText);
+        schedulePreviewReload();
+      },
+      onExternalFileDeleted: (path: string) => {
+        const canonical = canonicalizeWorkspacePath(path);
+        const remaining = openFilesRef.current.filter((p) => canonicalizeWorkspacePath(p) !== canonical);
+        openFilesRef.current = remaining;
+        setOpenFiles(remaining);
+        updateFileBuffers((prev) => {
+          const { [canonical]: _removed, ...rest } = prev;
+          return rest;
+        });
+        if (externalConflictsRef.current[canonical]) {
+          updateExternalConflicts((prev) => {
+            const { [canonical]: _removed, ...rest } = prev;
+            return rest;
+          });
+        }
+        if (canonical === canonicalizeWorkspacePath(selectedPathRef.current)) {
+          const next = remaining[remaining.length - 1] ?? "/workspace/routes/web.php";
+          openFile(next).catch(() => {});
+        }
+        schedulePreviewReload();
+      }
+    });
+  }, []);
+
+  // Reconnect stored local folder handle on browser refresh or project switch
+  useEffect(() => {
+    if (!api || !activeProjectId || appScreen !== "workspace") return;
+    const currentRecord = projectRecords.find((p) => p.id === activeProjectId);
+    if (currentRecord?.projectType === "local-folder") {
+      if (localFolderSync.isLinkedForProject(activeProjectId) && localFolderSync.getState().status !== "idle") {
+        return;
+      }
+      localFolderSync.reconnectStoredFolder(activeProjectId, api).catch((err) => {
+        console.warn("Could not reconnect local folder sync:", err);
+      });
+    } else {
+      if (localFolderSync.isLinked()) {
+        localFolderSync.detach();
+      }
+    }
+  }, [activeProjectId, api, appScreen, projectRecords]);
 
   async function exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }) {
     if (!api) return;
@@ -1415,6 +2243,61 @@ export function App() {
       } catch (snapErr) {
         console.warn("Initial snapshot save for imported project failed:", snapErr);
       }
+      try {
+        if (api.saveProjectDependencies) {
+          await api.saveProjectDependencies(newId);
+        }
+      } catch (depErr) {
+        console.warn("Initial dependencies save for imported project failed:", depErr);
+      }
+
+      let initialLaravelVersion = "12.x";
+      let initialPhpVersion: "8.3" | "8.4" = "8.3";
+      try {
+        let compText = "";
+        try {
+          compText = await api.readText("/workspace/composer.json");
+        } catch {}
+        let lockText = "";
+        try {
+          lockText = await api.readText("/workspace/composer.lock");
+        } catch {}
+
+        if (lockText) {
+          const lock = JSON.parse(lockText);
+          const fw = lock?.packages?.find((p: any) => p?.name === "laravel/framework");
+          if (fw?.version) {
+            const raw = String(fw.version).replace(/^v/i, "");
+            const major = raw.split(".")[0];
+            if (major === "13") initialLaravelVersion = "13.x";
+            else if (major === "12") initialLaravelVersion = "12.x";
+            else if (major) initialLaravelVersion = `${major}.x`;
+          }
+        }
+        if (compText) {
+          const comp = JSON.parse(compText);
+          if (comp?.require?.["laravel/framework"]) {
+            const constr = String(comp.require["laravel/framework"]);
+            if (constr.includes("13")) initialLaravelVersion = "13.x";
+            else if (constr.includes("12")) initialLaravelVersion = "12.x";
+          }
+          if (comp?.require?.["php"]) {
+            const target = resolveTargetPhpVersion(comp.require["php"]);
+            if (target.supported && target.recommendedVersion) {
+              initialPhpVersion = target.recommendedVersion;
+            }
+          }
+        }
+      } catch {}
+
+      if (initialPhpVersion === "8.4" && api.setPhpVersion) {
+        try {
+          await api.setPhpVersion("8.4");
+          api.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+        } catch (phpErr) {
+          console.warn("Could not switch PHP version for imported project:", phpErr);
+        }
+      }
 
       const newRecord: ProjectRecord = {
         id: newId,
@@ -1422,7 +2305,7 @@ export function App() {
         createdAt: Date.now(),
         lastOpenedAt: Date.now(),
         snapshotName: snapName,
-        environment: { laravelVersion: "12.x", phpVersion: "8.3", database: "sqlite" }
+        environment: { laravelVersion: initialLaravelVersion, phpVersion: initialPhpVersion, database: "sqlite" }
       };
 
       const updated = [newRecord, ...records.filter((rec) => rec.id !== newId)];
@@ -1447,6 +2330,7 @@ export function App() {
       setImportOpen(false);
       setImportInitialFile(null);
       setAppScreen("workspace");
+      detectAndSyncProjectEnvironment(newId).catch(() => {});
       await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
       refreshChanges().catch(() => {});
     } catch (err) {
@@ -1459,6 +2343,10 @@ export function App() {
     setImportError(null);
     setImportBusy(true);
     try {
+      cancelPendingAutoSave();
+      revisionTrackerRef.current.bumpWorkspaceEpoch();
+      await revisionTrackerRef.current.awaitInFlightSaves();
+
       const buffer = await file.arrayBuffer();
       await api.importZip(buffer, { mode: options.mode, persistVendor: options.persistVendor });
 
@@ -1473,7 +2361,14 @@ export function App() {
         setSearchResults(null);
         setExplorerKey((k) => k + 1);
         schedulePreviewReload();
-        await loadFile(api, "/workspace/routes/web.php");
+        await reconcileOpenFilesFromDisk({ paths: ["/workspace"], forceReload: false, source: "import" });
+        fileChangeNotifier.notify({
+          projectId: activeProjectIdRef.current || "default",
+          path: "/workspace",
+          operation: "update",
+          source: "import",
+          timestamp: Date.now()
+        });
         refreshChanges().catch(() => {});
         setImportOpen(false);
         setImportInitialFile(null);
@@ -1660,23 +2555,67 @@ export function App() {
     return { base, token: session.token };
   }
 
-  async function refreshComposerPackages() {
-    if (!api) return;
+  async function refreshComposerPackages(options?: { force?: boolean }) {
+    if (!api || appScreen !== "workspace") {
+      if (composerPackagesOpen || activeFloatingPanel === "packages") {
+        setComposerPackagesLoading(true);
+      }
+      return;
+    }
+
+    if (isRefreshingComposerRef.current && !options?.force) {
+      return;
+    }
+
+    const currentProject = activeProjectIdRef.current;
+    const seq = ++refreshComposerSeqRef.current;
+    isRefreshingComposerRef.current = true;
+
+    const hasDataForCurrentProject = packagesProjectIdRef.current === currentProject && composerPackages.length > 0;
+    if (!hasDataForCurrentProject || options?.force) {
+      setComposerPackagesLoading(true);
+    }
     setComposerPackagesError(null);
-    setComposerPackagesLoading(true);
+
     try {
-      const [composerText, lockText] = await Promise.all([
-        api.readText("/workspace/composer.json"),
-        api.readText("/workspace/composer.lock").catch(() => '{"packages":[],"packages-dev":[]}')
-      ]);
-      const composer = JSON.parse(composerText) as {
+      let composerText: string;
+      try {
+        composerText = await api.readText("/workspace/composer.json");
+      } catch (err) {
+        throw new Error("Failed to read composer.json: " + (err instanceof Error ? err.message : String(err)));
+      }
+
+      let lockText: string;
+      try {
+        lockText = await api.readText("/workspace/composer.lock");
+      } catch (err) {
+        throw new Error("composer.lock is missing or unreadable: " + (err instanceof Error ? err.message : String(err)));
+      }
+
+      if (seq !== refreshComposerSeqRef.current || activeProjectIdRef.current !== currentProject) {
+        return;
+      }
+
+      let composer: {
         require?: Record<string, string>;
         "require-dev"?: Record<string, string>;
       };
-      const lock = JSON.parse(lockText) as {
+      try {
+        composer = JSON.parse(composerText);
+      } catch (err) {
+        throw new Error("Invalid composer.json syntax: " + (err instanceof Error ? err.message : String(err)));
+      }
+
+      let lock: {
         packages?: Array<Record<string, unknown>>;
         "packages-dev"?: Array<Record<string, unknown>>;
       };
+      try {
+        lock = JSON.parse(lockText);
+      } catch (err) {
+        throw new Error("Invalid composer.lock syntax: " + (err instanceof Error ? err.message : String(err)));
+      }
+
       const direct = new Set(Object.keys(composer.require ?? {}).filter((name) => name !== "php" && !name.startsWith("ext-")));
       const directDev = new Set(Object.keys(composer["require-dev"] ?? {}).filter((name) => !name.startsWith("ext-")));
       const normalize = (item: Record<string, unknown>, dev: boolean): ComposerPackage | null => {
@@ -1702,12 +2641,27 @@ export function App() {
         ...(lock["packages-dev"] ?? []).map((item) => normalize(item, true))
       ].filter((item): item is ComposerPackage => item !== null);
       packages.sort((left, right) => Number(right.direct) - Number(left.direct) || left.name.localeCompare(right.name));
+
+      if (seq !== refreshComposerSeqRef.current || activeProjectIdRef.current !== currentProject) {
+        return;
+      }
+
       setComposerPackages(packages);
+      packagesProjectIdRef.current = currentProject;
+      setComposerPackagesError(null);
     } catch (error) {
-      setComposerPackages([]);
+      if (seq !== refreshComposerSeqRef.current || activeProjectIdRef.current !== currentProject) {
+        return;
+      }
+      if (packagesProjectIdRef.current !== currentProject) {
+        setComposerPackages([]);
+      }
       setComposerPackagesError(error instanceof Error ? error.message : String(error));
     } finally {
-      setComposerPackagesLoading(false);
+      if (seq === refreshComposerSeqRef.current) {
+        isRefreshingComposerRef.current = false;
+        setComposerPackagesLoading(false);
+      }
     }
   }
 
@@ -1858,7 +2812,7 @@ export function App() {
   ) {
     if (!api) return;
     if (activeComposerOp?.status === "running") {
-      setComposerInstallModalOpen(true);
+      setComposerPackagesOpen(true);
       return;
     }
 
@@ -1888,7 +2842,6 @@ export function App() {
     };
 
     setActiveComposerOp(initialOp);
-    setComposerInstallModalOpen(true);
 
     let snapshotName = "";
     try {
@@ -1923,45 +2876,63 @@ export function App() {
         throw new Error(res.stderr || res.stdout || `Composer exited with code ${res.exitCode}`);
       }
 
-      setActiveComposerOp((prev) => {
-        if (!prev) return prev;
-        const verb = action === "require" ? "installed" : action === "remove" ? "removed" : "updated";
-        const successMsg = `✓ Package ${packageName === "*" ? "all packages" : packageName} ${verb} successfully`;
-        return {
-          ...prev,
-          status: "completed",
-          stage: "completed",
-          stageMessage: `Package ${verb} successfully`,
-          logs: [...prev.logs, "", successMsg],
-          finishedAt: Date.now(),
-        };
-      });
+      // Automatically remove completed progress UI
+      setActiveComposerOp(null);
 
       setStatus(await api.getStatus());
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((key) => key + 1);
       schedulePreviewReload();
-      if (selectedPath === "/workspace/composer.json" || selectedPath === "/workspace/composer.lock") {
-        await loadFile(api, selectedPath, { discardCurrentBuffer: true });
-      }
-      await refreshComposerPackages();
+      await reconcileOpenFilesFromDisk({
+        paths: ["/workspace/composer.json", "/workspace/composer.lock"],
+        forceReload: true,
+        source: "runtime"
+      });
+      fileChangeNotifier.notify({
+        projectId: activeProjectIdRef.current || "default",
+        path: "/workspace/composer.json",
+        operation: "update",
+        source: "runtime",
+        forceReload: true,
+        paths: ["/workspace/composer.json", "/workspace/composer.lock"],
+        timestamp: Date.now()
+      });
+      await refreshComposerPackages({ force: true });
       setComposerPreflight(null);
-      const verb = action === "require" ? "Installed" : action === "remove" ? "Removed" : "Updated";
-      setComposerPackagesNotice(`${verb} ${packageName === "*" ? "all packages" : packageName} successfully in browser.`);
-      emitUiLog("info", `Composer: ${verb.toLowerCase()} ${packageName}`, { snapshot: snapshotName });
+      const verb = action === "require" ? "installed" : action === "remove" ? "removed" : "updated";
+      const pkgLabel = packageName === "*" ? "all packages" : packageName;
+      setComposerPackagesNotice(`Package ${pkgLabel} ${verb} successfully.`);
+      setTimeout(() => {
+        setComposerPackagesNotice((curr) => {
+          if (curr?.includes(pkgLabel)) return null;
+          return curr;
+        });
+      }, 4000);
+      emitUiLog("info", `Composer: ${verb} ${packageName} completed successfully`, { snapshot: snapshotName });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const diagnosis = diagnoseComposerError(message, "", 1);
 
       if (snapshotName) {
         try {
+          cancelPendingAutoSave();
+          revisionTrackerRef.current.bumpWorkspaceEpoch();
+          await revisionTrackerRef.current.awaitInFlightSaves();
           await api.loadSnapshot(snapshotName);
           setStatus(await api.getStatus());
           setFilesIndex(null);
           setExplorerKey((key) => key + 1);
           schedulePreviewReload();
-          await loadFile(api, selectedPath, { discardCurrentBuffer: true }).catch(() => {});
+          await reconcileOpenFilesFromDisk({ paths: ["/workspace"], forceReload: true, source: "snapshot" });
+          fileChangeNotifier.notify({
+            projectId: activeProjectIdRef.current || "default",
+            path: "/workspace",
+            operation: "update",
+            source: "snapshot",
+            forceReload: true,
+            timestamp: Date.now()
+          });
         } catch {
           // ignore
         }
@@ -1986,6 +2957,31 @@ export function App() {
       setComposerPackagesBusy(false);
     }
   }
+
+  const isComposerModalOpen = composerPackagesOpen || activeFloatingPanel === "packages";
+
+  // Automatically refresh Composer packages whenever the modal is open and the active project is ready
+  useEffect(() => {
+    if (!isComposerModalOpen) return;
+    if (!api || appScreen !== "workspace") {
+      setComposerPackagesLoading(true);
+      return;
+    }
+    refreshComposerPackages().catch(() => {});
+  }, [isComposerModalOpen, Boolean(api), appScreen, activeProjectId]);
+
+  // Invalidate cached packages if active project changes
+  useEffect(() => {
+    if (packagesProjectIdRef.current !== null && packagesProjectIdRef.current !== activeProjectId) {
+      packagesProjectIdRef.current = null;
+      setComposerPackages([]);
+      setComposerPackagesError(null);
+      if (isComposerModalOpen) {
+        setComposerPackagesLoading(true);
+        refreshComposerPackages({ force: true }).catch(() => {});
+      }
+    }
+  }, [activeProjectId, isComposerModalOpen]);
 
   async function refreshSnapshots() {
     if (!api) return;
@@ -2111,17 +3107,79 @@ export function App() {
     if (!targetProject) return;
 
     isSwitchingProjectRef.current = true;
+    const switchEpoch = ++projectSwitchEpochRef.current;
     const previousProjectId = activeProjectId;
     setSwitchSourceProjectId(previousProjectId);
+    setSwitchTargetProjectId(targetId);
 
-    // Save pending changes before switching
-    if (dirty) {
+    // 1. Save pending changes under CURRENT valid session ID before transition starts
+    cancelPendingAutoSave();
+    if (dirtyRef.current) {
       try {
         await saveFile();
       } catch (saveErr) {
-        console.warn("Could not save dirty file before switching:", saveErr);
+        console.error("Could not save dirty file before switching projects:", saveErr);
+        isSwitchingProjectRef.current = false;
+        setInitError("Could not save unsaved changes before switching. Project switch aborted to protect your work.");
+        return;
       }
     }
+    revisionTrackerRef.current.bumpWorkspaceEpoch();
+    await revisionTrackerRef.current.awaitInFlightSaves();
+
+    // 2. Checkpoint previous project source files before switching
+    const currentRecord = allRecords.find((p) => p.id === previousProjectId);
+    if (currentRecord) {
+      const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
+      try {
+        await api.saveSnapshot(snapName, { includeVendor: false });
+        currentRecord.snapshotName = snapName;
+        currentRecord.lastOpenedAt = Date.now();
+        saveProjectWorkspaceState(currentRecord.id, {
+          openFiles,
+          activeFile: selectedPath,
+          previewPath
+        });
+        saveProjectRecords(allRecords);
+      } catch (snapErr) {
+        console.warn("Checkpoint before switch warning:", snapErr);
+      }
+
+      try {
+        if (api.saveProjectDependencies) {
+          await api.saveProjectDependencies(currentRecord.id);
+        }
+      } catch (depSaveErr) {
+        console.warn("Checkpoint project dependencies before switch warning:", depSaveErr);
+      }
+    }
+
+    // 3. Suspend background persistence and lock transition in worker
+    if (api.beginProjectTransition) {
+      await api.beginProjectTransition();
+    }
+
+    // 4. Now activate next session ID for the incoming project
+    const nextSessionId = crypto.randomUUID();
+    activeSessionIdRef.current = nextSessionId;
+
+    updateFileBuffers(() => ({}));
+    updateExternalConflicts(() => ({}));
+    localFolderSync.detach();
+
+    // Reset UI state synchronously so stale editor, explorer, and preview state is never visible during transition
+    setOpenFiles([]);
+    openFilesRef.current = [];
+    setSelectedPath("");
+    selectedPathRef.current = "";
+    setText("");
+    textRef.current = "";
+    setDirty(false);
+    dirtyRef.current = false;
+    setFilesIndex(null);
+    setSearchResults(null);
+    setActiveFloatingPanel(null);
+    setApiTesterOpen(false);
 
     // Set screen to initializing with sequential 6 stages
     const initialStages: InitStage[] = [
@@ -2142,25 +3200,8 @@ export function App() {
     let currentStageId = "metadata";
 
     try {
-      // 1. Load project metadata & checkpoint current project
+      // 1. Load project metadata
       currentStageId = "metadata";
-      const currentRecord = allRecords.find((p) => p.id === previousProjectId);
-      if (currentRecord) {
-        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
-        try {
-          await api.saveSnapshot(snapName);
-          currentRecord.snapshotName = snapName;
-          currentRecord.lastOpenedAt = Date.now();
-          saveProjectWorkspaceState(currentRecord.id, {
-            openFiles,
-            activeFile: selectedPath,
-            previewPath
-          });
-          saveProjectRecords(allRecords);
-        } catch (snapErr) {
-          console.warn("Checkpoint before switch warning:", snapErr);
-        }
-      }
 
       setSwitchStages((prev) =>
         prev?.map((s) =>
@@ -2176,6 +3217,16 @@ export function App() {
       // 2. Initialize or prepare PHP runtime when required
       currentStageId = "runtime";
       await nodeRuntime.cleanProject().catch(() => {});
+      const targetPhp = targetProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
+      if (targetPhp && (targetPhp === "8.3" || targetPhp === "8.4") && api.setPhpVersion) {
+        setSwitchProgress({ label: `Preparing PHP ${targetPhp} runtime`, pct: null, supportingDetail: null });
+        try {
+          await api.setPhpVersion(targetPhp);
+          api.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+        } catch (phpErr) {
+          console.warn("Could not set PHP version during project switch:", phpErr);
+        }
+      }
       await api.getStatus();
 
       setSwitchStages((prev) =>
@@ -2195,15 +3246,56 @@ export function App() {
       const targetSnapCandidate = targetProject.snapshotName || generateProjectSnapshotName(targetProject.id);
       const snapshotExists = existingSnapshots.some((s) => s.name === targetSnapCandidate);
 
+      if (api.setCurrentProject) {
+        await api.setCurrentProject(targetProject.id, targetSnapCandidate, nextSessionId);
+      }
+
       if (snapshotExists) {
         await api.loadSnapshot(targetSnapCandidate);
+      } else if (targetProject.projectType === "local-folder") {
+        const stored = await getLocalFolderHandle(targetProject.id).catch(() => null);
+        if (!stored || !stored.handle) {
+          throw new Error(
+            `Cannot restore project "${targetProject.name}": snapshot is missing and local folder handle is not available. Please re-open the folder.`
+          );
+        }
+
+        // Check permission without user prompt (since we are in an async chain)
+        let hasPermission = false;
+        try {
+          const q = await (stored.handle as any).queryPermission({ mode: "readwrite" });
+          hasPermission = q === "granted";
+        } catch {
+          hasPermission = false;
+        }
+
+        if (hasPermission) {
+          setSwitchProgress({ label: "Restoring files from local folder", pct: null, supportingDetail: null });
+          await localFolderSync.attachFolder(targetProject.id, stored.handle, api, {
+            folderName: stored.folderName || stored.handle.name,
+            skipInitialImport: false
+          });
+          const allFiles = await api.allFiles().catch(() => []);
+          const userFiles = allFiles.filter((f) => !f.includes("/vendor/") && !f.includes("/.git/"));
+          if (userFiles.length === 0) {
+            throw new Error(`Folder import completed but no project files were found in "${stored.folderName}".`);
+          }
+          await api.saveSnapshot(targetSnapCandidate, { includeVendor: false }).catch(() => {});
+          targetProject.snapshotName = targetSnapCandidate;
+          saveProjectRecords(allRecords);
+        } else {
+          // Fail into recoverable error state so user can grant permission via UI without destroying project
+          throw new Error(
+            `Folder permission needed to restore project "${targetProject.name}". Please grant permission from the header or re-open the folder.`
+          );
+        }
       } else {
-        // If target snapshot is absent (fresh or deleted), initialize workspace cleanly for target project
-        await api.reset();
-        await api.saveSnapshot(targetSnapCandidate).catch(() => {});
-        targetProject.snapshotName = targetSnapCandidate;
-        saveProjectRecords(allRecords);
+        // Standard project with missing snapshot: fail into recoverable error
+        throw new Error(
+          `Snapshot "${targetSnapCandidate}" for project "${targetProject.name}" was not found in browser storage. Cannot restore project without snapshot.`
+        );
       }
+      await detectAndSyncProjectEnvironment(targetProject.id);
 
       setSwitchStages((prev) =>
         prev?.map((s) =>
@@ -2225,6 +3317,7 @@ export function App() {
           const res = await api.restoreDependencies(snapCandidate);
           if (res.ok) {
             setStatus(await api.getStatus());
+            schedulePreviewReload();
           }
         }
       } catch (depErr) {
@@ -2247,6 +3340,7 @@ export function App() {
       targetProject.lastOpenedAt = Date.now();
       setActiveProjectId(targetProject.id);
       setActiveProjectIdState(targetProject.id);
+      activeProjectIdRef.current = targetProject.id;
       const updatedRecords = allRecords.map((r) =>
         r.id === targetProject.id ? { ...r, lastOpenedAt: Date.now() } : r
       );
@@ -2255,12 +3349,13 @@ export function App() {
       setProjectName(targetProject.name);
 
       const targetWs = getProjectWorkspaceState(targetProject.id);
-      const targetFile = targetWs?.activeFile || "/workspace/routes/web.php";
-      if (targetWs?.openFiles && targetWs.openFiles.length > 0) {
-        setOpenFiles(targetWs.openFiles);
-      } else {
-        setOpenFiles([targetFile]);
-      }
+      const targetFile = canonicalizeWorkspacePath(targetWs?.activeFile || "/workspace/routes/web.php");
+      const nextOpenFiles =
+        targetWs?.openFiles && targetWs.openFiles.length > 0
+          ? targetWs.openFiles.map((f) => canonicalizeWorkspacePath(f))
+          : [targetFile];
+      openFilesRef.current = nextOpenFiles;
+      setOpenFiles(nextOpenFiles);
       if (targetWs?.previewPath) {
         setPreviewPath(targetWs.previewPath);
       } else {
@@ -2271,6 +3366,9 @@ export function App() {
       setExplorerKey((k) => k + 1);
       setIframeKey((k) => k + 1);
       await loadFile(api, targetFile, { discardCurrentBuffer: true });
+      if (monacoRef.current) {
+        disposeStaleMonacoModels(monacoRef.current, nextOpenFiles, editorRef.current?.getModel?.() ?? null, targetProject.id);
+      }
 
       setSwitchStages((prev) =>
         prev?.map((s) =>
@@ -2283,8 +3381,23 @@ export function App() {
       );
       setSwitchProgress({ label: "Opening workspace", pct: 100, supportingDetail: null });
 
-      // 6. Open workspace
+      // 6. Open workspace & Cross-System Ownership Verification Gate
       currentStageId = "workspace";
+
+      if (api.getOwnerProjectId) {
+        const owner = await api.getOwnerProjectId();
+        if (owner.projectId !== targetProject.id) {
+          throw new Error(
+            `Workspace activation blocked: Worker filesystem owner mismatch. Expected "${targetProject.id}", but filesystem is owned by "${owner.projectId}".`
+          );
+        }
+        if (owner.sessionId !== nextSessionId) {
+          throw new Error(
+            `Workspace activation blocked: Session mismatch. Expected "${nextSessionId}", but filesystem session is "${owner.sessionId}".`
+          );
+        }
+      }
+
       setSwitchStages((prev) =>
         prev?.map((s) => (s.id === "workspace" ? { ...s, status: "completed" } : s)) || null
       );
@@ -2295,7 +3408,14 @@ export function App() {
       setSwitchProgress(null);
       schedulePreviewReload();
       refreshChanges().catch(() => {});
+
+      if (targetProject.projectType === "local-folder") {
+        localFolderSync.reconnectStoredFolder(targetProject.id, api).catch((err) => {
+          console.warn("Could not reconnect local folder sync:", err);
+        });
+      }
     } catch (err) {
+      if (projectSwitchEpochRef.current !== switchEpoch) return;
       console.error("Failed to switch project:", err);
       // Mark failed stage
       setSwitchStages((prev) =>
@@ -2303,7 +3423,9 @@ export function App() {
       );
       setInitError(err instanceof Error ? err.message : "Failed to switch project.");
     } finally {
-      isSwitchingProjectRef.current = false;
+      if (projectSwitchEpochRef.current === switchEpoch) {
+        isSwitchingProjectRef.current = false;
+      }
     }
   }
 
@@ -2372,6 +3494,11 @@ export function App() {
             console.warn(`[DeleteProject] Snapshot cleanup notice for "${snapName}":`, snapErr);
           }
         }
+        try {
+          await api.deleteSnapshot(`proj-vendor-${targetRecord.id}`);
+        } catch {
+          // ignore
+        }
       }
 
       // 3. Clean up project-specific workspace state and notification state
@@ -2381,6 +3508,10 @@ export function App() {
         window.localStorage.removeItem(`lp_auto_build_${targetRecord.id}`);
       }
       fileChangeNotifier.clearProject(targetRecord.id);
+      removeLocalFolderHandle(targetRecord.id).catch(() => {});
+      if (wasActive && localFolderSync.isLinked()) {
+        localFolderSync.detach();
+      }
 
       // 4. Update the project list
       const remaining = removeProjectRecord(allRecords, targetRecord.id);
@@ -2388,6 +3519,11 @@ export function App() {
 
       // 5. Active project handling
       if (wasActive) {
+        cancelPendingAutoSave();
+        revisionTrackerRef.current.bumpWorkspaceEpoch();
+        await revisionTrackerRef.current.awaitInFlightSaves();
+        updateFileBuffers(() => ({}));
+        updateExternalConflicts(() => ({}));
         if (remaining.length > 0) {
           // Switch to the next most recently opened project
           const nextProject = [...remaining].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
@@ -2475,26 +3611,265 @@ export function App() {
     }
   }
 
+  async function startLocalFolderProject(
+    handle: FileSystemDirectoryHandle,
+    folderName: string,
+    inspection: FolderInspectionResult
+  ) {
+    setInitActionType("new");
+    setInitError(null);
+    setBootError(null);
+    setInitProjectName(folderName);
+    setInitLogs([
+      {
+        ts: new Date().toISOString(),
+        level: "info",
+        message: `Connecting local folder "${folderName}"…`
+      }
+    ]);
+    setAppScreen("initializing");
+
+    try {
+      const a = await getPlaygroundApi();
+      setApi(() => a);
+      (window as any).__lpApi = a;
+      (window as any).__lpNodeRuntime = nodeRuntime;
+
+      const p = await a.getPreviewUrl();
+      setPreviewBase(p);
+      setPreviewUrl(p);
+      a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+
+      // Safe project preservation: if there's an active project, flush it first
+      const currentActiveId = activeProjectId || getActiveProjectId();
+      const existingRecords = loadProjectRecords();
+      const previousRecord = existingRecords.find((rec) => rec.id === currentActiveId);
+      if (previousRecord) {
+        try {
+          const snapName = previousRecord.snapshotName || `proj-snap-${previousRecord.id}`;
+          await a.saveSnapshot(snapName);
+          previousRecord.snapshotName = snapName;
+          previousRecord.lastOpenedAt = Date.now();
+          saveProjectRecords(existingRecords);
+          saveProjectWorkspaceState(previousRecord.id, {
+            openFiles,
+            activeFile: selectedPath,
+            previewPath
+          });
+        } catch (snapErr) {
+          console.warn("Could not checkpoint current project before opening local folder:", snapErr);
+        }
+      }
+
+      localFolderSync.detach();
+
+      const newId = generateProjectId();
+      const snapshotName = generateProjectSnapshotName(newId);
+      const nextSession = crypto.randomUUID();
+      activeSessionIdRef.current = nextSession;
+      setActiveProjectId(newId);
+      setActiveProjectIdState(newId);
+      if (a.setCurrentProject) {
+        await a.setCurrentProject(newId, snapshotName, nextSession);
+      }
+
+      setInitLogs((prev) => [
+        ...prev,
+        { ts: new Date().toISOString(), level: "info", message: "Resetting workspace environment…" }
+      ]);
+
+      const targetPhp = inspection.targetPhpVersion || "8.3";
+      await a.reset({ laravelVersion: "12.x", phpVersion: targetPhp });
+      nodeRuntime.cleanProject().catch(() => {});
+
+      const newRecord: ProjectRecord = {
+        id: newId,
+        name: folderName,
+        createdAt: Date.now(),
+        lastOpenedAt: Date.now(),
+        snapshotName,
+        projectType: "local-folder",
+        localFolderName: folderName,
+        environment: {
+          laravelVersion: "12.x",
+          phpVersion: targetPhp,
+          database: "sqlite"
+        }
+      };
+
+      const freshList = loadProjectRecords();
+      const updated = [newRecord, ...freshList.filter((rec) => rec.id !== newId)];
+      saveProjectRecords(updated);
+      setProjectRecords(updated);
+      setProjectName(folderName);
+
+      setInitLogs((prev) => [
+        ...prev,
+        { ts: new Date().toISOString(), level: "info", message: "Importing files from local folder…" }
+      ]);
+
+      const attachResult = await localFolderSync.attachFolder(newId, handle, a, {
+        folderName
+      });
+
+      setInitLogs((prev) => [
+        ...prev,
+        {
+          ts: new Date().toISOString(),
+          level: "info",
+          message: `Imported ${attachResult.importedCount} files from "${folderName}".`
+        }
+      ]);
+
+      // Set clean baseline so imported files are tracked from this checkpoint (prevents false change noise)
+      try {
+        await a.setBaseline({ includeVendor: false });
+      } catch (baseErr) {
+        console.warn("Baseline setup warning:", baseErr);
+      }
+
+      // Checkpoint the imported local folder project
+      try {
+        await a.saveSnapshot(snapshotName);
+      } catch (snapErr) {
+        console.warn("Initial local folder snapshot checkpoint warning:", snapErr);
+      }
+
+      // Determine initial open file
+      let defaultFile = "/workspace/routes/web.php";
+      try {
+        await a.readText("/workspace/routes/web.php");
+      } catch {
+        try {
+          const files = await a.allFiles();
+          const candidate = files.find((f) => !f.includes("/vendor/") && !f.includes("/.git/"));
+          if (candidate) {
+            defaultFile = candidate;
+          }
+        } catch {
+          // fallback to default
+        }
+      }
+
+      setOpenFiles([defaultFile]);
+      setSelectedPath(defaultFile);
+      setPreviewPath("/");
+      saveProjectWorkspaceState(newId, {
+        openFiles: [defaultFile],
+        activeFile: defaultFile,
+        previewPath: "/"
+      });
+
+      await loadFile(a, defaultFile, { discardCurrentBuffer: true, setAsOnlyTab: true });
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      setIframeKey((k) => k + 1);
+
+      const s = await a.getStatus();
+      setStatus(s);
+      setAppScreen("workspace");
+    } catch (err: any) {
+      console.error("Failed to start local folder project:", err);
+      setInitError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleOpenLocalFolder() {
+    if (!isFileSystemAccessSupported()) {
+      alert(
+        "Local Folder Sync requires the File System Access API, which is supported in Chromium-based browsers (Google Chrome, Microsoft Edge, Brave, Arc, Opera)."
+      );
+      return;
+    }
+    try {
+      const handle = await (window as any).showDirectoryPicker({ mode: "readwrite" });
+      if (!handle) return;
+
+      const existingRecords = loadProjectRecords();
+      const existingProject = await findProjectForDirectoryHandle(handle, existingRecords);
+      if (existingProject) {
+        await handleSwitchProject(existingProject.id);
+        return;
+      }
+
+      const inspection = await inspectLocalLaravelFolder(handle);
+      if (!inspection.isLaravel) {
+        const warning = !inspection.hasArtisan
+          ? "missing artisan"
+          : !inspection.hasComposerJson
+            ? "missing composer.json"
+            : "missing standard Laravel directories";
+        const proceed = confirm(
+          `"${handle.name}" does not appear to be a standard Laravel project (${warning}).\n\nDo you want to open and sync it anyway?`
+        );
+        if (!proceed) return;
+      }
+
+      await startLocalFolderProject(handle, handle.name, inspection);
+    } catch (err: any) {
+      if (err?.name === "AbortError") {
+        return;
+      }
+      console.error("Failed to open local folder:", err);
+      alert(`Failed to open local folder: ${err?.message || String(err)}`);
+    }
+  }
+
+  function handleDisconnectLocalFolder() {
+    const ok = confirm(
+      `Disconnect local folder sync for "${localFolderSync.getFolderName() || "this project"}"?\n\nThe project will remain in the Playground as an independent project.`
+    );
+    if (!ok) return;
+    localFolderSync.disconnect();
+    if (activeProjectId) {
+      const records = loadProjectRecords();
+      const updated = records.map((r) =>
+        r.id === activeProjectId ? { ...r, projectType: "standard" as const, localFolderName: undefined } : r
+      );
+      saveProjectRecords(updated);
+      setProjectRecords(updated);
+    }
+  }
+
+  function handleResolveConflict() {
+    const currentConflicts = localFolderSync.getState().conflicts;
+    if (currentConflicts.length > 0) {
+      setActiveSyncConflict(currentConflicts[0]);
+    }
+  }
+
   async function restoreSnapshot(name: string, backupCurrent: boolean = false) {
     if (!api) return;
     setSnapshotsLoading(true);
     try {
+      cancelPendingAutoSave();
+
       // 1. If backup requested, save current state before restoring
       if (backupCurrent) {
-        if (dirty) await saveFile();
+        if (dirtyRef.current) await saveFile();
         const existingNames = snapshots.map((s) => s.name);
         const backupName = generateDefaultSnapshotName(existingNames);
         await api.saveSnapshot(backupName);
         setSnapshots(await api.listSnapshots());
-      } else if (dirty) {
+      } else if (dirtyRef.current) {
+        dirtyRef.current = false;
         setDirty(false);
       }
+
+      // Invalidate any pending/in-flight saves before restoring snapshot onto disk
+      revisionTrackerRef.current.bumpWorkspaceEpoch();
+      await revisionTrackerRef.current.awaitInFlightSaves();
 
       // 2. Clear any pending node runtime state
       nodeRuntime.cleanProject().catch(() => {});
 
       // 3. Load snapshot
       await api.loadSnapshot(name);
+
+      // Re-bump epoch after async restore in case edits occurred mid-restore
+      revisionTrackerRef.current.bumpWorkspaceEpoch();
+      updateExternalConflicts(() => ({}));
 
       // 4. Reload workspace UI & filesystem
       await refreshProjectName(api);
@@ -2504,10 +3879,20 @@ export function App() {
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
       setIframeKey((k) => k + 1);
+      dirtyRef.current = false;
       setDirty(false);
 
-      // 5. Reload active editor tab
+      // 5. Reload active editor tab & purge stale closed buffers/Monaco models
       await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+
+      fileChangeNotifier.notify({
+        projectId: activeProjectIdRef.current || "default",
+        path: "/workspace",
+        operation: "update",
+        source: "snapshot",
+        forceReload: true,
+        timestamp: Date.now()
+      });
 
       // 6. Recalculate tracked changes against existing baseline
       refreshChanges().catch(() => {});
@@ -2584,13 +3969,20 @@ export function App() {
 
   async function revertPathsNow(paths: string[]) {
     if (!api) return;
-    if (autoSaveStatus === "saving") return;
     const eligiblePaths = paths.filter((p) => !isExcludedFromTracking(p));
     if (eligiblePaths.length === 0) return;
+
+    const canonicalEligible = Array.from(new Set(eligiblePaths.map(canonicalizeWorkspacePath)));
+    cancelPendingAutoSave();
+    revisionTrackerRef.current.bumpPathsEpoch(canonicalEligible);
+
     setChangesError(null);
     setChangesBusy(true);
     try {
-      if (eligiblePaths.length > 1) {
+      // Wait for any in-flight autosave on affected paths so revert executes after it and cannot be overwritten
+      await revisionTrackerRef.current.awaitInFlightSaves(canonicalEligible);
+
+      if (canonicalEligible.length > 1) {
         try {
           const snapName = `Pre-revert (${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`;
           await api.saveSnapshot(snapName);
@@ -2600,24 +3992,33 @@ export function App() {
         }
       }
 
-      await api.revertPaths(eligiblePaths);
+      await api.revertPaths(canonicalEligible);
+      revisionTrackerRef.current.bumpPathsEpoch(canonicalEligible);
 
-      setFileBuffers((prev) => {
-        const next = { ...prev };
-        for (const p of eligiblePaths) {
-          if (next[p]) next[p] = { ...next[p], dirty: false };
-        }
-        return next;
+      // Reconcile all open tabs (active + inactive), Monaco models, dirty flags, and conflicts immediately
+      await reconcileOpenFilesFromDisk({
+        paths: canonicalEligible,
+        forceReload: true,
+        source: "revert"
       });
+
+      const projId = activeProjectIdRef.current || "default";
+      const ts = Date.now();
+      for (const p of canonicalEligible) {
+        fileChangeNotifier.notify({
+          projectId: projId,
+          path: p,
+          operation: "update",
+          source: "revert",
+          forceReload: true,
+          timestamp: ts
+        });
+      }
 
       setExplorerKey((k) => k + 1);
       setFilesIndex(null);
       schedulePreviewReload();
       await refreshChanges();
-
-      if (eligiblePaths.includes(selectedPath) || eligiblePaths.some((p) => selectedPath.startsWith(p + "/"))) {
-        await loadFile(api, selectedPath, { discardCurrentBuffer: true }).catch(() => {});
-      }
     } catch (e) {
       setChangesError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -2632,6 +4033,22 @@ export function App() {
     let timer: any = null;
     const unsub = fileChangeNotifier.subscribe((change) => {
       if (change.path && isExcludedFromTracking(change.path)) return;
+
+      const currentProj = activeProjectIdRef.current || "default";
+      if (change.source !== "editor" && (!change.projectId || change.projectId === currentProj)) {
+        const targetPaths = change.paths && change.paths.length > 0 ? change.paths : [change.path];
+        const knownContents =
+          change.content !== undefined && change.forceReload
+            ? new Map([[canonicalizeWorkspacePath(change.path), change.content]])
+            : undefined;
+        reconcileOpenFilesFromDisk({
+          paths: targetPaths,
+          forceReload: Boolean(change.forceReload),
+          source: change.source,
+          knownContents
+        }).catch(() => {});
+      }
+
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         refreshChanges().catch(() => {});
@@ -2658,10 +4075,12 @@ export function App() {
       const detail = (e as CustomEvent).detail as any;
       if (!detail || typeof detail.ts !== "string" || typeof detail.message !== "string") return;
       if (detail && detail.source === "worker" && detail.level === "error") {
-        const errorText =
-          typeof detail.data?.error === "string" && detail.data.error ? `${detail.message}: ${detail.data.error}` : String(detail.message);
-        setBootError((prev) => prev ?? errorText);
-        setInitError((prev) => prev ?? errorText);
+        if (!detail.message.startsWith("Laravel preview response HTTP")) {
+          const errorText =
+            typeof detail.data?.error === "string" && detail.data.error ? `${detail.message}: ${detail.data.error}` : String(detail.message);
+          setBootError((prev) => prev ?? errorText);
+          setInitError((prev) => prev ?? errorText);
+        }
       }
       setLogs((prev) => {
         const next = [...prev, detail];
@@ -2860,6 +4279,155 @@ export function App() {
     }
   }
 
+  async function detectAndSyncProjectEnvironment(targetId: string): Promise<void> {
+    if (!api) return;
+    try {
+      let compText = "";
+      try {
+        compText = await api.readText("/workspace/composer.json");
+      } catch {}
+      let lockText = "";
+      try {
+        lockText = await api.readText("/workspace/composer.lock");
+      } catch {}
+
+      let detectedLaravel: string | undefined;
+      let detectedPhp: "8.3" | "8.4" | undefined;
+
+      if (lockText) {
+        try {
+          const lock = JSON.parse(lockText);
+          const fw = lock?.packages?.find((p: any) => p?.name === "laravel/framework");
+          if (fw?.version) {
+            const raw = String(fw.version).replace(/^v/i, "");
+            const major = raw.split(".")[0];
+            if (major === "13") detectedLaravel = "13.x";
+            else if (major === "12") detectedLaravel = "12.x";
+            else if (major) detectedLaravel = `${major}.x`;
+          }
+        } catch {}
+      }
+
+      if (!detectedLaravel && compText) {
+        try {
+          const comp = JSON.parse(compText);
+          if (comp?.require?.["laravel/framework"]) {
+            const constr = String(comp.require["laravel/framework"]);
+            if (constr.includes("13")) detectedLaravel = "13.x";
+            else if (constr.includes("12")) detectedLaravel = "12.x";
+          }
+        } catch {}
+      }
+
+      if (compText) {
+        try {
+          const comp = JSON.parse(compText);
+          const phpReq = comp?.require?.["php"];
+          if (phpReq) {
+            const allRecs = loadProjectRecords();
+            const currentRec = allRecs.find((p) => p.id === targetId);
+            const currentPhp = currentRec?.environment?.phpVersion || "8.3";
+            const satisfiesCurrent = currentPhp === "8.4"
+              ? satisfiesPhpVersion("8.4.17", phpReq)
+              : satisfiesPhpVersion("8.3.30", phpReq);
+            if (!satisfiesCurrent) {
+              const res = resolveTargetPhpVersion(phpReq);
+              if (res.supported && res.recommendedVersion) {
+                detectedPhp = res.recommendedVersion;
+              }
+            }
+          }
+        } catch {}
+      }
+
+      if (detectedLaravel || detectedPhp) {
+        const records = loadProjectRecords();
+        let changedAny = false;
+        const updated = records.map((rec) => {
+          if (rec.id === targetId) {
+            const { updatedRecord, changed } = syncProjectEnvironment(rec, {
+              laravelVersion: detectedLaravel,
+              phpVersion: detectedPhp
+            });
+            if (changed) {
+              changedAny = true;
+              return updatedRecord;
+            }
+          }
+          return rec;
+        });
+        if (changedAny) {
+          saveProjectRecords(updated);
+          setProjectRecords(updated);
+        }
+      }
+    } catch (err) {
+      console.warn("Could not sync project environment:", err);
+    }
+  }
+
+  async function handleSwitchPhpVersion(targetVersion: "8.3" | "8.4"): Promise<void> {
+    if (!api || !api.setPhpVersion) {
+      throw new Error("Playground runtime API is not available.");
+    }
+    if (targetVersion !== "8.3" && targetVersion !== "8.4") {
+      throw new Error(`Unsupported PHP version: ${targetVersion}`);
+    }
+
+    cancelPendingAutoSave();
+    if (dirtyRef.current) {
+      try {
+        await saveFile();
+      } catch (saveErr) {
+        console.warn("Could not save dirty file before switching PHP runtime:", saveErr);
+      }
+    }
+    revisionTrackerRef.current.bumpWorkspaceEpoch();
+    await revisionTrackerRef.current.awaitInFlightSaves();
+
+    const res = await api.setPhpVersion(targetVersion);
+    if (!res.ok) {
+      throw new Error(res.error || `Failed to switch PHP runtime to PHP ${targetVersion}.`);
+    }
+
+    const currentId = activeProjectId || getActiveProjectId();
+    if (currentId) {
+      const records = loadProjectRecords();
+      const updated = records.map((rec) => {
+        if (rec.id === currentId) {
+          return {
+            ...rec,
+            environment: {
+              ...(rec.environment || DEFAULT_PROJECT_ENVIRONMENT),
+              phpVersion: targetVersion
+            }
+          };
+        }
+        return rec;
+      });
+      saveProjectRecords(updated);
+      setProjectRecords(updated);
+    }
+
+    try {
+      const [newPlatform, newStatus] = await Promise.all([
+        api.getPhpPlatform().catch(() => null),
+        api.getStatus().catch(() => null)
+      ]);
+      if (newPlatform) setPhpPlatform(newPlatform);
+      if (newStatus) setStatus(newStatus);
+    } catch {
+      const s = await api.getStatus().catch(() => null);
+      if (s) setStatus(s);
+    }
+
+    if (currentId) {
+      await detectAndSyncProjectEnvironment(currentId);
+    }
+
+    schedulePreviewReload();
+  }
+
   async function handleUpgradeFramework(newLaravelVersion: string, newPhpVersion: string) {
     if (!api) return;
     try {
@@ -2879,7 +4447,17 @@ export function App() {
           composer.require = composer.require || {};
           composer.require["laravel/framework"] = newLaravelVersion === "13.x" ? "^13.0" : "^12.0";
           if (newLaravelVersion === "13.x") {
-            composer.require["php"] = "^8.3";
+            if (composer.require["laravel/tinker"]) {
+              composer.require["laravel/tinker"] = "^3.0";
+            }
+          } else {
+            if (composer.require["laravel/tinker"]) {
+              composer.require["laravel/tinker"] = "^2.10.1";
+            }
+          }
+          composer.require["php"] = newLaravelVersion === "13.x" || newPhpVersion === "8.4" ? "^8.4" : "^8.3";
+          if (composer.config?.platform?.php) {
+            composer.config.platform.php = newPhpVersion === "8.4" || newLaravelVersion === "13.x" ? "8.4.17" : "8.3.30";
           }
           await api.writeText("/workspace/composer.json", JSON.stringify(composer, null, 4));
         }
@@ -2887,7 +4465,16 @@ export function App() {
         console.warn("Could not rewrite composer.json:", err);
       }
 
-      // 3. Update project record environment
+      // 3. Switch PHP runtime if version changed
+      if (newPhpVersion && (newPhpVersion === "8.3" || newPhpVersion === "8.4")) {
+        try {
+          await handleSwitchPhpVersion(newPhpVersion as "8.3" | "8.4");
+        } catch (phpErr) {
+          console.warn("Could not switch PHP version during upgrade:", phpErr);
+        }
+      }
+
+      // 4. Update project record environment
       if (activeProjectId) {
         const records = loadProjectRecords();
         const updated = records.map((p) => {
@@ -2907,7 +4494,7 @@ export function App() {
         saveProjectRecords(updated);
       }
 
-      // 4. Reload preview
+      // 5. Reload preview
       schedulePreviewReload();
     } catch (err) {
       console.error("Upgrade framework failed:", err);
@@ -3156,11 +4743,12 @@ export function App() {
           recentProjects={recentProjects}
           lastProject={lastProject}
           onNewProject={(name, env) => {
-            startInitialization("new", undefined, env, name);
+            return startInitialization("new", undefined, env, name);
           }}
           onImportZip={(opts, file) => {
             startInitialization("import", undefined, opts, undefined, file);
           }}
+          onOpenLocalFolder={handleOpenLocalFolder}
           onOpenProject={(id) => {
             const target = projectRecords.find((p) => p.id === id);
             startInitialization("continue", target);
@@ -3256,10 +4844,12 @@ export function App() {
         backButtonText={initActionType === "switch" && switchSourceProjectId ? "Return to previous project" : undefined}
         onRetry={() => {
           if (initActionType === "switch") {
-            const target = projectRecords.find((p) => p.name === initProjectName);
-            if (target) {
-              handleSwitchProject(target.id);
+            const targetId = switchTargetProjectId || projectRecords.find((p) => p.name === initProjectName)?.id;
+            if (targetId) {
+              handleSwitchProject(targetId);
             }
+          } else if (initActionType === "new") {
+            startInitialization("new", null, pendingProjectEnv || undefined, initProjectName);
           } else {
             startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
           }
@@ -3326,6 +4916,28 @@ export function App() {
           onDeleteProject={() => handleOpenDeleteModal()}
           onOpenWelcome={() => setAppScreen("welcome")}
           onNewProject={() => setCreateNewProjectModalOpen(true)}
+          onOpenLocalFolder={handleOpenLocalFolder}
+          isLocalFolder={Boolean(
+            localFolderSync.isLinkedForProject(activeProjectId) ||
+            projectRecords.find((p) => p.id === activeProjectId)?.projectType === "local-folder"
+          )}
+          localFolderName={
+            localFolderSync.getFolderName() ||
+            projectRecords.find((p) => p.id === activeProjectId)?.localFolderName ||
+            projectRecords.find((p) => p.id === activeProjectId)?.name ||
+            "Linked Folder"
+          }
+          syncStatus={syncState.status}
+          isSyncPaused={syncState.isPaused}
+          onSyncNow={() => {
+            if (api) localFolderSync.syncLocalToPlayground(api, activeProjectId).catch(() => {});
+          }}
+          onTogglePauseSync={() => localFolderSync.togglePause()}
+          onDisconnectLocalFolder={handleDisconnectLocalFolder}
+          onResolveConflict={handleResolveConflict}
+          onRequestPermission={() => {
+            if (api) localFolderSync.requestPermission(api).catch(() => {});
+          }}
           onReset={() => reset().catch(() => {})}
           onOpenImport={() => {
             setImportError(null);
@@ -3357,12 +4969,15 @@ export function App() {
           onToggleAutoBuild={() => handleToggleAutoBuild(!autoBuildEnabled)}
           onOpenKeyboardShortcuts={() => setKeyboardShortcutsOpen(true)}
           onOpenPackages={() => {
+            setComposerPackagesOpen(true);
             setActiveFloatingPanel("packages");
             setComposerPackagesError(null);
             setComposerPackagesNotice(null);
             setComposerPreflight(null);
             refreshComposerPackages().catch(() => {});
           }}
+          activeComposerOp={activeComposerOp}
+          composerDialogOpen={composerPackagesOpen || activeFloatingPanel === "packages"}
           onOpenTerminal={() => {
             setActiveFloatingPanel("terminal");
           }}
@@ -3449,11 +5064,12 @@ export function App() {
               <div className="flex h-10 shrink-0 items-stretch justify-between border-b border-[#E5E7EB] bg-[#ECEEF1] text-[#171717] select-none">
                 <div className="flex min-w-0 flex-1 items-stretch overflow-x-auto no-scrollbar -mb-px">
                   {openFiles.map((p) => {
-                    const name = p.split("/").pop() ?? p;
-                    const isActive = p === selectedPath;
-                    const buf = fileBuffers[p];
+                    const canonical = canonicalizeWorkspacePath(p);
+                    const name = canonical.split("/").pop() ?? canonical;
+                    const isActive = canonical === canonicalizeWorkspacePath(selectedPath);
+                    const buf = fileBuffers[canonical] ?? fileBuffers[p];
                     const isDirty = isActive ? dirty : Boolean(buf?.dirty);
-                    const isCodeFile = p.endsWith(".php") || p.endsWith(".js") || p.endsWith(".ts") || p.endsWith(".json");
+                    const isCodeFile = canonical.endsWith(".php") || canonical.endsWith(".js") || canonical.endsWith(".ts") || canonical.endsWith(".json");
                     return (
                       <div
                         key={p}
@@ -3522,20 +5138,33 @@ export function App() {
                 ) : null}
               </div>
 
+              <ExternalFileConflictBanner
+                conflict={externalConflicts[canonicalizeWorkspacePath(selectedPath)] ?? null}
+                onReloadFromDisk={(p) => {
+                  resolveExternalConflict(p, "reload").catch(() => {});
+                }}
+                onKeepEditorChanges={(p) => {
+                  resolveExternalConflict(p, "keep").catch(() => {});
+                }}
+              />
               {/* Monaco Editor (White background & refined playground theme) */}
               <div className="min-h-0 flex-1 bg-white">
                 <Editor
                   height="100%"
                   theme={PLAYGROUND_THEME_NAME}
                   language={languageForPath(selectedPath)}
-                  path={`lp:${selectedPath}`}
+                  path={`lp:${activeProjectId || "default"}:${canonicalizeWorkspacePath(selectedPath)}`}
                   value={text}
                   onMount={(editor, monaco) => {
                     editorRef.current = editor;
                     monacoRef.current = monaco;
 
-                    // Apply refined theme, typography, CSS data providers, and Tailwind v4 diagnostic filters
+                    // Configure theme, language services (HTML, CSS/SCSS/LESS, JS/TS, JSON), and Tailwind v4 diagnostics
                     setupPlaygroundMonaco(monaco);
+
+                    // Attach auto-closing HTML/Blade tag handler for this editor instance
+                    autoCloseDisposeRef.current?.();
+                    autoCloseDisposeRef.current = installHtmlAutoClosingTags(editor, monaco);
 
                     if (typeof document !== "undefined" && (document as any).fonts?.ready) {
                       (document as any).fonts.ready.then(() => {
@@ -3550,11 +5179,16 @@ export function App() {
                       const install = () => {
                         const disposeLaravel = installLaravelMonacoProviders(monaco, () => laravelIndexRef.current);
                         const disposeTailwind = installTailwindMonacoProviders(monaco);
+                        const disposeEmmet = installEmmetMonaco(monaco);
                         monacoDisposeRef.current = () => {
                           try {
-                            disposeTailwind();
+                            disposeEmmet();
                           } finally {
-                            disposeLaravel();
+                            try {
+                              disposeTailwind();
+                            } finally {
+                              disposeLaravel();
+                            }
                           }
                         };
                       };
@@ -3576,9 +5210,29 @@ export function App() {
                     }
                   }}
                   onChange={(v) => {
-                    setText(v ?? "");
-                    setDirty(true);
-                    setFileBuffers((prev) => ({ ...prev, [selectedPath]: { text: v ?? "", dirty: true } }));
+                    if (suppressEditorChangeRef.current) {
+                      return;
+                    }
+                    const nextText = v ?? "";
+                    const currentPath = canonicalizeWorkspacePath(selectedPathRef.current);
+                    const prevBuf = fileBuffersRef.current[currentPath] ?? fileBuffersRef.current[selectedPathRef.current];
+                    const isStillDirty = prevBuf?.baseDiskText === undefined ? true : nextText !== prevBuf.baseDiskText;
+                    textRef.current = nextText;
+                    dirtyRef.current = isStillDirty;
+                    setText(nextText);
+                    setDirty(isStillDirty);
+                    updateFileBuffers((prev) => {
+                      const existing = prev[currentPath] ?? prev[selectedPathRef.current];
+                      return {
+                        ...prev,
+                        [currentPath]: {
+                          ...existing,
+                          text: nextText,
+                          dirty: isStillDirty,
+                          revision: (existing?.revision ?? 0) + 1,
+                        },
+                      };
+                    });
                   }}
                   options={{
                     fontFamily: "'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace",
@@ -3599,6 +5253,13 @@ export function App() {
                     renderLineHighlightOnlyWhenFocus: false,
                     quickSuggestions: { other: true, comments: false, strings: true },
                     suggestOnTriggerCharacters: true,
+                    linkedEditing: true,
+                    autoClosingBrackets: "always",
+                    autoClosingQuotes: "always",
+                    autoClosingOvertype: "always",
+                    autoClosingDelete: "always",
+                    tabCompletion: "on",
+                    snippetSuggestions: "inline",
                     padding: { top: 8, bottom: 8 }
                   }}
                 />
@@ -3646,6 +5307,7 @@ export function App() {
                       setTerminalInitialCommand("composer install");
                       setActiveFloatingPanel("terminal");
                     }}
+                    onSwitchPhpVersion={handleSwitchPhpVersion}
                     onBackToEditor={() => {
                       setView("code");
                     }}
@@ -3754,8 +5416,16 @@ export function App() {
       {activeFloatingPanel === "terminal" ? (
         <FloatingTerminalCard
           api={api}
+          projectId={activeProjectId || "default"}
           onClose={() => setActiveFloatingPanel(null)}
-          onReloadPreview={() => schedulePreviewReload()}
+          onReloadPreview={async () => {
+            schedulePreviewReload();
+            if (api) {
+              const freshStatus = await api.getStatus();
+              setStatus(freshStatus);
+            }
+          }}
+          onOpenFile={(p, l) => openFile(p, l ? { lineNumber: l } : undefined).catch(() => {})}
           initialCommand={terminalInitialCommand}
         />
       ) : null}
@@ -3777,7 +5447,13 @@ export function App() {
           autoBuild={autoBuildEnabled}
           onToggleAutoBuild={handleToggleAutoBuild}
           onClose={() => setActiveFloatingPanel(null)}
-          onApply={() => {
+          onApply={async (params) => {
+            if (params.phpVersion && (params.phpVersion === "8.3" || params.phpVersion === "8.4")) {
+              const currentPhp = projectRecords.find((p) => p.id === activeProjectId)?.environment?.phpVersion ?? "8.3";
+              if (params.phpVersion !== currentPhp) {
+                await handleSwitchPhpVersion(params.phpVersion as "8.3" | "8.4");
+              }
+            }
             schedulePreviewReload();
           }}
           onReset={() => reset().catch(() => {})}
@@ -3817,6 +5493,7 @@ export function App() {
       {/* Floating Dock at bottom center */}
       <FloatingDock
         previewPath={previewPath}
+        activeComposerOp={activeComposerOp}
         setPreviewPath={setPreviewPath}
         onNavigate={() => {
           const href = toPreviewHref(previewPath);
@@ -3861,17 +5538,20 @@ export function App() {
           setFilesOpen(true);
         }}
         activePanel={activeFloatingPanel}
-        setActivePanel={(panel) => {
-          setActiveFloatingPanel(panel);
-          if (panel === "packages") {
-            setComposerPackagesError(null);
-            setComposerPackagesNotice(null);
-            setComposerPreflight(null);
-            refreshComposerPackages().catch(() => {});
-          }
-          if (panel && view === "preview") setFilesOpen(false);
+        setActivePanel={(panelOrUpdater) => {
+          setActiveFloatingPanel((prev) => {
+            const nextPanel = typeof panelOrUpdater === "function" ? panelOrUpdater(prev) : panelOrUpdater;
+            if (nextPanel === "packages") {
+              setComposerPackagesError(null);
+              setComposerPackagesNotice(null);
+              setComposerPreflight(null);
+            }
+            if (nextPanel && view === "preview") setFilesOpen(false);
+            return nextPanel;
+          });
         }}
         onNewProject={() => setCreateNewProjectModalOpen(true)}
+        onOpenLocalFolder={handleOpenLocalFolder}
         onReset={() => reset().catch(() => {})}
         onDuplicate={() => duplicateCurrent().catch(() => {})}
         onOpenImport={() => {
@@ -3893,6 +5573,8 @@ export function App() {
         initialMode={quickSearchMode}
         projectName={projectName}
         api={api}
+        fileBuffers={fileBuffers}
+        onFileContentChanged={(path, newText) => applyDiskContentToOpenDocument(path, newText)}
         onClose={() => setQuickSearchOpen(false)}
         onOpenFile={(path, options) => {
           openFile(path, options).catch(() => {});
@@ -3986,7 +5668,7 @@ export function App() {
       />
 
       <ComposerPackagesModal
-        open={composerPackagesOpen || activeFloatingPanel === "packages"}
+        open={isComposerModalOpen}
         connected={true}
         installed={composerPackages}
         searchResults={composerSearchResults}
@@ -3998,13 +5680,30 @@ export function App() {
         job={null}
         activeOperation={activeComposerOp}
         initialTab={composerInitialTab}
-        onOpenActiveOperation={() => setComposerInstallModalOpen(true)}
+        onOpenActiveOperation={() => {
+          setComposerPackagesOpen(true);
+        }}
         onClose={() => {
-          if (composerPackagesBusy) return;
           setComposerPackagesOpen(false);
           setActiveFloatingPanel((curr) => (curr === "packages" ? null : curr));
         }}
-        onRefresh={() => refreshComposerPackages().catch(() => {})}
+        onDismissOperation={() => {
+          setActiveComposerOp(null);
+        }}
+        onOpenLogs={() => {
+          setActiveFloatingPanel("logs");
+        }}
+        onClearNotice={() => {
+          setComposerPackagesNotice(null);
+        }}
+        onRetryOperation={() => {
+          if (!activeComposerOp) return;
+          const op = activeComposerOp;
+          const action = op.type === "install" ? "require" : op.type === "remove" ? "remove" : "update";
+          runComposerPackageAction(action, op.packageName, op.constraint || "", op.dev || false).catch(() => {});
+        }}
+        onCancelOperation={toolingJob ? () => cancelActiveToolingJob().catch(() => {}) : undefined}
+        onRefresh={() => refreshComposerPackages({ force: true }).catch(() => {})}
         onConnect={() => {}}
         onSearch={(query) => searchComposerPackages(query).catch(() => {})}
         onPreflight={(packageName, constraint, dev) => preflightComposerPackage(packageName, constraint, dev).catch(() => {})}
@@ -4014,30 +5713,6 @@ export function App() {
         onUpdateAll={() => runComposerPackageAction("update", "*", "", false).catch(() => {})}
         onRemove={(packageName, dev) => runComposerPackageAction("remove", packageName, "", dev).catch(() => {})}
         onCancelJob={() => cancelActiveToolingJob().catch(() => {})}
-      />
-
-      <ComposerInstallModal
-        open={composerInstallModalOpen}
-        operation={activeComposerOp}
-        onClose={() => {
-          setComposerInstallModalOpen(false);
-          if (activeComposerOp?.status !== "running") {
-            setActiveComposerOp(null);
-          }
-        }}
-        onRetry={() => {
-          if (!activeComposerOp) return;
-          const op = activeComposerOp;
-          const action = op.type === "install" ? "require" : op.type === "remove" ? "remove" : "update";
-          runComposerPackageAction(action, op.packageName, op.constraint || "", op.dev || false).catch(() => {});
-        }}
-        onViewInstalled={() => {
-          setComposerInstallModalOpen(false);
-          setActiveComposerOp(null);
-          setComposerInitialTab("installed");
-          setComposerPackagesOpen(true);
-          refreshComposerPackages().catch(() => {});
-        }}
       />
 
       <ChangesModal
@@ -4118,6 +5793,16 @@ export function App() {
         onExportCleanZip={() => exportCleanZip()}
       />
 
+      <ApiTesterModal
+        open={activeFloatingPanel === "api-tester" || apiTesterOpen}
+        api={api}
+        projectId={activeProjectId || undefined}
+        onClose={() => {
+          setActiveFloatingPanel((curr) => (curr === "api-tester" ? null : curr));
+          setApiTesterOpen(false);
+        }}
+      />
+
       <KeyboardShortcutsModal
         open={keyboardShortcutsOpen}
         onClose={() => setKeyboardShortcutsOpen(false)}
@@ -4126,10 +5811,26 @@ export function App() {
       <CreateNewProjectModal
         open={createNewProjectModalOpen}
         onClose={() => setCreateNewProjectModalOpen(false)}
-        onCreate={(name, env) => {
+        onCreate={async (name, env) => {
           setCreateNewProjectModalOpen(false);
-          startInitialization("new", undefined, env, name);
+          await startInitialization("new", undefined, env, name);
         }}
+      />
+
+      <ConflictResolutionModal
+        conflict={activeSyncConflict}
+        onResolve={async (choice) => {
+          if (!activeSyncConflict || !api) return;
+          const conf = activeSyncConflict;
+          await localFolderSync.resolveConflict(conf.relativePath, choice, api);
+          const remaining = localFolderSync.getState().conflicts;
+          if (remaining.length > 0) {
+            setActiveSyncConflict(remaining[0]);
+          } else {
+            setActiveSyncConflict(null);
+          }
+        }}
+        onClose={() => setActiveSyncConflict(null)}
       />
     </div>
 

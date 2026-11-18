@@ -712,7 +712,9 @@ export function ChangesModal({
                         <div className="flex shrink-0 items-center gap-1.5">
                           {confirmRevertPath === it.path ? (
                             <div className="flex items-center gap-1.5">
-                              <span className="text-[11px] font-medium text-red-700">Revert?</span>
+                              <span className="text-[11px] font-medium text-red-700">
+                                {isDirty ? "Discard unsaved & revert?" : "Revert?"}
+                              </span>
                               <button
                                 type="button"
                                 className="rounded-lg border border-[#DADDE2] bg-white px-2 py-0.5 text-xs text-[#171717] hover:bg-[#F6F6F6] transition"
@@ -771,7 +773,11 @@ export function ChangesModal({
                 {confirmAll ? (
                   <div className="flex items-center justify-between">
                     <div className="text-xs text-red-800 font-medium">
-                      Revert all <span className="font-bold">{items.length}</span> changed files? This will restore files to their original state.
+                      Revert all <span className="font-bold">{items.length}</span> changed files? This will restore files to their original state
+                      {items.some((it) => dirtyFiles?.has(it.path))
+                        ? " and discard unsaved editor edits"
+                        : ""}
+                      .
                     </div>
                     <div className="flex items-center gap-2">
                       <button

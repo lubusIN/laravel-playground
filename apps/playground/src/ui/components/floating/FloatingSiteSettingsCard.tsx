@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import type { PhpPlatform, PlaygroundStatus } from "../../../php/client";
 import { ModalTitle } from "../ModalTitle";
 import {
@@ -6,6 +6,14 @@ import {
   SUPPORTED_PHP_RUNTIMES,
   getCompatiblePhpVersions
 } from "../../projects/versionCompatibility";
+
+export interface SiteSettingsApplyParams {
+  phpVersion: string;
+  laravelVersion: string;
+  autoRefresh: boolean;
+  autoBuild: boolean;
+  allowNetwork: boolean;
+}
 
 export function FloatingSiteSettingsCard({
   projectName,
@@ -37,8 +45,8 @@ export function FloatingSiteSettingsCard({
   autoBuild?: boolean;
   onToggleAutoBuild?: (enabled: boolean) => void;
   onClose: () => void;
-  onApply: () => void;
-  onUpgradeFramework?: (newLaravelVersion: string, newPhpVersion: string) => void;
+  onApply: (params: SiteSettingsApplyParams) => void | Promise<void>;
+  onUpgradeFramework?: (newLaravelVersion: string, newPhpVersion: string) => void | Promise<void>;
   onReset: () => void;
   onClearData?: () => void;
   onOpenComposer?: () => void;
@@ -49,33 +57,73 @@ export function FloatingSiteSettingsCard({
   const [allowNetwork, setAllowNetwork] = useState(true);
   const [savedNotice, setSavedNotice] = useState(false);
   const [showUpgradeConfirm, setShowUpgradeConfirm] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
 
-  function handleSaveClick() {
+  useEffect(() => {
+    setSelectedLaravelVersion(currentLaravelVersion);
+  }, [currentLaravelVersion]);
+
+  useEffect(() => {
+    setSelectedPhpVersion(currentPhpVersion);
+  }, [currentPhpVersion]);
+
+  async function handleSaveClick() {
+    if (isApplying) return;
     if (selectedLaravelVersion !== currentLaravelVersion) {
       setShowUpgradeConfirm(true);
       return;
     }
 
-    setSavedNotice(true);
-    setTimeout(() => {
-      setSavedNotice(false);
-      onApply();
-      onClose();
-    }, 300);
+    setIsApplying(true);
+    setApplyError(null);
+    try {
+      await onApply({
+        phpVersion: selectedPhpVersion,
+        laravelVersion: selectedLaravelVersion,
+        autoRefresh: !!autoRefresh,
+        autoBuild: !!autoBuild,
+        allowNetwork,
+      });
+      setSavedNotice(true);
+      setTimeout(() => {
+        setSavedNotice(false);
+        onClose();
+      }, 300);
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsApplying(false);
+    }
   }
 
-  function handleConfirmUpgrade() {
-    setShowUpgradeConfirm(false);
-    setSavedNotice(true);
-    if (onUpgradeFramework) {
-      onUpgradeFramework(selectedLaravelVersion, selectedPhpVersion);
-    } else {
-      onApply();
+  async function handleConfirmUpgrade() {
+    if (isApplying) return;
+    setIsApplying(true);
+    setApplyError(null);
+    try {
+      setShowUpgradeConfirm(false);
+      setSavedNotice(true);
+      if (onUpgradeFramework) {
+        await onUpgradeFramework(selectedLaravelVersion, selectedPhpVersion);
+      } else {
+        await onApply({
+          phpVersion: selectedPhpVersion,
+          laravelVersion: selectedLaravelVersion,
+          autoRefresh: !!autoRefresh,
+          autoBuild: !!autoBuild,
+          allowNetwork,
+        });
+      }
+      setTimeout(() => {
+        setSavedNotice(false);
+        onClose();
+      }, 400);
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsApplying(false);
     }
-    setTimeout(() => {
-      setSavedNotice(false);
-      onClose();
-    }, 400);
   }
 
   return (
@@ -132,8 +180,8 @@ export function FloatingSiteSettingsCard({
               onChange={(e) => {
                 const next = e.target.value;
                 setSelectedLaravelVersion(next);
-                if (next === "13.x" && selectedPhpVersion !== "8.3" && selectedPhpVersion !== "8.4") {
-                  setSelectedPhpVersion("8.3");
+                if (next === "13.x") {
+                  setSelectedPhpVersion("8.4");
                 }
               }}
             >
@@ -159,13 +207,18 @@ export function FloatingSiteSettingsCard({
             value={selectedPhpVersion}
             onChange={(e) => setSelectedPhpVersion(e.target.value)}
           >
-            {getCompatiblePhpVersions(selectedLaravelVersion).map((php) => (
-              <option key={php.id} value={php.id}>
-                {php.id === "8.3" && phpPlatform?.version
-                  ? `PHP 8.3 (Active: ${phpPlatform.version})`
-                  : php.label}
-              </option>
-            ))}
+            {getCompatiblePhpVersions(selectedLaravelVersion).map((php) => {
+              const isActive = phpPlatform?.version
+                ? phpPlatform.version.startsWith(php.id)
+                : php.id === currentPhpVersion;
+              return (
+                <option key={php.id} value={php.id}>
+                  {isActive && phpPlatform?.version
+                    ? `${php.label} (Active: ${phpPlatform.version})`
+                    : php.label}
+                </option>
+              );
+            })}
           </select>
         </div>
 
@@ -277,14 +330,34 @@ export function FloatingSiteSettingsCard({
         </div>
       ) : null}
 
+      {applyError ? (
+        <div className="mt-3.5 rounded-lg border border-red-200 bg-red-50/70 p-3 text-xs text-red-700">
+          <p className="font-medium">Failed to apply configuration</p>
+          <p className="mt-0.5 text-[11px] text-red-600 leading-normal">{applyError}</p>
+        </div>
+      ) : null}
+
       {/* Primary Action Button */}
       <div className="mt-6">
         <button
           type="button"
-          className="w-full rounded-lg bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2 cursor-pointer"
+          disabled={isApplying}
+          className="w-full rounded-lg bg-[#ff2d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:bg-[#c71e14] transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           onClick={handleSaveClick}
         >
-          {savedNotice ? "Applied!" : "Apply to this Playground"}
+          {isApplying ? (
+            <>
+              <svg className="h-3.5 w-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+              </svg>
+              <span>{selectedPhpVersion !== currentPhpVersion ? `Switching to PHP ${selectedPhpVersion}…` : "Applying changes…"}</span>
+            </>
+          ) : savedNotice ? (
+            "Applied!"
+          ) : (
+            "Apply to this Playground"
+          )}
         </button>
       </div>
     </div>

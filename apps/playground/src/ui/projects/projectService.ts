@@ -44,7 +44,46 @@ export type ProjectRecord = {
   lastOpenedAt: number;
   createdAt: number;
   environment?: ProjectEnvironment;
+  projectType?: "standard" | "local-folder";
+  localFolderName?: string;
 };
+
+/**
+ * Synchronizes project environment metadata without modifying underlying files.
+ */
+export function syncProjectEnvironment(
+  record: ProjectRecord,
+  detected: { laravelVersion?: string; phpVersion?: string }
+): { updatedRecord: ProjectRecord; changed: boolean } {
+  let changed = false;
+  const currentEnv = record.environment || { ...DEFAULT_PROJECT_ENVIRONMENT };
+  let newLaravel = currentEnv.laravelVersion;
+  let newPhp = currentEnv.phpVersion;
+
+  if (detected.laravelVersion && detected.laravelVersion !== currentEnv.laravelVersion) {
+    newLaravel = detected.laravelVersion;
+    changed = true;
+  }
+  if (detected.phpVersion && detected.phpVersion !== currentEnv.phpVersion) {
+    newPhp = detected.phpVersion;
+    changed = true;
+  }
+
+  if (!changed) {
+    return { updatedRecord: record, changed: false };
+  }
+
+  const updatedRecord: ProjectRecord = {
+    ...record,
+    environment: {
+      ...currentEnv,
+      laravelVersion: newLaravel,
+      phpVersion: newPhp
+    }
+  };
+
+  return { updatedRecord, changed: true };
+}
 
 export const STORAGE_KEY_PROJECTS = "laravel_playground_projects_meta_v1";
 export const STORAGE_KEY_ACTIVE_PROJECT_ID = "laravel_playground_active_project_id";
@@ -82,8 +121,12 @@ export function saveProjectRecords(records: ProjectRecord[]): void {
   }
   try {
     window.localStorage.setItem(STORAGE_KEY_PROJECTS, JSON.stringify(records));
-  } catch (err) {
+  } catch (err: any) {
     console.warn("Failed to persist project records to localStorage:", err);
+    if (err && (err.name === "QuotaExceededError" || String(err).includes("quota"))) {
+      throw new Error("Browser storage quota exceeded. Free up storage to create new projects.");
+    }
+    throw err;
   }
 }
 

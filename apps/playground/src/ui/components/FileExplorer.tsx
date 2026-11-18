@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { FsEntry, PlaygroundApi } from "../../php/client";
-import { fileChangeNotifier } from "../preview/autoRefreshService";
+import { fileChangeNotifier, canonicalizeWorkspacePath } from "../preview/autoRefreshService";
 import { ModalTitle } from "./ModalTitle";
 
 /* -------------------------------------------------------------------------
@@ -159,6 +159,8 @@ type NodeState = {
   expanded: boolean;
   loading: boolean;
   children: FsEntry[] | null;
+  error?: string | null;
+  loadedAt?: number;
 };
 
 type ContextMenuState = null | {
@@ -180,6 +182,7 @@ type FlatTreeItem = {
   isExpanded?: boolean;
   isLoading?: boolean;
   isRoot?: boolean;
+  error?: string | null;
 };
 
 export type FileExplorerProps = {
@@ -306,49 +309,178 @@ export function FileExplorer({
       .map(([p]) => p);
   }, [nodes]);
 
-  async function ensureLoaded(path: string) {
+  // Request sequencing and deduplication refs
+  const loadSeqRef = useRef<Map<string, number>>(new Map());
+  const inFlightRef = useRef<Map<string, Promise<FsEntry[]>>>(new Map());
+  const activeProjectIdRef = useRef(projectId);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+
+  async function loadDirectory(
+    path: string,
+    options: { force?: boolean; keepExpanded?: boolean } = {}
+  ): Promise<FsEntry[]> {
+    // Reuse in-flight promise if available and not forced (before updating sequence)
+    if (!options.force && inFlightRef.current.has(path)) {
+      try {
+        return await inFlightRef.current.get(path)!;
+      } catch {
+        // Fall through to fresh load
+      }
+    }
+
+    const currentSeq = (loadSeqRef.current.get(path) ?? 0) + 1;
+    loadSeqRef.current.set(path, currentSeq);
+
     setNodes((prev) => {
       const existing = prev[path];
       return {
         ...prev,
         [path]: {
-          expanded: existing?.expanded ?? false,
+          expanded: options.keepExpanded !== undefined ? options.keepExpanded : (existing?.expanded ?? false),
           loading: true,
-          children: existing?.children ?? null
+          children: existing?.children ?? null,
+          error: null
         }
       };
     });
 
+    const promise = (async () => {
+      try {
+        const entries = await api.list(path, { projectId });
+        // Only apply if this request is still the newest for this path and project hasn't changed
+        if (loadSeqRef.current.get(path) === currentSeq && activeProjectIdRef.current === projectId) {
+          setNodes((prev) => {
+            const cur = prev[path];
+            return {
+              ...prev,
+              [path]: {
+                expanded: cur?.expanded ?? false,
+                loading: false,
+                children: entries,
+                error: null,
+                loadedAt: Date.now()
+              }
+            };
+          });
+        }
+        return entries;
+      } catch (err: any) {
+        if (loadSeqRef.current.get(path) === currentSeq && activeProjectIdRef.current === projectId) {
+          const errMsg = err?.message || "Failed to load directory";
+          setNodes((prev) => {
+            const cur = prev[path];
+            return {
+              ...prev,
+              [path]: {
+                expanded: cur?.expanded ?? false,
+                loading: false,
+                children: cur?.children ?? null,
+                error: errMsg
+              }
+            };
+          });
+        }
+        throw err;
+      } finally {
+        inFlightRef.current.delete(path);
+        // Always ensure loading spinner is cleared if this was the latest sequence
+        if (loadSeqRef.current.get(path) === currentSeq && activeProjectIdRef.current === projectId) {
+          setNodes((prev) => {
+            const cur = prev[path];
+            if (cur && cur.loading) {
+              return {
+                ...prev,
+                [path]: {
+                  ...cur,
+                  loading: false
+                }
+              };
+            }
+            return prev;
+          });
+        }
+      }
+    })();
+
+    inFlightRef.current.set(path, promise);
     try {
-      const children = await api.list(path);
-      setNodes((prev) => ({
-        ...prev,
-        [path]: { expanded: prev[path]?.expanded ?? false, loading: false, children }
-      }));
+      return await promise;
     } catch {
-      setNodes((prev) => ({
-        ...prev,
-        [path]: { expanded: prev[path]?.expanded ?? false, loading: false, children: [] }
-      }));
+      return [];
     }
   }
+
+  const ensureLoaded = (path: string) => loadDirectory(path);
 
   async function toggleDir(path: string) {
     const current = nodes[path];
     const nextExpanded = !(current?.expanded ?? false);
     setNodes((prev) => ({
       ...prev,
-      [path]: { expanded: nextExpanded, loading: current?.loading ?? false, children: current?.children ?? null }
+      [path]: {
+        expanded: nextExpanded,
+        loading: current?.loading ?? false,
+        children: current?.children ?? null,
+        error: current?.error ?? null
+      }
     }));
-    if (nextExpanded && !current?.children && !current?.loading) {
-      await ensureLoaded(path);
+    if (nextExpanded && (!current?.children || current?.error)) {
+      await loadDirectory(path);
     }
   }
 
+  // Initial root loading and project switch synchronization
   useEffect(() => {
-    ensureLoaded(root).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    activeProjectIdRef.current = projectId;
+    for (const [k, seq] of loadSeqRef.current.entries()) {
+      loadSeqRef.current.set(k, seq + 1);
+    }
+    inFlightRef.current.clear();
+    setNodes({
+      [root]: { expanded: true, loading: true, children: placeholderRootChildren }
+    });
+    setDidAutoExpand(false);
+    loadDirectory(root, { keepExpanded: true }).catch(() => {});
+    return () => {
+      // Invalidate running operations on unmount
+      for (const [k, seq] of loadSeqRef.current.entries()) {
+        loadSeqRef.current.set(k, seq + 1);
+      }
+      inFlightRef.current.clear();
+    };
+  }, [projectId]);
+
+  // Subscribe to file change notifications to keep expanded directories fresh without full tree reloads
+  useEffect(() => {
+    const pendingReloads = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const unsub = fileChangeNotifier.subscribe((change) => {
+      if (change.projectId && change.projectId !== projectId) return;
+      const targetPath = canonicalizeWorkspacePath(change.path);
+      const parentDir = dirname(targetPath);
+
+      const parentState = nodesRef.current[parentDir];
+      if (parentDir === root || parentState?.expanded) {
+        if (pendingReloads.has(parentDir)) {
+          clearTimeout(pendingReloads.get(parentDir)!);
+        }
+        const timer = setTimeout(() => {
+          pendingReloads.delete(parentDir);
+          loadDirectory(parentDir, { force: true, keepExpanded: true }).catch(() => {});
+        }, 100);
+        pendingReloads.set(parentDir, timer);
+      }
+    });
+
+    return () => {
+      for (const timer of pendingReloads.values()) {
+        clearTimeout(timer);
+      }
+      pendingReloads.clear();
+      unsub();
+    };
+  }, [projectId, root]);
 
   // Auto-expand parent folders of selectedPath so opened files are revealed in the tree
   useEffect(() => {
@@ -379,20 +511,16 @@ export function FileExplorer({
             [dir]: {
               expanded: true,
               loading: !existing?.children,
-              children: existing?.children ?? null
+              children: existing?.children ?? null,
+              error: null
             }
           };
         });
 
         try {
-          const children = await api.list(dir);
-          if (cancelled) break;
-          setNodes((prev) => ({
-            ...prev,
-            [dir]: { expanded: true, loading: false, children }
-          }));
+          await loadDirectory(dir, { keepExpanded: true });
         } catch {
-          // ignore
+          // Handled and cleared inside loadDirectory
         }
       }
     })();
@@ -400,7 +528,7 @@ export function FileExplorer({
     return () => {
       cancelled = true;
     };
-  }, [selectedPath, api]);
+  }, [selectedPath, projectId]);
 
   // Initial expansion of default Laravel directories
   useEffect(() => {
@@ -415,22 +543,14 @@ export function FileExplorer({
 
     Promise.all(
       toExpand.map(async (p) => {
-        setNodes((prev) => ({
-          ...prev,
-          [p]: prev[p] ?? { expanded: true, loading: true, children: null }
-        }));
-        await ensureLoaded(p);
-        setNodes((prev) => {
-          const cur = prev[p];
-          if (!cur) return prev;
-          return { ...prev, [p]: { ...cur, expanded: true } };
-        });
+        await loadDirectory(p, { keepExpanded: true });
       })
     ).catch(() => {});
-  }, [defaultExpandedNames, didAutoExpand, nodes, root]);
+  }, [defaultExpandedNames, didAutoExpand, nodes[root]?.loading, nodes[root]?.children, root]);
 
   async function refreshExpanded() {
-    await Promise.all([ensureLoaded(root), ...expandedPaths.map((p) => ensureLoaded(p))]);
+    const targets = [root, ...expandedPaths];
+    await Promise.all(targets.map((p) => loadDirectory(p, { force: true })));
     onFsChanged?.();
   }
 
@@ -462,6 +582,8 @@ export function FileExplorer({
     });
   }
 
+  const sortedEntriesCache = useRef(new WeakMap<FsEntry[], FsEntry[]>());
+
   /* -------------------------------------------------------------------------
      Flat Visible Tree Derivation for Alternating Rows & Keyboard Navigation
      ------------------------------------------------------------------------- */
@@ -478,6 +600,7 @@ export function FileExplorer({
       depth: 0,
       isExpanded: rootExpanded,
       isLoading: rootState?.loading,
+      error: rootState?.error,
       isRoot: true
     });
 
@@ -486,10 +609,14 @@ export function FileExplorer({
       if (!state || !state.expanded) return;
 
       const rawChildren = state.children ?? [];
-      const filtered = rawChildren.filter(isVisibleEntry);
-      const sorted = sortEntries(filtered);
+      let sorted = sortedEntriesCache.current.get(rawChildren);
+      if (!sorted) {
+        sorted = sortEntries(rawChildren);
+        sortedEntriesCache.current.set(rawChildren, sorted);
+      }
+      const visible = showInternalFiles ? sorted : sorted.filter(isVisibleEntry);
 
-      for (const entry of sorted) {
+      for (const entry of visible) {
         const isDir = entry.type === "dir";
         const entryState = isDir ? nodes[entry.path] : undefined;
         const isExpanded = entryState?.expanded ?? false;
@@ -500,7 +627,8 @@ export function FileExplorer({
           type: entry.type,
           depth,
           isExpanded,
-          isLoading: entryState?.loading
+          isLoading: entryState?.loading,
+          error: entryState?.error
         });
 
         if (isDir && isExpanded) {
@@ -524,7 +652,7 @@ export function FileExplorer({
     setBusyFs(true);
     setInlineError(null);
     try {
-      await api.writeText(abs, "");
+      await api.writeText(abs, "", { projectId });
       fileChangeNotifier.notify({
         projectId,
         path: abs,
@@ -546,7 +674,7 @@ export function FileExplorer({
     setBusyFs(true);
     setInlineError(null);
     try {
-      await api.mkdir(abs);
+      await api.mkdir(abs, { projectId });
       fileChangeNotifier.notify({
         projectId,
         path: abs,
@@ -577,7 +705,7 @@ export function FileExplorer({
     setInlineError(null);
     try {
       if (onRenamePath) await onRenamePath(entry.path, next);
-      else await api.renamePath(entry.path, next);
+      else await api.renamePath(entry.path, next, { projectId });
 
       fileChangeNotifier.notify({
         projectId,
@@ -644,8 +772,8 @@ export function FileExplorer({
       if (isDir) {
         await copyDirectoryRecursive(entry.path, destPath);
       } else {
-        const data = await api.readBinary(entry.path);
-        if (data) await api.writeBinary(destPath, data);
+        const data = await api.readBinary(entry.path, { projectId });
+        if (data) await api.writeBinary(destPath, data, { projectId });
       }
 
       fileChangeNotifier.notify({
@@ -668,15 +796,15 @@ export function FileExplorer({
   }
 
   async function copyDirectoryRecursive(src: string, dest: string) {
-    await api.mkdir(dest);
-    const items = await api.list(src);
+    await api.mkdir(dest, { projectId });
+    const items = await api.list(src, { projectId });
     for (const item of items) {
       const destChild = `${dest}/${item.name}`;
       if (item.type === "dir") {
         await copyDirectoryRecursive(item.path, destChild);
       } else {
-        const data = await api.readBinary(item.path);
-        if (data) await api.writeBinary(destChild, data);
+        const data = await api.readBinary(item.path, { projectId });
+        if (data) await api.writeBinary(destChild, data, { projectId });
       }
     }
   }
@@ -686,7 +814,7 @@ export function FileExplorer({
     setBusyFs(true);
     try {
       if (onDeletePath) await onDeletePath(entry.path);
-      else await api.deletePath(entry.path);
+      else await api.deletePath(entry.path, { projectId });
 
       fileChangeNotifier.notify({
         projectId,
@@ -1128,13 +1256,29 @@ export function FileExplorer({
                   />
                 ) : null}
 
-                {/* Loading spinner for lazy-loaded directories */}
+                {/* Loading spinner or retry button for lazy-loaded directories */}
                 {item.isLoading ? (
                   <span
                     className={`ml-2 h-3 w-3 animate-spin rounded-full border-2 shrink-0 ${
                       isSelected ? "border-white/30 border-t-white" : "border-slate-300 border-t-slate-600"
                     }`}
                   />
+                ) : item.error ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      loadDirectory(item.path, { force: true });
+                    }}
+                    className={`ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition cursor-pointer ${
+                      isSelected
+                        ? "bg-white/20 text-white hover:bg-white/30"
+                        : "text-[#EF3028] hover:bg-red-50 hover:text-red-700"
+                    }`}
+                    title={`${item.error}. Click to retry.`}
+                  >
+                    <span>Retry</span>
+                  </button>
                 ) : null}
               </div>
 

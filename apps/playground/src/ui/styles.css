@@ -235,3 +235,13 @@
     opacity: 1;
   }
 }
+
+@keyframes composer-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+
+.animate-composer-indeterminate {
+  animation: composer-indeterminate 1.6s infinite ease-in-out;
+}
+

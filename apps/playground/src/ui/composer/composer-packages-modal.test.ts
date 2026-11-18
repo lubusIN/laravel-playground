@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import React from "react";
+import fs from "fs";
+import path from "path";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   ComposerPackagesModal,
@@ -487,5 +489,187 @@ describe("ComposerPackagesModal UI/UX Refinement", () => {
 
     expect(emptyHtml).toContain("<span class=\"rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]\">0</span>");
     expect(emptyHtml).toContain("0 packages installed");
+  });
+});
+
+describe("Composer Packages Auto-Loading, Loading States & Error Recovery", () => {
+  const samplePackages: ComposerPackage[] = [
+    {
+      name: "laravel/framework",
+      version: "v11.9.0",
+      description: "The Laravel Framework.",
+      direct: true,
+      dev: false,
+      license: ["MIT"],
+    },
+    {
+      name: "pestphp/pest",
+      version: "v2.34.0",
+      description: "An elegant PHP Testing Framework with a focus on simplicity.",
+      direct: true,
+      dev: true,
+      license: ["MIT"],
+    },
+  ];
+
+  const baseProps = {
+    open: true,
+    connected: true,
+    installed: [] as ComposerPackage[],
+    searchResults: [] as ComposerSearchResult[],
+    loading: false,
+    busy: false,
+    error: null as string | null,
+    notice: null as string | null,
+    preflight: null,
+    job: null,
+    onClose: vi.fn(),
+    onRefresh: vi.fn(),
+    onConnect: vi.fn(),
+    onSearch: vi.fn(),
+    onPreflight: vi.fn(),
+    onClearPreflight: vi.fn(),
+    onRequire: vi.fn(),
+    onUpdate: vi.fn(),
+    onUpdateAll: vi.fn(),
+    onRemove: vi.fn(),
+    onCancelJob: vi.fn(),
+  };
+
+  it("renders a proper loading state while reading packages instead of flashing 0 packages or No packages found", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ComposerPackagesModal, {
+        ...baseProps,
+        loading: true,
+        installed: [],
+      })
+    );
+
+    // Tab badge displays a pulsing loading indicator instead of flashing '0'
+    expect(html).toContain("animate-pulse");
+    expect(html).not.toContain("<span class=\"rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]\">0</span>");
+
+    // Main content displays spinner and reading message
+    expect(html).toContain("Reading composer packages…");
+    expect(html).toContain("animate-spin");
+
+    // Does NOT prematurely show 'No packages found'
+    expect(html).not.toContain("No packages found");
+
+    // Footer displays loading message instead of '0 packages installed'
+    expect(html).toContain("Reading composer packages…");
+    expect(html).not.toContain("0 packages installed");
+
+    // Refresh button is disabled and has spinning icon
+    expect(html).toContain("Refresh");
+    expect(html).toContain("disabled=\"\"");
+  });
+
+  it("renders an error state with a Retry button when reading packages fails", () => {
+    const onRefreshMock = vi.fn();
+    const errorMessage = "Failed to read composer.json: Syntax error in JSON at position 12";
+
+    const html = renderToStaticMarkup(
+      React.createElement(ComposerPackagesModal, {
+        ...baseProps,
+        loading: false,
+        error: errorMessage,
+        installed: [],
+        onRefresh: onRefreshMock,
+      })
+    );
+
+    // Displays clear failure heading and error message
+    expect(html).toContain("Failed to read packages");
+    expect(html).toContain(errorMessage);
+
+    // Displays an explicit Retry button
+    expect(html).toContain("Retry");
+
+    // Does NOT say 'No packages found' when an error occurred
+    expect(html).not.toContain("No packages found");
+  });
+
+  it("renders empty state only when loading completes with 0 packages and no error", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ComposerPackagesModal, {
+        ...baseProps,
+        loading: false,
+        error: null,
+        installed: [],
+      })
+    );
+
+    expect(html).toContain("No packages found");
+    expect(html).toContain("Try adjusting your filter or search Packagist to install new packages.");
+    expect(html).toContain("<span class=\"rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]\">0</span>");
+    expect(html).toContain("0 packages installed");
+    expect(html).not.toContain("Failed to read packages");
+    expect(html).not.toContain("Reading composer packages…");
+  });
+
+  it("preserves previously loaded packages in the UI during subsequent background reloads", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ComposerPackagesModal, {
+        ...baseProps,
+        loading: true,
+        installed: samplePackages,
+      })
+    );
+
+    // Does not wipe the list while background reloading
+    expect(html).toContain("laravel/framework");
+    expect(html).toContain("pestphp/pest");
+
+    // Badge retains package count
+    expect(html).toContain("<span class=\"rounded-full px-2 py-0.5 text-[11px] font-medium bg-[#F4F4F5] text-[#71717A] border border-[#E5E7EB]\">2</span>");
+
+    // Footer retains package count
+    expect(html).toContain("2 packages installed");
+
+    // Refresh button shows spinning indicator
+    expect(html).toContain("animate-spin");
+  });
+
+  it("verifies ComposerPackagesModal automatically triggers onRefresh when opened", () => {
+    const filePath = path.resolve(__dirname, "../components/ComposerPackagesModal.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+
+    // ComposerPackagesModal must trigger onRefreshRef.current() when justOpened
+    expect(content).toMatch(/const\s+justOpened\s*=\s*open\s*&&\s*!prevOpenRef\.current;/);
+    expect(content).toMatch(/if\s*\(justOpened\)\s*\{\s*onRefreshRef\.current\(\);?\s*\}/);
+  });
+
+  it("verifies App.tsx has reactive auto-loading, project invalidation, deduplication, and file reading architecture", () => {
+    const appPath = path.resolve(__dirname, "../App.tsx");
+    const content = fs.readFileSync(appPath, "utf-8");
+
+    // 1. Reactive effect triggers refreshComposerPackages whenever modal is open and active project is ready
+    expect(content).toContain("const isComposerModalOpen = composerPackagesOpen || activeFloatingPanel === \"packages\";");
+    expect(content).toMatch(/if\s*\(!isComposerModalOpen\)\s*return;/);
+    expect(content).toMatch(/if\s*\(!api\s*\|\|\s*appScreen\s*!==\s*"workspace"\)\s*\{\s*setComposerPackagesLoading\(true\);\s*return;\s*\}/);
+    expect(content).toMatch(/refreshComposerPackages\(\)\.catch\(\(\)\s*=>\s*\{\}\);/);
+
+    // 2. Project scoping: caches tracked by project ID and invalidated on project switch
+    expect(content).toContain("const packagesProjectIdRef = useRef<string | null>(null);");
+    expect(content).toMatch(/if\s*\(packagesProjectIdRef\.current\s*!==\s*null\s*&&\s*packagesProjectIdRef\.current\s*!==\s*activeProjectId\)/);
+
+    // 3. Stale response handling via sequence counter and deduplication flag
+    expect(content).toContain("const refreshComposerSeqRef = useRef<number>(0);");
+    expect(content).toContain("const isRefreshingComposerRef = useRef<boolean>(false);");
+    expect(content).toMatch(/if\s*\(isRefreshingComposerRef\.current\s*&&\s*!options\?\.force\)\s*\{\s*return;\s*\}/);
+    expect(content).toMatch(/if\s*\(seq\s*!==\s*refreshComposerSeqRef\.current\s*\|\|\s*activeProjectIdRef\.current\s*!==\s*currentProject\)/);
+
+    // 4. Reads composer.json and composer.lock via api.readText without executing composer install/update
+    const refreshFnMatch = content.match(/async function refreshComposerPackages\([^)]*\)\s*\{([\s\S]*?)\n  \}/);
+    expect(refreshFnMatch).toBeTruthy();
+    const fnBody = refreshFnMatch![1];
+    expect(fnBody).toContain('api.readText("/workspace/composer.json")');
+    expect(fnBody).toContain('api.readText("/workspace/composer.lock")');
+    expect(fnBody).not.toContain("composer install");
+    expect(fnBody).not.toContain("composer update");
+
+    // 5. Handles functional updater in setActivePanel so opening from FloatingDock correctly triggers
+    expect(content).toMatch(/const nextPanel = typeof panelOrUpdater === "function" \? panelOrUpdater\(prev\) : panelOrUpdater;/);
   });
 });
