@@ -2543,6 +2543,12 @@ export function App() {
       (window as any).__lpNodeRuntime = nodeRuntime;
       (window as any).__lpProjectSyncService = ProjectSyncService;
 
+      // Ensure previewBase and previewUrl are initialized for preview routing
+      const p = await activeApi.getPreviewUrl();
+      setPreviewBase(p);
+      setPreviewUrl(p);
+      activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+
       // 2. Resolve Repository and Commit SHA from GitHub
       setGitHubLauncherStepMsg("Resolving repository information...");
       const composerProxyBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_COMPOSER_PROXY_URL)
@@ -2578,6 +2584,13 @@ export function App() {
           updateStage("assets", "completed", "Restored");
           updateStage("preview", "running");
 
+          // Clean workspace transition
+          cancelPendingAutoSave();
+          localFolderSync.detach();
+          if (activeApi.beginProjectTransition) {
+            await activeApi.beginProjectTransition();
+          }
+
           // Switch project in worker context
           const nextSession = crypto.randomUUID();
           activeSessionIdRef.current = nextSession;
@@ -2591,24 +2604,103 @@ export function App() {
             await activeApi.setPhpVersion(targetPhp);
           }
 
+          // Restore dependencies if incomplete
+          try {
+            const postLoadStatus = await activeApi.getStatus();
+            if (!postLoadStatus.dependenciesComplete && activeApi.restoreDependencies) {
+              const snapCandidate = savedProject.snapshotName || generateProjectSnapshotName(savedProject.id);
+              const res = await activeApi.restoreDependencies(snapCandidate);
+              if (res.ok) {
+                setStatus(await activeApi.getStatus());
+              }
+            }
+          } catch (depErr) {
+            console.warn("Returning visit dependency restoration warning:", depErr);
+          }
+
+          // Ensure clean baseline matching the restored snapshot
+          try {
+            await activeApi.setBaseline({ includeVendor: false });
+          } catch (baseErr) {
+            console.warn("Returning visit baseline save warning:", baseErr);
+          }
+
+          activeProjectIdRef.current = savedProject.id;
           setActiveProjectId(savedProject.id);
           setActiveProjectIdState(savedProject.id);
           setProjectName(savedProject.name);
 
           const effectivePath = params.path || savedProject.gitHubRepo?.targetPath || "/";
           setPreviewPath(effectivePath);
-          setOpenFiles(["/workspace/routes/web.php"]);
-          setSelectedPath("/workspace/routes/web.php");
+
+          // Restore workspace tab and load file into editor
+          const savedWs = getProjectWorkspaceState(savedProject.id);
+          let targetFile = canonicalizeWorkspacePath(savedWs?.activeFile || "/workspace/routes/web.php");
+          try {
+            await activeApi.readText(targetFile);
+          } catch {
+            targetFile = "/workspace/routes/web.php";
+          }
+
+          const nextOpenFiles =
+            savedWs?.openFiles && savedWs.openFiles.length > 0
+              ? savedWs.openFiles.map((f) => canonicalizeWorkspacePath(f))
+              : [targetFile];
+          openFilesRef.current = nextOpenFiles;
+          setOpenFiles(nextOpenFiles);
+          setSelectedPath(targetFile);
 
           saveProjectWorkspaceState(savedProject.id, {
-            openFiles: ["/workspace/routes/web.php"],
-            activeFile: "/workspace/routes/web.php",
+            openFiles: nextOpenFiles,
+            activeFile: targetFile,
             previewPath: effectivePath,
           });
+
+          // Update last opened timestamp
+          const updatedRecords = existingRecords.map((r) =>
+            r.id === savedProject.id ? { ...r, lastOpenedAt: Date.now() } : r
+          );
+          setProjectRecords(updatedRecords);
+          saveProjectRecords(updatedRecords);
+
+          setFilesIndex(null);
+          setSearchResults(null);
+          setExplorerKey((k) => k + 1);
+          setIframeKey((k) => k + 1);
+
+          // Load active file into editor buffers and Monaco
+          await loadFile(activeApi, targetFile, { discardCurrentBuffer: true });
+          if (monacoRef.current) {
+            disposeStaleMonacoModels(monacoRef.current, nextOpenFiles, editorRef.current?.getModel?.() ?? null, savedProject.id);
+          }
+
+          if (activeApi.endProjectTransition) {
+            await activeApi.endProjectTransition().catch(() => {});
+          }
+
+          // Await Service Worker readiness before activating workspace screen
+          if (typeof navigator !== "undefined" && "serviceWorker" in navigator && !navigator.serviceWorker.controller) {
+            await Promise.race([
+              new Promise<void>((resolve) => {
+                const onCtrl = () => {
+                  navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+                  resolve();
+                };
+                navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+              }),
+              navigator.serviceWorker.ready.then(() => {}),
+              new Promise<void>((resolve) => setTimeout(resolve, 2000))
+            ]);
+          }
+
+          // Verify runtime status is ready
+          const finalStatus = await activeApi.getStatus();
+          setStatus(finalStatus);
 
           updateStage("preview", "completed");
           setAppScreen("workspace");
           schedulePreviewReload();
+          refreshChanges().catch(() => {});
           appendLauncherLog(`Returning visit restored successfully. Opening preview at ${effectivePath}`);
           return;
         }
@@ -2735,6 +2827,11 @@ export function App() {
       if (activeApi.saveProjectDependencies) {
         await activeApi.saveProjectDependencies(newProjectId).catch(() => {});
       }
+      try {
+        await activeApi.setBaseline({ includeVendor: false });
+      } catch (baseErr) {
+        console.warn("Launcher baseline save warning:", baseErr);
+      }
 
       // 10. Register project record & workspace state
       const effectivePath = params.path || config?.entryRoute || config?.defaultPath || "/";
@@ -2763,28 +2860,73 @@ export function App() {
       const updatedRecords = [newRecord, ...currentStored.filter((r) => r.id !== newProjectId)];
       saveProjectRecords(updatedRecords);
       setProjectRecords(updatedRecords);
+      activeProjectIdRef.current = newProjectId;
       setActiveProjectId(newProjectId);
       setActiveProjectIdState(newProjectId);
       setProjectName(newRecord.name);
 
+      let targetFile = "/workspace/routes/web.php";
+      try {
+        await activeApi.readText(targetFile);
+      } catch {
+        try {
+          const allF = await activeApi.allFiles();
+          const candidate = allF.find((f) => !f.includes("/vendor/") && !f.includes("/.git/"));
+          if (candidate) targetFile = candidate;
+        } catch {}
+      }
+
+      const nextOpenFiles = [targetFile];
+      openFilesRef.current = nextOpenFiles;
+      setOpenFiles(nextOpenFiles);
+      setSelectedPath(targetFile);
+      setPreviewPath(effectivePath);
+
       saveProjectWorkspaceState(newProjectId, {
-        openFiles: ["/workspace/routes/web.php"],
-        activeFile: "/workspace/routes/web.php",
+        openFiles: nextOpenFiles,
+        activeFile: targetFile,
         previewPath: effectivePath
       });
+
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      setIframeKey((k) => k + 1);
+
+      await loadFile(activeApi, targetFile, { discardCurrentBuffer: true });
+      if (monacoRef.current) {
+        disposeStaleMonacoModels(monacoRef.current, nextOpenFiles, editorRef.current?.getModel?.() ?? null, newProjectId);
+      }
+
+      if (activeApi.endProjectTransition) {
+        await activeApi.endProjectTransition().catch(() => {});
+      }
+
+      // Await Service Worker readiness before activating workspace screen
+      if (typeof navigator !== "undefined" && "serviceWorker" in navigator && !navigator.serviceWorker.controller) {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            const onCtrl = () => {
+              navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+              resolve();
+            };
+            navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+          }),
+          navigator.serviceWorker.ready.then(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 2000))
+        ]);
+      }
+
+      const finalStatus = await activeApi.getStatus();
+      setStatus(finalStatus);
 
       updateStage("preview", "completed");
       appendLauncherLog(`Setup completed successfully! Opening preview at ${effectivePath}`);
 
       // 11. Transition to Workspace Screen
-      setPreviewPath(effectivePath);
-      setOpenFiles(["/workspace/routes/web.php"]);
-      setSelectedPath("/workspace/routes/web.php");
-      if (activeApi.endProjectTransition) {
-        await activeApi.endProjectTransition().catch(() => {});
-      }
       setAppScreen("workspace");
       schedulePreviewReload();
+      refreshChanges().catch(() => {});
     } catch (err: any) {
       console.error("[GitHubLauncher] Setup failed:", err);
       const errMsg = err?.message || String(err);
@@ -5687,6 +5829,8 @@ export function App() {
                   onMount={(editor, monaco) => {
                     editorRef.current = editor;
                     monacoRef.current = monaco;
+                    (window as any).__lpEditor = editor;
+                    (window as any).__lpMonaco = monaco;
 
                     // Configure theme, language services (HTML, CSS/SCSS/LESS, JS/TS, JSON), and Tailwind v4 diagnostics
                     setupPlaygroundMonaco(monaco);

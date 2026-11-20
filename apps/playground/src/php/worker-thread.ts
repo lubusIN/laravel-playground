@@ -1776,7 +1776,9 @@ async function ensureBootstrapped(
 
     php.writeFile(marker, textEncoder.encode(new Date().toISOString()));
     try {
-      await setBaseline({ includeVendor: false });
+      if (!currentProjectSnapshotName) {
+        await setBaseline({ includeVendor: false });
+      }
     } catch {
       // ignore
     }
@@ -3685,6 +3687,9 @@ async function loadSnapshot(name: string): Promise<void> {
     targetPhpVersion: snapPhpVersion || activePhpTargetVersion
   });
   sanitizeVendorDirectoryState();
+  try {
+    await setBaseline({ includeVendor: false });
+  } catch {}
   isTransitioningProject = false;
   persistSuspended = false;
 }
@@ -4141,6 +4146,25 @@ async function getBaselineMap(options: { includeVendor: boolean }): Promise<Reco
     try {
       const workspaceEntries = php.listFiles(WORKSPACE_ROOT);
       if (workspaceEntries && workspaceEntries.length > 2) {
+        return null;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Self-heal: If the baseline map contains only the bootstrap skeleton (<= 25 files)
+  // while the workspace contains a full project (> 60 files), treat the baseline as invalid/stale
+  // so getChanges / ensureBaseline re-establishes a clean baseline from the current workspace.
+  if (Object.keys(map).length <= 25) {
+    try {
+      const workspaceZip = exportWorkspaceZipBytes({ includeVendor: false });
+      const currentUnzipped = unzipSync(workspaceZip);
+      const currentCount = Object.keys(currentUnzipped).filter(
+        (p) => !p.endsWith("/") && !shouldSkipBaselinePath(`${WORKSPACE_ROOT}/${p.replace(/^\/+/, "")}`, false)
+      ).length;
+      if (currentCount > 60) {
+        emitWorkerLog("info", `Auto-healing stale skeleton baseline: baseline has ${Object.keys(map).length} files, workspace has ${currentCount} files`);
         return null;
       }
     } catch {
