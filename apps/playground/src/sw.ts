@@ -169,13 +169,21 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-self.addEventListener("message", (event: ExtendableMessageEvent) => {
+self.addEventListener("message", async (event: ExtendableMessageEvent) => {
   const data = (event as any).data as any;
   const source = (event as any).source as Client | null;
   if (!data) return;
 
   if (data.type === "playground/ping") {
-    source?.postMessage({ type: "playground/sw-active", scriptURL: self.location.href });
+    if (source) {
+      source.postMessage({ type: "playground/sw-active", scriptURL: self.location.href });
+    } else {
+      self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
+        for (const c of clients) {
+          c.postMessage({ type: "playground/sw-active", scriptURL: self.location.href });
+        }
+      });
+    }
     return;
   }
 
@@ -208,18 +216,38 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
   if (data.type === "playground/connect") {
     const scope = typeof data.scope === "string" ? data.scope : "";
     const token = typeof data.token === "string" ? data.token : "";
-    if (!source || !scope || !token) return;
+    if (!scope || !token) return;
+
+    // If source is not directly available (e.g. initial claim handoff), find the active app client
+    let targetClient: Client | null = source;
+    if (!targetClient) {
+      try {
+        const windowClients = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
+        targetClient =
+          windowClients.find((c) => {
+            try {
+              const u = new URL((c as any).url ?? "", self.location.origin);
+              return !u.pathname.startsWith("/preview/");
+            } catch {
+              return false;
+            }
+          }) ?? null;
+      } catch {
+        targetClient = null;
+      }
+    }
+    if (!targetClient) return;
 
     // Only allow the main app to connect, not preview clients.
     try {
-      const u = new URL((source as any).url ?? "", self.location.origin);
+      const u = new URL((targetClient as any).url ?? "", self.location.origin);
       if (u.pathname.startsWith("/preview/")) return;
     } catch {
       return;
     }
 
-    connections.set(scope, { clientId: source.id, token, connectedAt: Date.now(), lastSeenAt: Date.now() });
-    source.postMessage({ type: "playground/connected", scope });
+    connections.set(scope, { clientId: targetClient.id, token, connectedAt: Date.now(), lastSeenAt: Date.now() });
+    targetClient.postMessage({ type: "playground/connected", scope });
     return;
   }
 
@@ -248,6 +276,8 @@ self.addEventListener("fetch", (event: FetchEvent) => {
     url.pathname.includes("__local_php84_asyncify_wasm__") ||
     url.pathname.includes("icu-74l") ||
     url.pathname.includes("php_8_4-asyncify") ||
+    url.pathname.startsWith("/__composer_proxy__") ||
+    url.pathname.startsWith("/__tools__/") ||
     url.pathname.endsWith(".dat") ||
     url.pathname.endsWith(".wasm") ||
     url.pathname.endsWith(".so")
@@ -391,7 +421,7 @@ self.addEventListener("fetch", (event: FetchEvent) => {
       let connected = await getConnectedClient(scope);
       if (!connected) {
         event.waitUntil(requestConnect(scope));
-        connected = await waitForConnectedClient(scope, 800);
+        connected = await waitForConnectedClient(scope, 2500);
       }
       if (!connected) {
         return new Response("Playground runtime is not connected. Reload the app tab and try again.", {

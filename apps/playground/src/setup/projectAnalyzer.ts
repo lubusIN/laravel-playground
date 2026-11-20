@@ -25,19 +25,58 @@ export function computeContentHash(content: string | Uint8Array | null | undefin
  * Determine if archive contents are nested inside a single top-level folder (e.g. "my-app/").
  */
 export function isProbablyTopDirArchive(paths: string[]): string | null {
+  const isIgnored = (p: string) => {
+    const clean = p.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+    if (!clean || clean.endsWith("/")) return true;
+    if (clean.startsWith("__MACOSX/") || clean === "__MACOSX") return true;
+    if (clean.endsWith(".DS_Store") || clean === ".DS_Store") return true;
+    if (clean.startsWith("PaxHeader/") || clean === "PaxHeader") return true;
+    const basename = clean.split("/").pop() ?? "";
+    if (basename.startsWith("._")) return true;
+    return false;
+  };
+
   const normalized = paths
     .map((p) => String(p).replace(/\\/g, "/").replace(/^\/+/, "").trim())
-    .filter((p) => p && !p.endsWith("/") && !p.startsWith("__MACOSX/") && !p.endsWith(".DS_Store"));
+    .filter((p) => !isIgnored(p));
   if (!normalized.length) return null;
 
   const firstSegs = new Set(normalized.map((p) => p.split("/")[0] ?? ""));
-  if (firstSegs.size !== 1) return null;
-  const seg = Array.from(firstSegs)[0]!;
-  if (!seg) return null;
+  if (firstSegs.size === 1) {
+    const seg = Array.from(firstSegs)[0]!;
+    if (seg && !normalized.some((p) => !p.includes("/"))) {
+      const hasNested = normalized.some((p) => p.startsWith(seg + "/") && p.length > seg.length + 1);
+      if (hasNested) return seg;
+    }
+  }
 
-  // Verify that there are nested files beneath this segment
-  const hasNested = normalized.some((p) => p.startsWith(seg + "/") && p.length > seg.length + 1);
-  return hasNested ? seg : null;
+  // Fallback: If composer.json or artisan is located at a single-depth prefix (e.g. "my-project/composer.json")
+  // and the vast majority of files start with that prefix, detect it even if extraneous root metadata exists
+  const composerFile = normalized.find((p) => p.endsWith("/composer.json") || p === "composer.json");
+  if (composerFile && composerFile.includes("/")) {
+    const parts = composerFile.split("/");
+    if (parts.length === 2) {
+      const candidate = parts[0];
+      const matchingCount = normalized.filter((p) => p.startsWith(candidate + "/")).length;
+      if (matchingCount >= normalized.length * 0.8) {
+        return candidate;
+      }
+    }
+  }
+
+  const artisanFile = normalized.find((p) => p.endsWith("/artisan") || p === "artisan");
+  if (artisanFile && artisanFile.includes("/")) {
+    const parts = artisanFile.split("/");
+    if (parts.length === 2) {
+      const candidate = parts[0];
+      const matchingCount = normalized.filter((p) => p.startsWith(candidate + "/")).length;
+      if (matchingCount >= normalized.length * 0.8) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
 }
 
 /**

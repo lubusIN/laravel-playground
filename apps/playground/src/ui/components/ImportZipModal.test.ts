@@ -297,4 +297,106 @@ describe("ImportZipModal Component", () => {
       expect(html).not.toContain("Your project is ready!");
     });
   });
+
+  describe("Regression: Import & Set Up button responsiveness and isolation", () => {
+    it("ensures 'Import & Set Up' button in 'select' stage is NOT disabled and has brand red styling", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(ImportZipModal, {
+          ...defaultProps,
+          initialStage: "select"
+        })
+      );
+
+      // Button must exist
+      expect(html).toContain("Import &amp; Set Up");
+      expect(html).toContain('data-testid="import-and-setup-button"');
+
+      // Regression: Must NOT be disabled or have cursor-not-allowed
+      expect(html).not.toContain('disabled="" class="rounded-lg border border-slate-200 bg-slate-100 px-5 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed');
+      expect(html).toContain("bg-[#ff2d20]");
+      expect(html).toContain("text-white");
+    });
+
+    it("ensures 'Import & Set Up' button in 'ready' stage is enabled with testid", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(ImportZipModal, {
+          ...defaultProps,
+          initialStage: "ready",
+          initialFile: new File(["dummy"], "project.zip", { type: "application/zip" })
+        })
+      );
+
+      expect(html).toContain("Import &amp; Set Up");
+      expect(html).toContain('data-testid="import-and-setup-button"');
+      expect(html).toContain("bg-[#ff2d20]");
+      expect(html).toContain("text-white");
+    });
+
+    it("ensures 'Cancel Setup' button is present during 'running' stage", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(ImportZipModal, {
+          ...defaultProps,
+          initialStage: "running"
+        })
+      );
+
+      expect(html).toContain('data-testid="cancel-setup-button"');
+      expect(html).toContain("Cancel Setup");
+    });
+
+    it("ensures 'Open Playground' and 'Retry Step' are present during 'failed' stage", () => {
+      const failedSteps: SetupStep[] = [
+        ...baseSteps.slice(0, 4),
+        { id: "database_migrate", label: "Run database migrations", status: "failed", error: "Migration error" }
+      ];
+
+      const html = renderToStaticMarkup(
+        React.createElement(ImportZipModal, {
+          ...defaultProps,
+          initialStage: "failed",
+          initialSteps: failedSteps
+        })
+      );
+
+      expect(html).toContain("Open Playground");
+      expect(html).toContain("Retry Migration");
+    });
+
+    it("displays a concise failure summary and View Logs action when Composer install fails", () => {
+      const rawComposerError = `Loading composer repositories with package information
+Updating dependencies
+Your requirements could not be resolved to an installable set of packages.
+
+  Problem 1
+    - filament/support v5.8.4 requires ext-intl * -> it is missing from your system. Install or enable PHP's intl extension.
+    - Root composer.json requires filament/filament ^5.0 -> satisfiable by filament/filament[v5.0.0].`;
+
+      const composerFailedSteps: SetupStep[] = [
+        { id: "zip_import", label: "Extract project files", status: "completed" },
+        {
+          id: "composer_install",
+          label: "Install PHP dependencies (composer)",
+          status: "failed",
+          error: rawComposerError
+        }
+      ];
+
+      const html = renderToStaticMarkup(
+        React.createElement(ImportZipModal, {
+          ...defaultProps,
+          initialStage: "failed",
+          initialSteps: composerFailedSteps,
+          error: rawComposerError
+        })
+      );
+
+      // Verify concise failure title is displayed in banner and step list
+      expect(html).toContain("Missing PHP Extension: ext-intl");
+      // Verify View Logs button is rendered in the failure banner
+      expect(html).toContain('data-testid="view-logs-header-button"');
+      expect(html).toContain("View Logs");
+      // Verify the entire multi-line Problem 1 block is NOT repeated as the header text
+      expect(html).not.toContain("Setup incomplete");
+    });
+  });
 });

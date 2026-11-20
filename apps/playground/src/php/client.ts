@@ -72,6 +72,24 @@ export function logProjectLifecycleDiagnostic(entry: ProjectLifecycleDiagnosticE
     );
   }
 }
+export interface ZipImportResult {
+  ok: boolean;
+  totalZipEntries: number;
+  filesWritten: number;
+  filesSkipped: number;
+  skippedReasons: Record<string, string>;
+  filesExtracted: string[];
+  workspaceFilesCount: number;
+  workspaceTopLevelEntries: string[];
+  hasComposerJson: boolean;
+  hasArtisan: boolean;
+  prefixStripped: string | null;
+  targetPhpVersion: "8.3" | "8.4";
+  projectId: string;
+  sessionId: string;
+  error?: string;
+}
+
 export type LogEntry = {
   ts: string;
   source: "preview" | "sw" | "worker";
@@ -183,7 +201,7 @@ export type PlaygroundApi = {
   cancelTerminalInput(promptId?: string): Promise<void>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<void>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<ZipImportResult>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -204,6 +222,7 @@ export type PlaygroundApi = {
   setCurrentProject?(projectId: string, snapshotName?: string, sessionId?: string): Promise<void>;
   getOwnerProjectId?(): Promise<{ projectId: string; sessionId: string }>;
   beginProjectTransition?(): Promise<void>;
+  endProjectTransition?(): Promise<void>;
   reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void>;
   getSetupState(): Promise<any | null>;
   saveSetupState(state: any): Promise<void>;
@@ -262,21 +281,34 @@ export function getPlaygroundApi(): Promise<PlaygroundApi> {
 async function create(): Promise<PlaygroundApi> {
   if (!connectionToken) connectionToken = makeToken();
 
+  const resolveServiceWorkerTarget = async (): Promise<ServiceWorker | null> => {
+    if (!("serviceWorker" in navigator)) return null;
+    if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      return navigator.serviceWorker.controller ?? reg?.active ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   const connectToServiceWorker = async (options?: { force?: boolean }) => {
     if (!connectionToken) return;
     if (!scopeValue) return;
     if (!("serviceWorker" in navigator)) return;
-    if (!navigator.serviceWorker.controller) return;
+
+    const target = await resolveServiceWorkerTarget();
+    if (!target) return;
+
     const force = !!options?.force;
-    const currentCtrl = navigator.serviceWorker.controller as any;
-    const scriptUrl = typeof currentCtrl?.scriptURL === "string" ? currentCtrl.scriptURL : "";
+    const scriptUrl = typeof (target as any)?.scriptURL === "string" ? (target as any).scriptURL : "";
     if (!force && connectedScope === scopeValue && connectedControllerScriptUrl && connectedControllerScriptUrl === scriptUrl) return;
 
     const now = Date.now();
-    if (!force && now - lastConnectAttemptAt < 800) return;
+    if (!force && now - lastConnectAttemptAt < 500) return;
     lastConnectAttemptAt = now;
     try {
-      navigator.serviceWorker.controller.postMessage({ type: "playground/connect", scope: scopeValue, token: connectionToken });
+      target.postMessage({ type: "playground/connect", scope: scopeValue, token: connectionToken });
     } catch {
       // ignore
     }
@@ -358,129 +390,11 @@ async function create(): Promise<PlaygroundApi> {
     };
   };
 
-  // Service worker register (manual; no workbox-window).
-  if ("serviceWorker" in navigator) {
-    const swUrl = import.meta.env.DEV ? "/sw-dev.js" : "/sw.js";
-    try {
-      const sendPing = () => {
-        try {
-          navigator.serviceWorker.controller?.postMessage({ type: "playground/ping" });
-        } catch {
-          // ignore
-        }
-      };
-
-      const isOurDevController = () => {
-        const ctrl = navigator.serviceWorker.controller as any;
-        const scriptUrl = typeof ctrl?.scriptURL === "string" ? ctrl.scriptURL : "";
-        return scriptUrl.endsWith("/sw-dev.js");
-      };
-
-      // In dev it's common to have an old SW registered at the same scope
-      // (e.g. from VitePWA's /dev-sw.js). If we fail to register ours, we
-      // would silently keep the old SW and preview routing will 404.
-      const register = async () => {
-        const reg = await navigator.serviceWorker.register(swUrl, { type: "module", scope: "/" });
-        // Best effort update.
-        reg.update().catch(() => {});
-        return reg;
-      };
-
-      // Dev safety: unregister any old SWs controlling "/" before registering ours.
-      if (import.meta.env.DEV) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(
-          regs.map(async (r) => {
-            const scope = r.scope ?? "";
-            const script =
-              (r.active as any)?.scriptURL ??
-              (r.installing as any)?.scriptURL ??
-              (r.waiting as any)?.scriptURL ??
-              "";
-            if (scope === `${location.origin}/` && !String(script).endsWith("/sw-dev.js")) {
-              await r.unregister();
-            }
-          })
-        );
-      }
-
-      try {
-        await register();
-      } catch (e) {
-        if (import.meta.env.DEV) {
-          const regs = await navigator.serviceWorker.getRegistrations();
-          await Promise.all(
-            regs.map(async (r) => {
-              // Unregister anything controlling "/" that's not our dev SW.
-              const scope = r.scope ?? "";
-              const script = (r.active as any)?.scriptURL ?? (r.installing as any)?.scriptURL ?? (r.waiting as any)?.scriptURL ?? "";
-              if (scope === `${location.origin}/` && !script.endsWith("/sw-dev.js")) {
-                await r.unregister();
-              }
-            })
-          );
-          await register();
-        } else {
-          throw e;
-        }
-      }
-
-      if (import.meta.env.DEV) {
-        // If some other SW is controlling "/", preview will 404.
-        // Force reset once per tab session.
-        const key = "lp_sw_reloaded";
-        const isCreatingProject = typeof window !== "undefined" && Boolean((window as any).__lpCreatingProject);
-        if (!isOurDevController() && !sessionStorage.getItem(key)) {
-          if (!isCreatingProject) {
-            sessionStorage.setItem(key, "1");
-            const regs = await navigator.serviceWorker.getRegistrations();
-            await Promise.all(regs.map((r) => r.unregister()));
-            setTimeout(() => window.location.reload(), 50);
-          }
-        } else if (!navigator.serviceWorker.controller && !sessionStorage.getItem(key)) {
-          // Auto-reload once so the SW takes control (required for preview routing).
-          if (!isCreatingProject) {
-            sessionStorage.setItem(key, "1");
-            setTimeout(() => window.location.reload(), 50);
-          }
-        }
-      }
-
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        connectedScope = null;
-        connectedControllerScriptUrl = null;
-        setTimeout(sendPing, 0);
-        connectToServiceWorker({ force: true }).catch(() => {});
-        try {
-          window.dispatchEvent(
-            new CustomEvent("lp:sw-active", {
-              detail: { scriptURL: navigator.serviceWorker.controller?.scriptURL ?? "" }
-            })
-          );
-        } catch {
-          // ignore
-        }
-      });
-      await navigator.serviceWorker.ready;
-      sendPing();
-      connectToServiceWorker({ force: true }).catch(() => {});
-
-      // SW can be terminated/restarted by the browser. Keep the scope connection warm so
-      // preview requests don't intermittently 503 with "runtime not connected".
-      if (reconnectTimerId === null) {
-        reconnectTimerId = window.setInterval(() => {
-          connectToServiceWorker().catch(() => {});
-        }, 4_000);
-      }
-    } catch {
-      // Preview won't work without a SW, but file operations should.
-    }
-  }
-
   // Bridge SW -> PHP Worker request messages.
-  if (!bridgeInstalled) {
+  // Installed before service worker registration so early lifecycle events are not missed.
+  if (!bridgeInstalled && "serviceWorker" in navigator) {
     bridgeInstalled = true;
-    navigator.serviceWorker?.addEventListener("message", async (event) => {
+    navigator.serviceWorker.addEventListener("message", async (event) => {
       const data = event.data as any;
       if (data && data.type === "playground/sw-active") {
         window.dispatchEvent(new CustomEvent("lp:sw-active", { detail: data }));
@@ -548,6 +462,39 @@ async function create(): Promise<PlaygroundApi> {
               errors: errors ? errors.slice(0, 2000) : undefined
             }
           });
+
+          if (status && status >= 500) {
+            let errorBody = "";
+            try {
+              if (result?.bytes) {
+                const u8 = result.bytes instanceof Uint8Array ? result.bytes : new Uint8Array(result.bytes);
+                errorBody = new TextDecoder("utf-8", { fatal: false }).decode(u8);
+              }
+            } catch {}
+            try {
+              window.dispatchEvent(
+                new CustomEvent("lp:preview-error", {
+                  detail: {
+                    status,
+                    url: url?.toString(),
+                    body: errorBody,
+                    errors: errors || undefined
+                  }
+                })
+              );
+            } catch {}
+          } else if (status && status < 400) {
+            try {
+              window.dispatchEvent(
+                new CustomEvent("lp:preview-success", {
+                  detail: {
+                    status,
+                    url: url?.toString()
+                  }
+                })
+              );
+            } catch {}
+          }
         } catch {
           // ignore
         }
@@ -562,6 +509,18 @@ async function create(): Promise<PlaygroundApi> {
       } catch (e) {
         const target = (event as any).source ?? navigator.serviceWorker.controller ?? (await navigator.serviceWorker.ready).active;
         const msg = String(e);
+        try {
+          window.dispatchEvent(
+            new CustomEvent("lp:preview-error", {
+              detail: {
+                status: 500,
+                url: typeof data.req?.url === "string" ? data.req.url : undefined,
+                body: msg,
+                errors: msg
+              }
+            })
+          );
+        } catch {}
         const hint =
           msg.includes("function signature mismatch")
             ? [
@@ -595,6 +554,121 @@ async function create(): Promise<PlaygroundApi> {
         });
       }
     });
+  }
+
+  // Service worker register (manual; no workbox-window).
+  if ("serviceWorker" in navigator) {
+    const swUrl = import.meta.env.DEV ? "/sw-dev.js" : "/sw.js";
+    try {
+      const sendPing = async () => {
+        try {
+          if (!("serviceWorker" in navigator)) return;
+          const ctrl = navigator.serviceWorker.controller;
+          if (ctrl) {
+            ctrl.postMessage({ type: "playground/ping" });
+            return;
+          }
+          const reg = await navigator.serviceWorker.ready.catch(() => null);
+          const target = navigator.serviceWorker.controller ?? reg?.active;
+          target?.postMessage({ type: "playground/ping" });
+        } catch {
+          // ignore
+        }
+      };
+
+      // Set up controllerchange listener BEFORE register so early claims on first load are never missed
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        connectedScope = null;
+        connectedControllerScriptUrl = null;
+        sendPing();
+        connectToServiceWorker({ force: true }).catch(() => {});
+        try {
+          const scriptURL = navigator.serviceWorker.controller?.scriptURL ?? "";
+          window.dispatchEvent(
+            new CustomEvent("lp:sw-active", {
+              detail: { scriptURL: scriptURL || "active" }
+            })
+          );
+        } catch {
+          // ignore
+        }
+      });
+
+      // Dev safety: unregister any old SWs controlling "/" before registering ours.
+      if (import.meta.env.DEV) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(
+          regs.map(async (r) => {
+            const scope = r.scope ?? "";
+            const script =
+              (r.active as any)?.scriptURL ??
+              (r.installing as any)?.scriptURL ??
+              (r.waiting as any)?.scriptURL ??
+              "";
+            if (scope === `${location.origin}/` && !String(script).endsWith("/sw-dev.js")) {
+              await r.unregister();
+            }
+          })
+        );
+      }
+
+      const register = async () => {
+        const reg = await navigator.serviceWorker.register(swUrl, { type: "module", scope: "/" });
+        // Best effort update.
+        reg.update().catch(() => {});
+        return reg;
+      };
+
+      try {
+        await register();
+      } catch (e) {
+        if (import.meta.env.DEV) {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(
+            regs.map(async (r) => {
+              // Unregister anything controlling "/" that's not our dev SW.
+              const scope = r.scope ?? "";
+              const script = (r.active as any)?.scriptURL ?? (r.installing as any)?.scriptURL ?? (r.waiting as any)?.scriptURL ?? "";
+              if (scope === `${location.origin}/` && !script.endsWith("/sw-dev.js")) {
+                await r.unregister();
+              }
+            })
+          );
+          await register();
+        } else {
+          throw e;
+        }
+      }
+
+      // Smooth initial controller handoff without browser reload:
+      // If controller is not yet active, await controllerchange or readiness
+      if (!navigator.serviceWorker.controller) {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            const onCtrl = () => {
+              navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+              resolve();
+            };
+            navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+          }),
+          navigator.serviceWorker.ready.then(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500))
+        ]);
+      }
+
+      sendPing();
+      connectToServiceWorker({ force: true }).catch(() => {});
+
+      // SW can be terminated/restarted by the browser. Keep the scope connection warm so
+      // preview requests don't intermittently 503 with "runtime not connected".
+      if (reconnectTimerId === null) {
+        reconnectTimerId = window.setInterval(() => {
+          connectToServiceWorker().catch(() => {});
+        }, 4_000);
+      }
+    } catch {
+      // Preview won't work without a SW, but file operations should.
+    }
   }
 
   return api as unknown as PlaygroundApi;

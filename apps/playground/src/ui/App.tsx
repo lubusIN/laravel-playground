@@ -51,11 +51,29 @@ import {
   STORAGE_KEY_ACTIVE_PROJECT_ID,
   DEFAULT_PROJECT_ENVIRONMENT,
   syncProjectEnvironment,
+  generateGitHubProjectId,
+  findMatchingSavedGitHubProject,
   type ProjectRecord,
   type ProjectEnvironment,
   type ProjectId,
   type SnapshotId
 } from "./projects/projectService";
+import {
+  parseGitHubLauncherUrl,
+  resolveGitHubRepoAndCommit,
+  downloadGitHubArchive,
+  parseLaravelPlaygroundConfig,
+  validateLaravelProjectCompatibility,
+  validateSavedProjectSnapshot,
+  type GitHubLauncherParams,
+  type GitHubRepoResolution,
+} from "../setup/githubLauncherService";
+import {
+  GitHubLauncherView,
+  type GitHubLauncherStage,
+} from "./components/GitHubLauncherView";
+import { ProjectSetupOrchestrator } from "../setup/projectSetupOrchestrator";
+import { analyzeZipArchive } from "../setup/projectAnalyzer";
 import {
   resolveTargetPhpVersion,
   satisfiesPhpVersion
@@ -158,14 +176,18 @@ export function App() {
   // Lightweight synchronous check on initial render
   const initialRecords = useMemo(() => loadProjectRecords(), []);
   const initialActiveId = useMemo(() => getActiveProjectId(), []);
+  const initialLauncherParams = useMemo(() => {
+    return typeof window !== "undefined" ? parseGitHubLauncherUrl(window.location.search) : null;
+  }, []);
   const initialTargetProject = useMemo(() => {
+    if (initialLauncherParams) return null;
     return (
       (initialActiveId ? initialRecords.find((p) => p.id === initialActiveId) : null) ||
       (initialRecords.length > 0
         ? [...initialRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0]
         : null)
     );
-  }, [initialRecords, initialActiveId]);
+  }, [initialRecords, initialActiveId, initialLauncherParams]);
   const initialWsState = useMemo(() => {
     return initialTargetProject ? getProjectWorkspaceState(initialTargetProject.id) : null;
   }, [initialTargetProject]);
@@ -307,9 +329,10 @@ export function App() {
   const isDeletingProjectRef = useRef(false);
 
   // Screen navigation & startup flow state
-  const [appScreen, setAppScreen] = useState<"welcome" | "initializing" | "workspace">(() =>
-    initialTargetProject ? "initializing" : "welcome"
-  );
+  const [appScreen, setAppScreen] = useState<"welcome" | "initializing" | "workspace" | "github-launcher">(() => {
+    if (initialLauncherParams) return "github-launcher";
+    return initialTargetProject ? "initializing" : "welcome";
+  });
   const [initActionType, setInitActionType] = useState<"new" | "continue" | "import" | "switch">("continue");
   const [initProjectName, setInitProjectName] = useState<string>(() =>
     initialTargetProject ? initialTargetProject.name : "Laravel"
@@ -321,6 +344,24 @@ export function App() {
   const [isCreatingProject, setIsCreatingProject] = useState(false);
   const isCreatingProjectRef = useRef(false);
   const [importInitialFile, setImportInitialFile] = useState<File | null>(null);
+
+  // GitHub Repository Launcher State
+  const [gitHubLauncherParams, setGitHubLauncherParams] = useState<GitHubLauncherParams | null>(initialLauncherParams);
+  const [gitHubLauncherResolution, setGitHubLauncherResolution] = useState<GitHubRepoResolution | null>(null);
+  const [gitHubLauncherStages, setGitHubLauncherStages] = useState<GitHubLauncherStage[]>(() => [
+    { id: "resolve", label: "Resolving repository...", status: "running" },
+    { id: "download", label: "Downloading repository...", status: "pending" },
+    { id: "composer_install", label: "Installing dependencies...", status: "pending" },
+    { id: "prepare_env", label: "Configuring environment...", status: "pending" },
+    { id: "database", label: "Preparing database...", status: "pending" },
+    { id: "assets", label: "Building assets...", status: "pending" },
+    { id: "preview", label: "Starting preview...", status: "pending" },
+  ]);
+  const [gitHubLauncherStepMsg, setGitHubLauncherStepMsg] = useState<string>("Resolving repository information...");
+  const [gitHubLauncherProgress, setGitHubLauncherProgress] = useState<number | null>(null);
+  const [gitHubLauncherError, setGitHubLauncherError] = useState<string | null>(null);
+  const [gitHubLauncherLogs, setGitHubLauncherLogs] = useState<string[]>([]);
+  const [isReturningVisit, setIsReturningVisit] = useState<boolean>(false);
 
   // Local folder sync state
   const [syncState, setSyncState] = useState<SyncListenerState>(() => localFolderSync.getState());
@@ -341,10 +382,15 @@ export function App() {
 
   const startupAutoRestoreRef = useRef(false);
 
-  // Auto-restore project on browser refresh
+  // Auto-restore project on browser refresh or launch GitHub repository
   useEffect(() => {
     if (startupAutoRestoreRef.current) return;
     startupAutoRestoreRef.current = true;
+
+    if (initialLauncherParams) {
+      launchGitHubProject(initialLauncherParams);
+      return;
+    }
 
     // Warm up the Playground API in the background so SW and worker initialize early
     getPlaygroundApi().catch((err) => {
@@ -367,7 +413,7 @@ export function App() {
     } else {
       setAppScreen("welcome");
     }
-  }, []);
+  }, [initialLauncherParams]);
 
   // Persist workspace state (open files, active file, preview path) when active project or workspace changes
   useEffect(() => {
@@ -788,7 +834,12 @@ export function App() {
         /stack trace/i.test(text) ||
         /whoops/i.test(text) ||
         /illuminate\\|symfony\\component\\errorhandler/i.test(text) ||
-        /exception/i.test(text);
+        /exception/i.test(text) ||
+        /internal server error/i.test(text) ||
+        /500\s*\|\s*server error/i.test(text) ||
+        /500\s*server error/i.test(text) ||
+        /sqlstate\[/i.test(text) ||
+        /no such table/i.test(text);
 
       if (!looksLikeError) {
         setPreviewError(null);
@@ -809,6 +860,8 @@ export function App() {
       setApi(() => a);
       (window as any).__lpApi = a;
       (window as any).__lpNodeRuntime = nodeRuntime;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
       const p = await a.getPreviewUrl();
       setPreviewBase(p);
       setPreviewUrl(p);
@@ -868,6 +921,7 @@ export function App() {
         setApi(() => a);
         (window as any).__lpApi = a;
         (window as any).__lpNodeRuntime = nodeRuntime;
+        (window as any).__lpProjectSyncService = ProjectSyncService;
       } catch (e) {
         setInitError(e instanceof Error ? e.message : String(e));
       }
@@ -881,6 +935,8 @@ export function App() {
       setApi(() => a);
       (window as any).__lpApi = a;
       (window as any).__lpNodeRuntime = nodeRuntime;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
 
       const p = await a.getPreviewUrl();
       setPreviewBase(p);
@@ -2202,9 +2258,117 @@ export function App() {
     }
   }
 
-  async function handleImportComplete(importedFileName?: string) {
+  const importPreppedProjectRef = useRef<{
+    projectId: string;
+    snapshotName: string;
+    previousProjectId: string | null;
+  } | null>(null);
+  const importCompletedRef = useRef(false);
+
+  async function handlePrepareImport(): Promise<{ projectId: string; snapshotName: string } | null> {
+    if (!api) return null;
+    try {
+      // 1. Cancel pending autosave and flush in-flight operations
+      cancelPendingAutoSave();
+      revisionTrackerRef.current.bumpWorkspaceEpoch();
+      await revisionTrackerRef.current.awaitInFlightSaves();
+
+      // 2. Detach local folder sync if active to prevent overwriting host files
+      if (localFolderSync) {
+        try {
+          localFolderSync.detach();
+        } catch {}
+      }
+
+      // 3. Checkpoint active project if exists
+      const previousProjectId = activeProjectId || null;
+      const allRecords = loadProjectRecords();
+      const currentRecord = allRecords.find((p) => p.id === previousProjectId);
+      if (currentRecord) {
+        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
+        try {
+          await api.saveSnapshot(snapName, { includeVendor: false });
+          if (api.saveProjectDependencies) {
+            await api.saveProjectDependencies(currentRecord.id);
+          }
+        } catch (err) {
+          console.warn("Checkpoint before import warning:", err);
+        }
+      }
+
+      // 4. Suspend background persistence during transition
+      if (api.beginProjectTransition) {
+        await api.beginProjectTransition();
+      }
+
+      // 5. Generate new isolated project identity
+      const newId = generateProjectId();
+      const snapshotName = generateProjectSnapshotName(newId);
+      const nextSession = crypto.randomUUID();
+      activeSessionIdRef.current = nextSession;
+
+      // 6. Switch worker project context to new project
+      if (api.setCurrentProject) {
+        await api.setCurrentProject(newId, snapshotName, nextSession);
+      }
+
+      importPreppedProjectRef.current = {
+        projectId: newId,
+        snapshotName,
+        previousProjectId
+      };
+      importCompletedRef.current = false;
+
+      return { projectId: newId, snapshotName };
+    } catch (err) {
+      console.error("handlePrepareImport failed:", err);
+      return null;
+    }
+  }
+
+  async function handleImportModalClose() {
+    setImportOpen(false);
+    setImportInitialFile(null);
+    if (importCompletedRef.current) {
+      importCompletedRef.current = false;
+      const preppedId = importPreppedProjectRef.current?.projectId;
+      importPreppedProjectRef.current = null;
+      setAppScreen("workspace");
+      schedulePreviewReload();
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      if (api) {
+        await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true }).catch(() => {});
+        refreshChanges().catch(() => {});
+      }
+      fileChangeNotifier.notify({
+        projectId: preppedId || activeProjectIdRef.current || "default",
+        path: "/workspace",
+        operation: "update",
+        source: "import",
+        timestamp: Date.now()
+      });
+    } else {
+      // Import was cancelled or aborted before completion
+      const prepped = importPreppedProjectRef.current;
+      importPreppedProjectRef.current = null;
+      if (prepped && prepped.previousProjectId && api) {
+        // If there was a previous active project and we were in workspace, restore it
+        if (appScreen === "workspace") {
+          handleSwitchProject(prepped.previousProjectId).catch(() => {});
+        }
+      }
+      if (api?.endProjectTransition) {
+        await api.endProjectTransition().catch(() => {});
+      }
+    }
+  }
+
+  async function handleImportComplete(importedFileName?: string, preallocatedProjectId?: string) {
     if (!api) return;
     try {
+      importCompletedRef.current = true;
       const records = loadProjectRecords();
       let discoveredName = importedFileName ? importedFileName.replace(/\.zip$/i, "") : "";
       try {
@@ -2235,8 +2399,13 @@ export function App() {
       }
 
       const finalName = discoveredName || "Imported Project";
-      const newId = `project-${Date.now()}`;
-      const snapName = `proj-snap-${newId}`;
+      const newId = preallocatedProjectId || importPreppedProjectRef.current?.projectId || generateProjectId();
+      const snapName = importPreppedProjectRef.current?.snapshotName || generateProjectSnapshotName(newId);
+
+      // Ensure worker context matches
+      if (api.setCurrentProject) {
+        await api.setCurrentProject(newId, snapName, activeSessionIdRef.current);
+      }
 
       try {
         await api.saveSnapshot(snapName);
@@ -2326,15 +2495,304 @@ export function App() {
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
-      schedulePreviewReload();
-      setImportOpen(false);
-      setImportInitialFile(null);
-      setAppScreen("workspace");
+      if (api.endProjectTransition) {
+        await api.endProjectTransition().catch(() => {});
+      }
       detectAndSyncProjectEnvironment(newId).catch(() => {});
-      await loadFile(api, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
-      refreshChanges().catch(() => {});
     } catch (err) {
       console.warn("handleImportComplete error:", err);
+    }
+  }
+
+  async function launchGitHubProject(params: GitHubLauncherParams) {
+    setGitHubLauncherParams(params);
+    setGitHubLauncherError(null);
+    setGitHubLauncherLogs([]);
+    setGitHubLauncherStepMsg("Resolving repository information...");
+    setAppScreen("github-launcher");
+
+    const initialStages: GitHubLauncherStage[] = [
+      { id: "resolve", label: "Resolving repository...", status: "running" },
+      { id: "download", label: "Downloading repository...", status: "pending" },
+      { id: "composer_install", label: "Installing dependencies...", status: "pending" },
+      { id: "prepare_env", label: "Configuring environment...", status: "pending" },
+      { id: "database", label: "Preparing database...", status: "pending" },
+      { id: "assets", label: "Building assets...", status: "pending" },
+      { id: "preview", label: "Starting preview...", status: "pending" },
+    ];
+    setGitHubLauncherStages(initialStages);
+
+    function updateStage(id: string, status: "pending" | "running" | "completed" | "failed", detail?: string) {
+      setGitHubLauncherStages((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, status, detail: detail ?? s.detail } : s))
+      );
+    }
+
+    function appendLauncherLog(msg: string) {
+      setGitHubLauncherLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+    }
+
+    try {
+      appendLauncherLog(`Target repository: ${params.owner}/${params.repo}${params.ref ? ` (ref: ${params.ref})` : ""}`);
+
+      // 1. Warm up Playground API
+      setGitHubLauncherStepMsg("Initializing runtime environment...");
+      const activeApi = await getPlaygroundApi();
+      setApi(() => activeApi);
+      (window as any).__lpApi = activeApi;
+      (window as any).__lpNodeRuntime = nodeRuntime;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
+
+      // 2. Resolve Repository and Commit SHA from GitHub
+      setGitHubLauncherStepMsg("Resolving repository information...");
+      const composerProxyBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_COMPOSER_PROXY_URL)
+        ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
+        : "/__composer_proxy__";
+
+      const resolution = await resolveGitHubRepoAndCommit(params.owner, params.repo, params.ref, composerProxyBase);
+      setGitHubLauncherResolution(resolution);
+      updateStage("resolve", "completed", resolution.commitSha.slice(0, 7));
+      appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
+
+      // 3. RETURNING VISIT CHECK:
+      // Check if a compatible saved workspace already exists
+      const existingRecords = loadProjectRecords();
+      const savedProject = findMatchingSavedGitHubProject(
+        existingRecords,
+        params.owner,
+        params.repo,
+        resolution.commitSha,
+        resolution.ref
+      );
+
+      if (savedProject && savedProject.snapshotName) {
+        const hasValidSnap = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
+        if (hasValidSnap) {
+          appendLauncherLog(`Found valid saved workspace for ${params.owner}/${params.repo} (${savedProject.snapshotName}). Restoring...`);
+          setIsReturningVisit(true);
+
+          updateStage("download", "completed", "Cached");
+          updateStage("composer_install", "completed", "Restored");
+          updateStage("prepare_env", "completed", "Restored");
+          updateStage("database", "completed", "Restored");
+          updateStage("assets", "completed", "Restored");
+          updateStage("preview", "running");
+
+          // Switch project in worker context
+          const nextSession = crypto.randomUUID();
+          activeSessionIdRef.current = nextSession;
+          if (activeApi.setCurrentProject) {
+            await activeApi.setCurrentProject(savedProject.id, savedProject.snapshotName, nextSession);
+          }
+          await activeApi.loadSnapshot(savedProject.snapshotName);
+
+          const targetPhp = savedProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
+          if (targetPhp && activeApi.setPhpVersion) {
+            await activeApi.setPhpVersion(targetPhp);
+          }
+
+          setActiveProjectId(savedProject.id);
+          setActiveProjectIdState(savedProject.id);
+          setProjectName(savedProject.name);
+
+          const effectivePath = params.path || savedProject.gitHubRepo?.targetPath || "/";
+          setPreviewPath(effectivePath);
+          setOpenFiles(["/workspace/routes/web.php"]);
+          setSelectedPath("/workspace/routes/web.php");
+
+          saveProjectWorkspaceState(savedProject.id, {
+            openFiles: ["/workspace/routes/web.php"],
+            activeFile: "/workspace/routes/web.php",
+            previewPath: effectivePath,
+          });
+
+          updateStage("preview", "completed");
+          setAppScreen("workspace");
+          schedulePreviewReload();
+          appendLauncherLog(`Returning visit restored successfully. Opening preview at ${effectivePath}`);
+          return;
+        }
+      }
+
+      // 4. FIRST VISIT: Download repository archive
+      updateStage("download", "running");
+      setGitHubLauncherStepMsg("Downloading repository archive...");
+      appendLauncherLog(`Downloading archive from GitHub for ${params.owner}/${params.repo} @ ${resolution.commitSha}...`);
+
+      const zipBuffer = await downloadGitHubArchive(
+        params.owner,
+        params.repo,
+        resolution.commitSha || resolution.ref,
+        composerProxyBase,
+        (bytes) => {
+          setGitHubLauncherStepMsg(`Downloading repository... (${(bytes / (1024 * 1024)).toFixed(2)} MB)`);
+        }
+      );
+      updateStage("download", "completed", `${(zipBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB`);
+      appendLauncherLog(`Downloaded ${(zipBuffer.byteLength / 1024).toFixed(1)} KB archive successfully.`);
+
+      // 5. Inspect .laravel-playground.json and analyze archive
+      const config = parseLaravelPlaygroundConfig(zipBuffer);
+      if (config) {
+        appendLauncherLog(`Found .laravel-playground.json (PHP: ${config.php || "auto"}, EntryRoute: ${config.entryRoute || "/"})`);
+      }
+
+      const analysis = await analyzeZipArchive(zipBuffer, { runtimePhpVersion: config?.php });
+      if (config?.php) {
+        analysis.targetPhpVersion = config.php;
+      }
+      const compat = validateLaravelProjectCompatibility(analysis, config);
+      if (!compat.compatible) {
+        throw new Error(compat.error || "Repository is not compatible with Laravel Playground.");
+      }
+      appendLauncherLog(`Project analysis complete: Laravel detected, PHP target: ${analysis.targetPhpVersion || "8.3"}`);
+
+      // 6. Prepare clean project identity & workspace transition
+      const newProjectId = generateGitHubProjectId(params.owner, params.repo, resolution.ref, resolution.commitSha);
+      const snapshotName = generateProjectSnapshotName(newProjectId);
+      const nextSession = crypto.randomUUID();
+      activeSessionIdRef.current = nextSession;
+
+      // Checkpoint previous project and transition worker
+      cancelPendingAutoSave();
+      localFolderSync.detach();
+      if (activeApi.beginProjectTransition) {
+        await activeApi.beginProjectTransition();
+      }
+      if (activeApi.setCurrentProject) {
+        await activeApi.setCurrentProject(newProjectId, snapshotName, nextSession);
+      }
+
+      // 7. Execute ProjectSetupOrchestrator
+      const targetPhp = config?.php || analysis.targetPhpVersion || analysis.phpCompatibility?.recommendedRuntime || "8.3";
+
+      const orch = new ProjectSetupOrchestrator({
+        api: activeApi,
+        nodeRuntime,
+        analysis,
+        fileBuffer: zipBuffer,
+        importMode: "replace",
+        persistVendor: true,
+        useSqliteForRemote: true,
+        runSeeders: config?.database?.seed ?? (analysis.availableSeeders && analysis.availableSeeders.length > 0 ? true : false),
+        selectedSeeder: config?.database?.seeder || analysis.availableSeeders?.[0] || "DatabaseSeeder",
+        onStepChange: (_updatedSteps, activeStep) => {
+          if (activeStep) {
+            setGitHubLauncherStepMsg(activeStep.label);
+            if (activeStep.id === "composer_install") {
+              updateStage("composer_install", "running");
+            } else if (activeStep.id === "prepare_env") {
+              updateStage("composer_install", "completed");
+              updateStage("prepare_env", "running");
+            } else if (activeStep.id === "database_setup" || activeStep.id === "database_migrate" || activeStep.id === "database_seed") {
+              updateStage("prepare_env", "completed");
+              updateStage("database", "running");
+            } else if (activeStep.id === "npm_install" || activeStep.id === "frontend_build" || activeStep.id === "filament_assets") {
+              updateStage("database", "completed");
+              updateStage("assets", "running");
+            } else if (activeStep.id === "prepare_preview") {
+              updateStage("assets", "completed");
+              updateStage("preview", "running");
+            }
+          }
+        },
+        onLogChunk: (_stepId, chunk) => {
+          const lines = chunk.split("\n").map((l) => l.trim()).filter(Boolean);
+          for (const line of lines) {
+            appendLauncherLog(line);
+          }
+        }
+      });
+
+      const res = await orch.runAll();
+      if (!res.success) {
+        throw new Error(res.error || "Setup failed during execution.");
+      }
+
+      // 8. Apply custom env from .laravel-playground.json if present
+      if (config?.env && Object.keys(config.env).length > 0) {
+        try {
+          let envContent = await activeApi.readText("/workspace/.env").catch(() => "");
+          for (const [k, v] of Object.entries(config.env)) {
+            const regex = new RegExp(`^${k}=.*$`, "m");
+            if (regex.test(envContent)) {
+              envContent = envContent.replace(regex, `${k}=${v}`);
+            } else {
+              envContent += `\n${k}=${v}`;
+            }
+          }
+          await activeApi.writeText("/workspace/.env", envContent);
+          appendLauncherLog("Applied custom environment variables from .laravel-playground.json");
+        } catch (envErr) {
+          console.warn("Failed to apply custom config env:", envErr);
+        }
+      }
+
+      // 9. Checkpoint fresh snapshot and project dependencies
+      updateStage("preview", "running");
+      setGitHubLauncherStepMsg("Saving workspace snapshot...");
+      await activeApi.saveSnapshot(snapshotName, { includeVendor: true }).catch(() => {});
+      if (activeApi.saveProjectDependencies) {
+        await activeApi.saveProjectDependencies(newProjectId).catch(() => {});
+      }
+
+      // 10. Register project record & workspace state
+      const effectivePath = params.path || config?.entryRoute || config?.defaultPath || "/";
+      const newRecord: ProjectRecord = {
+        id: newProjectId,
+        name: `${params.owner}/${params.repo}`,
+        snapshotName,
+        lastOpenedAt: Date.now(),
+        createdAt: Date.now(),
+        projectType: "github",
+        environment: {
+          laravelVersion: "12.x",
+          phpVersion: targetPhp,
+          database: "sqlite"
+        },
+        gitHubRepo: {
+          owner: params.owner,
+          repo: params.repo,
+          ref: resolution.ref,
+          commitSha: resolution.commitSha,
+          targetPath: effectivePath
+        }
+      };
+
+      const currentStored = loadProjectRecords();
+      const updatedRecords = [newRecord, ...currentStored.filter((r) => r.id !== newProjectId)];
+      saveProjectRecords(updatedRecords);
+      setProjectRecords(updatedRecords);
+      setActiveProjectId(newProjectId);
+      setActiveProjectIdState(newProjectId);
+      setProjectName(newRecord.name);
+
+      saveProjectWorkspaceState(newProjectId, {
+        openFiles: ["/workspace/routes/web.php"],
+        activeFile: "/workspace/routes/web.php",
+        previewPath: effectivePath
+      });
+
+      updateStage("preview", "completed");
+      appendLauncherLog(`Setup completed successfully! Opening preview at ${effectivePath}`);
+
+      // 11. Transition to Workspace Screen
+      setPreviewPath(effectivePath);
+      setOpenFiles(["/workspace/routes/web.php"]);
+      setSelectedPath("/workspace/routes/web.php");
+      if (activeApi.endProjectTransition) {
+        await activeApi.endProjectTransition().catch(() => {});
+      }
+      setAppScreen("workspace");
+      schedulePreviewReload();
+    } catch (err: any) {
+      console.error("[GitHubLauncher] Setup failed:", err);
+      const errMsg = err?.message || String(err);
+      setGitHubLauncherError(errMsg);
+      setGitHubLauncherStages((prev) =>
+        prev.map((s) => (s.status === "running" ? { ...s, status: "failed" } : s))
+      );
+      appendLauncherLog(`[error] Setup aborted: ${errMsg}`);
     }
   }
 
@@ -2343,6 +2801,10 @@ export function App() {
     setImportError(null);
     setImportBusy(true);
     try {
+      let prepResult: { projectId: string; snapshotName: string } | null = null;
+      if (options.mode === "replace") {
+        prepResult = await handlePrepareImport();
+      }
       cancelPendingAutoSave();
       revisionTrackerRef.current.bumpWorkspaceEpoch();
       await revisionTrackerRef.current.awaitInFlightSaves();
@@ -2351,7 +2813,8 @@ export function App() {
       await api.importZip(buffer, { mode: options.mode, persistVendor: options.persistVendor });
 
       if (options.mode === "replace") {
-        await handleImportComplete(file.name);
+        await handleImportComplete(file.name, prepResult?.projectId);
+        await handleImportModalClose();
       } else {
         await refreshProjectName(api);
         const newStatus = await api.getStatus();
@@ -3634,6 +4097,7 @@ export function App() {
       setApi(() => a);
       (window as any).__lpApi = a;
       (window as any).__lpNodeRuntime = nodeRuntime;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
 
       const p = await a.getPreviewUrl();
       setPreviewBase(p);
@@ -4064,10 +4528,26 @@ export function App() {
   useEffect(() => {
     const onActive = (e: Event) => {
       const detail = (e as CustomEvent).detail as any;
-      if (detail && typeof detail.scriptURL === "string") setSwPingUrl(detail.scriptURL);
+      if (detail && typeof detail.scriptURL === "string") {
+        setSwPingUrl(detail.scriptURL || "active");
+      }
+    };
+    const onController = () => {
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+        const url = String((navigator.serviceWorker.controller as any).scriptURL ?? "");
+        setSwPingUrl(url || "active");
+      }
     };
     window.addEventListener("lp:sw-active", onActive as any);
-    return () => window.removeEventListener("lp:sw-active", onActive as any);
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("controllerchange", onController);
+    }
+    return () => {
+      window.removeEventListener("lp:sw-active", onActive as any);
+      if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("controllerchange", onController);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -4735,6 +5215,55 @@ export function App() {
     syncPreviewOutboundAllowlist(remoteToolingConfig);
   }, [remoteToolingConfig, swControlled]);
 
+  // Immediate preview error listener from Service Worker / PHP request bridge:
+  // Shows PreviewErrorCard instantly upon HTTP 500 response without waiting for iframe DOM rendering.
+  useEffect(() => {
+    const handlePreviewError = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail) return;
+      const text = (detail.body || detail.errors || `Internal Server Error (HTTP ${detail.status})`).trim();
+      setPreviewError(text);
+    };
+
+    const handlePreviewSuccess = () => {
+      setPreviewError(null);
+    };
+
+    window.addEventListener("lp:preview-error", handlePreviewError);
+    window.addEventListener("lp:preview-success", handlePreviewSuccess);
+    return () => {
+      window.removeEventListener("lp:preview-error", handlePreviewError);
+      window.removeEventListener("lp:preview-success", handlePreviewSuccess);
+    };
+  }, []);
+
+  if (appScreen === "github-launcher" && gitHubLauncherParams) {
+    return (
+      <GitHubLauncherView
+        owner={gitHubLauncherParams.owner}
+        repo={gitHubLauncherParams.repo}
+        refName={gitHubLauncherParams.ref || gitHubLauncherResolution?.defaultBranch}
+        commitSha={gitHubLauncherResolution?.commitSha}
+        targetPath={gitHubLauncherParams.path || (gitHubLauncherResolution ? "/" : undefined)}
+        isReturningVisit={isReturningVisit}
+        stages={gitHubLauncherStages}
+        currentStepMessage={gitHubLauncherStepMsg}
+        progressPct={gitHubLauncherProgress}
+        error={gitHubLauncherError}
+        logs={gitHubLauncherLogs}
+        onRetry={() => {
+          if (gitHubLauncherParams) {
+            launchGitHubProject(gitHubLauncherParams);
+          }
+        }}
+        onBackToPlayground={() => {
+          setAppScreen("welcome");
+          setGitHubLauncherError(null);
+        }}
+      />
+    );
+  }
+
   if (appScreen === "welcome") {
     return (
       <>
@@ -4787,13 +5316,13 @@ export function App() {
           nodeRuntime={nodeRuntime}
           onClose={() => {
             if (importBusy) return;
-            setImportOpen(false);
-            setImportInitialFile(null);
+            handleImportModalClose();
           }}
+          onPrepareImport={handlePrepareImport}
           onImport={(file, options) => importZip(file, options).catch(() => {})}
           onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-          onSetupComplete={() => {
-            handleImportComplete(importInitialFile?.name).catch(() => {});
+          onSetupComplete={(file, projectId) => {
+            handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
           }}
         />
 
@@ -5318,7 +5847,7 @@ export function App() {
                       key={iframeKey}
                       ref={iframeRef}
                       className="h-full w-full bg-white border-0"
-                      src={swControlled && toPreviewHref(previewPath) ? toPreviewHref(previewPath)! : (previewUrl ?? "about:blank")}
+                      src={swControlled && toPreviewHref(previewPath) ? toPreviewHref(previewPath)! : "about:blank"}
                       title="preview"
                       onLoad={() => {
                         try {
@@ -5844,13 +6373,13 @@ export function App() {
     nodeRuntime={nodeRuntime}
     onClose={() => {
       if (importBusy) return;
-      setImportOpen(false);
-      setImportInitialFile(null);
+      handleImportModalClose();
     }}
+    onPrepareImport={handlePrepareImport}
     onImport={(file, options) => importZip(file, options).catch(() => {})}
     onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-    onSetupComplete={() => {
-      handleImportComplete(importInitialFile?.name).catch(() => {});
+    onSetupComplete={(file, projectId) => {
+      handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
     }}
   />
 </>

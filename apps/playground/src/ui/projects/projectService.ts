@@ -44,9 +44,56 @@ export type ProjectRecord = {
   lastOpenedAt: number;
   createdAt: number;
   environment?: ProjectEnvironment;
-  projectType?: "standard" | "local-folder";
+  projectType?: "standard" | "local-folder" | "github";
   localFolderName?: string;
+  gitHubRepo?: {
+    owner: string;
+    repo: string;
+    ref?: string;
+    commitSha?: string;
+    targetPath?: string;
+  };
 };
+
+export function generateGitHubProjectId(owner: string, repo: string, ref: string, commitSha?: string): ProjectId {
+  const cleanOwner = owner.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const cleanRepo = repo.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const versionSource = commitSha && commitSha.trim() ? commitSha.trim() : ref.trim();
+  const version = versionSource.slice(0, 10).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  return `gh-${cleanOwner}-${cleanRepo}-${version}` as ProjectId;
+}
+
+export function findMatchingSavedGitHubProject(
+  records: ProjectRecord[],
+  owner: string,
+  repo: string,
+  commitSha?: string,
+  ref?: string
+): ProjectRecord | null {
+  const normOwner = owner.trim().toLowerCase();
+  const normRepo = repo.trim().toLowerCase();
+
+  for (const record of records) {
+    if (record.gitHubRepo) {
+      const rOwner = record.gitHubRepo.owner.toLowerCase();
+      const rRepo = record.gitHubRepo.repo.toLowerCase();
+      if (rOwner === normOwner && rRepo === normRepo) {
+        if (commitSha) {
+          if (record.gitHubRepo.commitSha === commitSha) {
+            return record;
+          }
+        } else if (ref) {
+          if (record.gitHubRepo.ref === ref) {
+            return record;
+          }
+        } else {
+          return record;
+        }
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Synchronizes project environment metadata without modifying underlying files.

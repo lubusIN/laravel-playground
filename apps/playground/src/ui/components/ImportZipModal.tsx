@@ -5,6 +5,8 @@ import { analyzeZipArchive, getStepDisplayLabel } from "../../setup/projectAnaly
 import { ProjectSetupOrchestrator } from "../../setup/projectSetupOrchestrator";
 import { getPersistedSetupState } from "../../setup/setupPersistence";
 import type { ProjectAnalysis, SetupStep, SetupStepStatus } from "../../setup/types";
+import { diagnoseComposerError } from "../composer/composer-output-parser";
+import { generateProjectId, generateProjectSnapshotName } from "../projects/projectService";
 import { ModalTitle } from "./ModalTitle";
 
 export type ModalStage = "select" | "analyzing" | "ready" | "running" | "completed" | "failed";
@@ -22,7 +24,8 @@ export interface ImportZipModalProps {
   onClose: () => void;
   onImport?: (file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) => void;
   onImportOnly?: (file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) => void;
-  onSetupComplete?: () => void;
+  onPrepareImport?: (file: File) => Promise<{ projectId: string; snapshotName?: string } | null>;
+  onSetupComplete?: (file?: File, projectId?: string) => void;
 }
 
 export function ImportZipModal({
@@ -38,6 +41,7 @@ export function ImportZipModal({
   onClose,
   onImport,
   onImportOnly,
+  onPrepareImport,
   onSetupComplete,
 }: ImportZipModalProps) {
   const [stage, setStage] = useState<ModalStage>(initialStage ?? "select");
@@ -70,6 +74,7 @@ export function ImportZipModal({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const logTerminalRef = useRef<HTMLDivElement | null>(null);
   const prevOpenRef = useRef(false);
+  const importedProjectIdRef = useRef<string | null>(null);
 
   // Reset state only when transitioning from closed to open
   useEffect(() => {
@@ -96,6 +101,7 @@ export function ImportZipModal({
       setShowSeederList(false);
       setConfirmReseed(false);
       setManualSeedSuccess(false);
+      importedProjectIdRef.current = null;
       if (initialFile) {
         handleFileChange(initialFile);
       } else if (!initialStage) {
@@ -165,6 +171,11 @@ export function ImportZipModal({
 
   // Perform "Import & Set Up"
   const handleImportAndSetUp = async () => {
+    if (!file) {
+      inputRef.current?.click();
+      return;
+    }
+
     let activeApi = api;
     if (!activeApi) {
       try {
@@ -176,16 +187,69 @@ export function ImportZipModal({
         return;
       }
     }
+    if (!activeApi) {
+      setError("Playground runtime is not available.");
+      return;
+    }
 
     let buf = fileBuffer;
     if (!buf && file) {
-      buf = await file.arrayBuffer();
-      setFileBuffer(buf);
+      try {
+        buf = await file.arrayBuffer();
+        setFileBuffer(buf);
+      } catch (err: any) {
+        console.error("[ImportZipModal] Failed to read file buffer:", err);
+        setError(`Failed to read ZIP file: ${err?.message || String(err)}`);
+        return;
+      }
     }
 
-    if (!file || !buf || !analysis || !activeApi) {
+    let currentAnalysis = analysis;
+    if (!currentAnalysis && buf) {
+      try {
+        setStage("analyzing");
+        currentAnalysis = await analyzeZipArchive(buf);
+        setAnalysis(currentAnalysis);
+      } catch (err: any) {
+        console.error("[ImportZipModal] Archive analysis failed:", err);
+        setError(`Failed to inspect ZIP archive: ${err?.message || String(err)}`);
+        setStage("select");
+        return;
+      }
+    }
+
+    if (!currentAnalysis || !buf) {
+      setError("Please select a valid Laravel project ZIP archive.");
+      setStage("select");
       return;
     }
+
+    let importedProjectId: string | undefined;
+    if (onPrepareImport) {
+      try {
+        const prep = await onPrepareImport(file);
+        if (prep) {
+          importedProjectId = prep.projectId;
+        }
+      } catch (prepErr: any) {
+        console.error("[ImportZipModal] onPrepareImport failed:", prepErr);
+        setError(`Failed to initialize import workspace: ${prepErr?.message || String(prepErr)}`);
+        setStage("failed");
+        return;
+      }
+    } else if (activeApi.setCurrentProject) {
+      try {
+        const newId = generateProjectId();
+        const snap = generateProjectSnapshotName(newId);
+        const sess = crypto.randomUUID();
+        await activeApi.setCurrentProject(newId, snap, sess);
+        importedProjectId = newId;
+      } catch (err) {
+        console.warn("[ImportZipModal] setCurrentProject fallback failed:", err);
+      }
+    }
+
+    importedProjectIdRef.current = importedProjectId || null;
 
     setError(null);
     setStage("running");
@@ -195,7 +259,7 @@ export function ImportZipModal({
     const orch = new ProjectSetupOrchestrator({
       api: activeApi,
       nodeRuntime,
-      analysis,
+      analysis: currentAnalysis,
       fileBuffer: buf ?? undefined,
       importMode: mode,
       persistVendor,
@@ -213,13 +277,19 @@ export function ImportZipModal({
     setOrchestrator(orch);
     setSteps(orch.getSteps());
 
-    const result = await orch.runAll();
-    if (result.success) {
-      setStage("completed");
-      onSetupComplete?.();
-    } else {
+    try {
+      const result = await orch.runAll();
+      if (result.success) {
+        setStage("completed");
+        onSetupComplete?.(file, importedProjectId);
+      } else {
+        setStage("failed");
+        setError(result.error || "Setup failed");
+      }
+    } catch (err: any) {
+      console.error("[ImportZipModal] Orchestrator exception:", err);
       setStage("failed");
-      setError(result.error || "Setup failed");
+      setError(err?.message || "Setup failed with an unexpected error");
     }
   };
 
@@ -235,7 +305,7 @@ export function ImportZipModal({
     const result = await orchestrator.retryStep(failedStep.id);
     if (result.success) {
       setStage("completed");
-      onSetupComplete?.();
+      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Step retry failed");
@@ -258,7 +328,7 @@ export function ImportZipModal({
     const result = await orchestrator.retryStep("database_seed");
     if (result.success) {
       setStage("completed");
-      onSetupComplete?.();
+      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Seeder retry failed");
@@ -274,7 +344,7 @@ export function ImportZipModal({
     const result = await orchestrator.skipStep(stepId);
     if (result.success) {
       setStage("completed");
-      onSetupComplete?.();
+      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Step skipped, but subsequent step failed");
@@ -337,6 +407,14 @@ export function ImportZipModal({
   const failedStep = steps.find((s) => s.status === "failed");
   const isMigrationFailure = failedStep?.id === "database_migrate";
   const isSeederFailure = failedStep?.id === "database_seed";
+  const isComposerFailure = failedStep?.id === "composer_install";
+
+  const composerDiagnosis = useMemo(() => {
+    if (!isComposerFailure && failedStep?.id !== "composer_install") return null;
+    const rawError = failedStep?.error || error;
+    if (!rawError) return null;
+    return diagnoseComposerError(rawError, "");
+  }, [isComposerFailure, failedStep?.id, failedStep?.error, error]);
 
   const detectedDbLabel = useMemo(() => {
     if (!analysis) return "SQLite";
@@ -977,7 +1055,20 @@ export function ImportZipModal({
                                   <p className="text-[11px] text-slate-400 mt-0.5 font-normal">{step.description}</p>
                                 )}
                                 {step.error && (
-                                  <p className="text-[11px] text-red-600 mt-0.5 font-normal">{step.error}</p>
+                                  <div className="mt-1 flex items-center gap-2">
+                                    <p className="text-[11px] text-red-600 font-normal truncate max-w-sm">
+                                      {step.id === "composer_install" && composerDiagnosis
+                                        ? composerDiagnosis.title
+                                        : step.error.split("\n")[0]}
+                                    </p>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowLogs(true)}
+                                      className="text-[11px] text-red-700 underline font-medium hover:text-red-900 shrink-0"
+                                    >
+                                      View Logs
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             </div>
@@ -1150,19 +1241,55 @@ export function ImportZipModal({
                       </p>
                     </div>
                   </div>
+                ) : isComposerFailure ? (
+                  <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 text-red-900 flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 mt-0.5">
+                        <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </div>
+                      <div className="space-y-0.5">
+                        <h3 className="text-xs font-bold text-red-950">
+                          {composerDiagnosis?.title || "Composer installation failed"}
+                        </h3>
+                        <p className="text-[11px] text-red-700 leading-relaxed">
+                          {composerDiagnosis?.description || "Dependencies could not be installed. Check project requirements or review output logs."}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="view-logs-header-button"
+                      onClick={() => setShowLogs((prev) => !prev)}
+                      className="shrink-0 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-800 hover:bg-red-50 transition shadow-xs"
+                    >
+                      {showLogs ? "Hide Logs" : "View Logs"}
+                    </button>
+                  </div>
                 ) : (
-                  <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 text-red-900 flex items-start gap-3">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 mt-0.5">
-                      <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                      </svg>
+                  <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 text-red-900 flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 mt-0.5">
+                        <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </div>
+                      <div>
+                        <h3 className="text-xs font-bold text-red-950">Setup incomplete</h3>
+                        <p className="text-[11px] text-red-700 mt-0.5 leading-relaxed">
+                          {failedStep?.error ? failedStep.error.split("\n")[0].slice(0, 160) : (error ? error.split("\n")[0].slice(0, 160) : "An error occurred during project setup. You can retry the failed step or open the workspace manually.")}
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="text-xs font-bold text-red-950">Setup incomplete</h3>
-                      <p className="text-[11px] text-red-700 mt-0.5">
-                        {error || "An error occurred during project setup. You can retry the failed step or open the workspace manually."}
-                      </p>
-                    </div>
+                    <button
+                      type="button"
+                      data-testid="view-logs-header-button"
+                      onClick={() => setShowLogs((prev) => !prev)}
+                      className="shrink-0 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-800 hover:bg-red-50 transition shadow-xs"
+                    >
+                      {showLogs ? "Hide Logs" : "View Logs"}
+                    </button>
                   </div>
                 )
               ) : (
@@ -1237,7 +1364,20 @@ export function ImportZipModal({
                             <p className="text-[11px] text-slate-400 mt-0.5 font-normal">{step.description}</p>
                           )}
                           {step.error && (
-                            <p className="text-[11px] text-red-600 mt-0.5 font-normal">{step.error}</p>
+                            <div className="mt-1 flex items-center gap-2">
+                              <p className="text-[11px] text-red-600 font-normal truncate max-w-sm">
+                                {step.id === "composer_install" && composerDiagnosis
+                                  ? composerDiagnosis.title
+                                  : step.error.split("\n")[0]}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => setShowLogs(true)}
+                                className="text-[11px] text-red-700 underline font-medium hover:text-red-900 shrink-0"
+                              >
+                                View Logs
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1324,9 +1464,13 @@ export function ImportZipModal({
               </button>
               <button
                 type="button"
-                disabled
-                className="rounded-lg border border-slate-200 bg-slate-100 px-5 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed transition"
+                data-testid="import-and-setup-button"
+                className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition flex items-center gap-1.5"
+                onClick={handleImportAndSetUp}
               >
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z" />
+                </svg>
                 Import & Set Up
               </button>
             </>
@@ -1363,6 +1507,7 @@ export function ImportZipModal({
               </button>
               <button
                 type="button"
+                data-testid="import-and-setup-button"
                 className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition flex items-center gap-1.5"
                 onClick={handleImportAndSetUp}
               >
@@ -1398,7 +1543,7 @@ export function ImportZipModal({
                 className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
                 onClick={() => setShowLogs(!showLogs)}
               >
-                View Logs
+                {showLogs ? "Hide Logs" : "View Logs"}
               </button>
 
               {isSeederFailure ? (
@@ -1423,7 +1568,12 @@ export function ImportZipModal({
                   <button
                     type="button"
                     className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
-                    onClick={onClose}
+                    onClick={() => {
+                      if (file) {
+                        onSetupComplete?.(file, importedProjectIdRef.current || undefined);
+                      }
+                      onClose();
+                    }}
                   >
                     Open Playground
                   </button>

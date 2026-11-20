@@ -482,6 +482,19 @@ export function inspectProjectPhpCompatibility(params: {
         }
       }
     }
+
+    if (req && typeof req === "object") {
+      for (const [dep] of Object.entries(req)) {
+        if (dep.startsWith("ext-")) {
+          const ext = dep.slice(4).toLowerCase();
+          if (availableExtSet.size > 0 && !availableExtSet.has(ext)) {
+            if (!missingExtensions.includes(ext)) {
+              missingExtensions.push(ext);
+            }
+          }
+        }
+      }
+    }
   };
 
   if (composerLock && typeof composerLock === "object") {

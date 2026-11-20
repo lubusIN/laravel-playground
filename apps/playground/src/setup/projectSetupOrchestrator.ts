@@ -22,6 +22,7 @@ import {
   DEFAULT_PHP_MEMORY_LIMIT,
 } from "../php/memoryDiagnostics";
 import { memoryLimitToBytes, normalizeMemoryLimit } from "../php/phpCliParser";
+import { parseLaravelError } from "../ui/errorInspector/errorParser";
 
 export interface SetupOrchestratorOptions {
   api: PlaygroundApi;
@@ -283,13 +284,55 @@ export class ProjectSetupOrchestrator {
       await nodeRuntime.cleanProject().catch(() => {});
     }
 
-    this.appendStepLog(step.id, "Extracting project files into /workspace...");
     const buffer = (fileBuffer instanceof ArrayBuffer ? fileBuffer : fileBuffer.buffer) as ArrayBuffer;
-    await api.importZip(buffer, {
+    this.appendStepLog(step.id, `Extracting project files (${(buffer.byteLength / 1024).toFixed(1)} KB) into /workspace...`);
+    const res = await api.importZip(buffer, {
       mode: importMode || "replace",
       persistVendor: persistVendor !== false,
     });
-    this.appendStepLog(step.id, "Project files extracted successfully.");
+
+    if (res) {
+      this.appendStepLog(
+        step.id,
+        `Extracted ${res.filesWritten} files (skipped ${res.filesSkipped} metadata/exclusion entries from ${res.totalZipEntries} total archive items).`
+      );
+      if (res.prefixStripped) {
+        this.appendStepLog(step.id, `Unnested files from top-level directory "${res.prefixStripped}/".`);
+      }
+      this.appendStepLog(step.id, `Active project context: ID="${res.projectId || '-'}", session="${res.sessionId || '-'}".`);
+    }
+
+    // Strict validation: Verify imported files actually exist in active workspace
+    this.appendStepLog(step.id, "Verifying workspace files and Laravel structure...");
+    const hasComposer = await api.readText("/workspace/composer.json").catch(() => null);
+    if (!hasComposer) {
+      throw new Error(
+        "Import verification failed: /workspace/composer.json does not exist in the active workspace. The imported files could not be verified."
+      );
+    }
+
+    const hasArtisan = await api.readText("/workspace/artisan").catch(() => null);
+    if (!hasArtisan) {
+      throw new Error(
+        "Import verification failed: /workspace/artisan does not exist in the active workspace. Ensure the ZIP archive contains a valid Laravel application."
+      );
+    }
+
+    // Verify key directory presence
+    let topLevelCount = 0;
+    if (typeof api.list === "function") {
+      const workspaceFiles = await api.list("/workspace").catch(() => []);
+      topLevelCount = workspaceFiles?.length || 0;
+    } else if (typeof api.allFiles === "function") {
+      const all = await api.allFiles().catch(() => []);
+      topLevelCount = all?.length || 0;
+    }
+
+    this.appendStepLog(
+      step.id,
+      `Workspace verified: found ${topLevelCount > 0 ? topLevelCount : 'valid'} top-level entries, composer.json and artisan present.`
+    );
+    this.appendStepLog(step.id, "Project files imported successfully.");
   }
 
   private async stepComposerInstall(step: SetupStep): Promise<void> {
@@ -308,9 +351,27 @@ export class ProjectSetupOrchestrator {
     const targetPhp = this.options.analysis?.targetPhpVersion;
     if (targetPhp && typeof this.options.api.setPhpVersion === "function") {
       try {
-        await this.options.api.setPhpVersion(targetPhp);
+        const switchRes = await this.options.api.setPhpVersion(targetPhp);
+        if (switchRes && !switchRes.ok) {
+          throw new Error(switchRes.error || `Failed to switch to PHP ${targetPhp}`);
+        }
       } catch (err) {
         this.appendStepLog(step.id, `[warn] Failed to switch PHP runtime to ${targetPhp}: ${String(err)}`);
+      }
+    }
+
+    if (typeof this.options.api.getPhpPlatform === "function") {
+      try {
+        const platform = await this.options.api.getPhpPlatform();
+        if (platform?.version) {
+          const intlLoaded = platform.extensions.includes("intl");
+          this.appendStepLog(
+            step.id,
+            `PHP runtime ready: ${platform.version} (${platform.extensions.length} extensions, intl=${intlLoaded ? 'loaded' : 'missing'})`
+          );
+        }
+      } catch {
+        // non-fatal
       }
     }
 
@@ -454,6 +515,7 @@ export class ProjectSetupOrchestrator {
     }
 
     // 3. Optional user-approved switch from remote database to SQLite
+    let envUpdated = false;
     if (this.options.useSqliteForRemote && this.options.analysis.isRemoteDatabase) {
       this.appendStepLog(
         step.id,
@@ -465,7 +527,44 @@ export class ProjectSetupOrchestrator {
       if (!envContent.includes("DB_CONNECTION=sqlite")) {
         envContent += "\nDB_CONNECTION=sqlite\nDB_DATABASE=/workspace/database/database.sqlite\n";
       }
+      envUpdated = true;
+    }
+
+    // Guarantee playground-compatible session, cache, and queue configurations so requests do not
+    // fail with "no such table: sessions" on fresh or unmigrated SQLite databases.
+    if (!envContent.includes("SESSION_DRIVER=file")) {
+      envContent = /^SESSION_DRIVER=.*$/m.test(envContent)
+        ? envContent.replace(/^SESSION_DRIVER=.*$/m, "SESSION_DRIVER=file")
+        : envContent + "\nSESSION_DRIVER=file";
+      envUpdated = true;
+    }
+    if (!envContent.includes("CACHE_STORE=file")) {
+      envContent = /^CACHE_STORE=.*$/m.test(envContent)
+        ? envContent.replace(/^CACHE_STORE=.*$/m, "CACHE_STORE=file")
+        : envContent + "\nCACHE_STORE=file";
+      envUpdated = true;
+    }
+    if (!envContent.includes("QUEUE_CONNECTION=sync")) {
+      envContent = /^QUEUE_CONNECTION=.*$/m.test(envContent)
+        ? envContent.replace(/^QUEUE_CONNECTION=.*$/m, "QUEUE_CONNECTION=sync")
+        : envContent + "\nQUEUE_CONNECTION=sync";
+      envUpdated = true;
+    }
+
+    if (envUpdated) {
       await api.writeText("/workspace/.env", envContent);
+    }
+
+    // 4. Ensure required framework storage directories exist
+    const storageDirs = [
+      "/workspace/storage/framework/sessions",
+      "/workspace/storage/framework/views",
+      "/workspace/storage/framework/cache/data",
+      "/workspace/storage/logs",
+      "/workspace/bootstrap/cache",
+    ];
+    for (const dir of storageDirs) {
+      await api.mkdir(dir).catch(() => {});
     }
 
     this.appendStepLog(step.id, "Environment configured successfully.");
@@ -1038,6 +1137,80 @@ export class ProjectSetupOrchestrator {
     this.appendStepLog(step.id, "Verifying Laravel preview readiness...");
     const status = await api.getStatus();
     this.appendStepLog(step.id, `Laravel preview status: ${status.installedLaravel ? "Installed" : "Ready"}`);
+
+    if (typeof (api as any).request === "function") {
+      this.appendStepLog(step.id, "Executing post-import HTTP smoke test...");
+      const previewUrl = (await api.getPreviewUrl().catch(() => null)) || "http://localhost/";
+      const testReq = {
+        url: previewUrl,
+        method: "GET",
+        headers: {
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+      };
+
+      const res = (await (api as any).request(testReq)) as any;
+      const statusCode = typeof res?.httpStatusCode === "number" ? res.httpStatusCode : 200;
+
+      if (statusCode >= 500) {
+        let bodyText = "";
+        try {
+          if (res?.bytes) {
+            const u8 = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res.bytes);
+            bodyText = new TextDecoder("utf-8", { fatal: false }).decode(u8);
+          }
+        } catch {}
+
+        const parsed = parseLaravelError(bodyText || res?.errors || `HTTP ${statusCode}`);
+        const errorSummary = parsed.message || res?.errors || `HTTP ${statusCode} Server Error`;
+        this.appendStepLog(step.id, `[error] Post-import smoke test failed with HTTP ${statusCode}: ${errorSummary}`);
+        if (parsed.sourceFile) {
+          this.appendStepLog(step.id, `[error] Location: ${parsed.sourceFile}${parsed.sourceLine ? `:${parsed.sourceLine}` : ""}`);
+        }
+        step.error = `Post-import HTTP smoke test failed (HTTP ${statusCode}): ${errorSummary}`;
+        throw new Error(step.error);
+      }
+
+      // If redirect, verify redirect target route as well (e.g. Filament / -> /login or /admin/login)
+      if (statusCode >= 300 && statusCode < 400) {
+        const locationHeader = res?.headers?.location?.[0] || res?.headers?.Location?.[0];
+        if (locationHeader) {
+          this.appendStepLog(step.id, `Smoke test HTTP ${statusCode} redirected to ${locationHeader}, verifying target...`);
+          const targetUrl = locationHeader.startsWith("http")
+            ? locationHeader
+            : new URL(locationHeader, previewUrl).toString();
+          const targetRes = (await (api as any).request({
+            url: targetUrl,
+            method: "GET",
+            headers: {
+              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
+          })) as any;
+
+          const targetStatus = typeof targetRes?.httpStatusCode === "number" ? targetRes.httpStatusCode : 200;
+          if (targetStatus >= 500) {
+            let targetBody = "";
+            try {
+              if (targetRes?.bytes) {
+                const u8 = targetRes.bytes instanceof Uint8Array ? targetRes.bytes : new Uint8Array(targetRes.bytes);
+                targetBody = new TextDecoder("utf-8", { fatal: false }).decode(u8);
+              }
+            } catch {}
+            const targetParsed = parseLaravelError(targetBody || targetRes?.errors || `HTTP ${targetStatus}`);
+            const targetSummary = targetParsed.message || targetRes?.errors || `HTTP ${targetStatus} Server Error`;
+            this.appendStepLog(step.id, `[error] Smoke test redirect target failed with HTTP ${targetStatus}: ${targetSummary}`);
+            if (targetParsed.sourceFile) {
+              this.appendStepLog(step.id, `[error] Location: ${targetParsed.sourceFile}${targetParsed.sourceLine ? `:${targetParsed.sourceLine}` : ""}`);
+            }
+            step.error = `Post-import HTTP smoke test failed on redirect target (HTTP ${targetStatus}): ${targetSummary}`;
+            throw new Error(step.error);
+          }
+          this.appendStepLog(step.id, `Smoke test redirect target responded with HTTP ${targetStatus} (OK).`);
+        }
+      }
+
+      this.appendStepLog(step.id, `Post-import HTTP smoke test passed (HTTP ${statusCode}).`);
+    }
   }
 
   /**

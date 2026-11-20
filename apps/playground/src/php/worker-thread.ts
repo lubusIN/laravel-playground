@@ -531,6 +531,7 @@ function clearLaravelBootstrapCachePhp(): void {
 
 function ensurePlaygroundEarlyExceptionGuard(): void {
   try {
+    if (!php) return;
     const indexPath = "/workspace/public/index.php";
     if (!safeIsFile(indexPath)) return;
     let content = php.readFileAsText(indexPath);
@@ -680,6 +681,16 @@ async function rotatePhpRuntime(reason: string): Promise<void> {
       recreateRuntime: async () => createPhpRuntime(),
       maxRequests: 200
     });
+    // Critical: purge /internal from the old runtime before rotation so copyMEMFSNodes
+    // does not overwrite the freshly loaded target PHP runtime extensions (e.g. intl.so)
+    // with stale or mismatched binaries from the old runtime.
+    try {
+      if (typeof (php as any).isDir === "function" && (php as any).isDir("/internal")) {
+        (php as any).rmdir("/internal", { recursive: true });
+      }
+    } catch {
+      // ignore
+    }
     await rotate.call(php);
     cachedRuntimePhpVersion = activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30";
     try {
@@ -690,6 +701,11 @@ async function rotatePhpRuntime(reason: string): Promise<void> {
     } catch {}
     requestHandler = createRequestHandler();
     registerPhpBridge(php);
+    try {
+      await attachPlaygroundSpawnHandler(php);
+    } catch (err) {
+      emitWorkerLog("warn", "Failed to re-attach spawn handler after rotation", { error: String(err) });
+    }
     emitWorkerLog("info", "PHP runtime rotated", { reason, version: cachedRuntimePhpVersion });
   } catch (e) {
     emitWorkerLog("warn", "PHP runtime rotation failed (continuing)", { reason, error: String(e) });
@@ -971,8 +987,88 @@ async function createPhpRuntime(version?: "8.3" | "8.4"): Promise<number> {
     withIntl: true,
     onPhpLoaderModuleLoaded: (loader) => {
       phpLoaderModule = loader;
+    },
+    emscriptenOptions: {
+      onRuntimeInitialized: (module: any) => {
+        try {
+          if (module?.FS && typeof module.FS.unlink === "function") {
+            const intlPath = "/internal/shared/extensions/intl.so";
+            if (module.FS.analyzePath?.(intlPath)?.exists) {
+              module.FS.unlink(intlPath);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
   });
+}
+
+async function verifyRuntimeIntegrity(expectedVersion?: "8.3" | "8.4"): Promise<{
+  ok: boolean;
+  version: string;
+  intl: boolean;
+  intlFormatter: boolean;
+  pdoSqlite: boolean;
+  missingExtensions: string[];
+}> {
+  if (!php) {
+    return {
+      ok: false,
+      version: "",
+      intl: false,
+      intlFormatter: false,
+      pdoSqlite: false,
+      missingExtensions: ["runtime_not_initialized"]
+    };
+  }
+  try {
+    const res = await php.run({
+      code: "<?php echo json_encode([\n" +
+        "  'version' => PHP_VERSION,\n" +
+        "  'intl' => extension_loaded('intl'),\n" +
+        "  'intl_formatter' => class_exists('IntlDateFormatter'),\n" +
+        "  'pdo_sqlite' => extension_loaded('pdo_sqlite'),\n" +
+        "  'tokenizer' => extension_loaded('tokenizer'),\n" +
+        "  'extensions' => array_values(array_unique(array_map('strtolower', get_loaded_extensions())))\n" +
+        "]);"
+    });
+    const parsed = JSON.parse(String(res.text || "{}"));
+    const version = typeof parsed.version === "string" ? parsed.version : "";
+    const intl = parsed.intl === true;
+    const intlFormatter = parsed.intl_formatter === true;
+    const pdoSqlite = parsed.pdo_sqlite === true;
+
+    const missingExtensions: string[] = [];
+    if (!intl) missingExtensions.push("intl");
+    if (!intlFormatter) missingExtensions.push("IntlDateFormatter");
+    if (!pdoSqlite) missingExtensions.push("pdo_sqlite");
+
+    const target = expectedVersion || activePhpTargetVersion;
+    const versionMatches = target ? version.startsWith(target) : true;
+
+    const ok = missingExtensions.length === 0 && versionMatches;
+    if (version) cachedRuntimePhpVersion = version;
+
+    return {
+      ok,
+      version,
+      intl,
+      intlFormatter,
+      pdoSqlite,
+      missingExtensions
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      version: "",
+      intl: false,
+      intlFormatter: false,
+      pdoSqlite: false,
+      missingExtensions: [`error: ${String(err)}`]
+    };
+  }
 }
 
 let baselineInMemory: Record<string, Uint8Array> | null = null;
@@ -1617,7 +1713,7 @@ async function ensureBootstrapped(
   for (const dir of standardDirs) {
     try {
       if (!safeIsDir(dir)) {
-        php.mkdirTree(dir);
+        if (php) php.mkdirTree(dir);
         createdSkeleton = true;
       }
     } catch {
@@ -1627,7 +1723,7 @@ async function ensureBootstrapped(
 
   if (!hasMarker) {
     sanitizeVendorDirectoryState();
-    php.mkdirTree("/workspace");
+    if (php) php.mkdirTree("/workspace");
 
     const targetVersion: "12.x" | "13.x" =
       options?.targetLaravelVersion ||
@@ -2222,8 +2318,12 @@ async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; ver
   if (version !== "8.3" && version !== "8.4") {
     return { ok: false, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30"), error: `Unsupported PHP version: ${version}` };
   }
-  if (version === activePhpTargetVersion && php && cachedRuntimePhpVersion?.startsWith(version)) {
-    return { ok: true, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
+  if (version === activePhpTargetVersion && php) {
+    const health = await verifyRuntimeIntegrity(version);
+    if (health.ok) {
+      return { ok: true, version: health.version };
+    }
+    emitWorkerLog("warn", `PHP runtime ${version} is active but failed health check (${health.missingExtensions.join(", ")}). Re-initializing worker runtime…`);
   }
 
   const prevActive = activePhpTargetVersion;
@@ -2243,7 +2343,11 @@ async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; ver
       } catch {}
     }
     await restartPhpWorker();
-    return { ok: true, version: cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
+    const postHealth = await verifyRuntimeIntegrity(version);
+    if (!postHealth.ok) {
+      throw new Error(`PHP ${version} runtime failed extension verification after switch: ${postHealth.missingExtensions.join(", ")}`);
+    }
+    return { ok: true, version: postHealth.version || cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
   } catch (err) {
     emitWorkerLog("error", `Failed to switch PHP runtime to PHP ${version}`, { error: String(err) });
     try {
@@ -2481,7 +2585,8 @@ async function rebootWorkspace({
   }
 
   const phpVersionNeedsChange = targetPhpVersion && targetPhpVersion !== activePhpTargetVersion;
-  if (!php || clearSettings || phpVersionNeedsChange) {
+  const phpHealthy = php ? (await verifyRuntimeIntegrity(activePhpTargetVersion)).ok : false;
+  if (!php || clearSettings || phpVersionNeedsChange || !phpHealthy) {
     // Reinstall base on next init.
     php = null;
     requestHandler = null;
@@ -2653,7 +2758,21 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
 
       try {
         const childRuntimeId = await loadWebRuntime(activePhpTargetVersion, {
-          withIntl: true
+          withIntl: true,
+          emscriptenOptions: {
+            onRuntimeInitialized: (module: any) => {
+              try {
+                if (module?.FS && typeof module.FS.unlink === "function") {
+                  const intlPath = "/internal/shared/extensions/intl.so";
+                  if (module.FS.analyzePath?.(intlPath)?.exists) {
+                    module.FS.unlink(intlPath);
+                  }
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
         });
         childPhp = new PHP(childRuntimeId);
         activeChildPhpInstances.add(childPhp);
@@ -2907,6 +3026,14 @@ async function init(): Promise<void> {
         emitWorkerLog("warn", "Failed to attach spawn handler to PHP runtime", { error: String(err) });
       }
       requestHandler = createRequestHandler();
+
+      // Verify runtime extension integrity upon startup
+      const startupHealth = await verifyRuntimeIntegrity(activePhpTargetVersion);
+      if (!startupHealth.ok) {
+        emitWorkerLog("warn", `PHP runtime started with missing extensions or version mismatch: ${startupHealth.missingExtensions.join(", ")}`, startupHealth);
+      } else {
+        emitWorkerLog("info", `PHP ${startupHealth.version} runtime initialized with ext-intl & sqlite`, { extensions: ["intl", "pdo_sqlite"] });
+      }
       try {
         (php as any).enableRuntimeRotation?.({
           recreateRuntime: async () => createPhpRuntime(),
@@ -3505,6 +3632,7 @@ async function loadSnapshot(name: string): Promise<void> {
 
   // Inspect snapshot composer.json & composer.lock for PHP and Laravel version requirement
   let snapLaravelVersion: "12.x" | "13.x" | undefined;
+  let snapPhpVersion: "8.3" | "8.4" | undefined;
   try {
     const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
     if (rawBytes && rawBytes.byteLength > 0) {
@@ -3515,12 +3643,10 @@ async function loadSnapshot(name: string): Promise<void> {
         const parsed = JSON.parse(composerText);
         const phpReq = parsed?.require?.php;
         if (phpReq) {
-          const satisfiesCurrent = activePhpTargetVersion === "8.4"
-            ? satisfiesPhpVersion("8.4.17", phpReq)
-            : satisfiesPhpVersion("8.3.30", phpReq);
-          if (!satisfiesCurrent) {
-            const target = resolveTargetPhpVersion(phpReq);
-            if (target.supported && target.recommendedVersion) {
+          const target = resolveTargetPhpVersion(phpReq);
+          if (target.supported && target.recommendedVersion) {
+            snapPhpVersion = target.recommendedVersion;
+            if (activePhpTargetVersion !== target.recommendedVersion) {
               activePhpTargetVersion = target.recommendedVersion;
               await setSettingsPhpVersion(target.recommendedVersion);
             }
@@ -3555,7 +3681,8 @@ async function loadSnapshot(name: string): Promise<void> {
   await rebootWorkspace({
     clearOverlay: false,
     clearSettings: false,
-    targetLaravelVersion: snapLaravelVersion
+    targetLaravelVersion: snapLaravelVersion,
+    targetPhpVersion: snapPhpVersion || activePhpTargetVersion
   });
   sanitizeVendorDirectoryState();
   isTransitioningProject = false;
@@ -3803,17 +3930,20 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
 
         emitWorkerLog("info", `Restoring dependencies from snapshot "${candidate.name}" (${vendorEntries.length} files)...`);
         for (const [rel, data] of vendorEntries) {
-          const cleanRel = rel.replace(/^\/+/, "");
+          if (!rel || rel.endsWith("/")) continue;
+          const cleanRel = rel.replace(/^\/+/, "").replace(/\/+$/, "");
           if (cleanRel === "vendor") {
             if (!safeIsDir("/workspace/vendor")) {
-              try { php.mkdirTree("/workspace/vendor"); } catch {}
+              try { if (php) php.mkdirTree("/workspace/vendor"); } catch {}
             }
             continue;
           }
           const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
           const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
-          if (dir && !php.isDir(dir)) php.mkdirTree(dir);
-          php.writeFile(fullPath, data);
+          if (dir && !safeIsDir(dir)) {
+            try { if (php) php.mkdirTree(dir); } catch {}
+          }
+          if (php) php.writeFile(fullPath, data);
         }
         sanitizeVendorDirectoryState();
 
@@ -3858,17 +3988,20 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
         if (vendorFiles.length > 0) {
           emitWorkerLog("info", `Restoring dependencies from base image ${rootfsUrl} (${vendorFiles.length} files)...`);
           for (const [rel, data] of vendorFiles) {
-            const cleanRel = rel.replace(/^\/+/, "");
+            if (!rel || rel.endsWith("/")) continue;
+            const cleanRel = rel.replace(/^\/+/, "").replace(/\/+$/, "");
             if (cleanRel === "vendor") {
               if (!safeIsDir("/workspace/vendor")) {
-                try { php.mkdirTree("/workspace/vendor"); } catch {}
+                try { if (php) php.mkdirTree("/workspace/vendor"); } catch {}
               }
               continue;
             }
             const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
             const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
-            if (dir && !php.isDir(dir)) php.mkdirTree(dir);
-            php.writeFile(fullPath, data);
+            if (dir && !safeIsDir(dir)) {
+              try { if (php) php.mkdirTree(dir); } catch {}
+            }
+            if (php) php.writeFile(fullPath, data);
           }
           sanitizeVendorDirectoryState();
           persistVendor = true;
@@ -4326,6 +4459,7 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
   const keys = Object.keys(unzipped);
   const prefix = isProbablyTopDirArchive(keys);
 
+  let versionChanged = false;
   // Inspect composer.json for PHP runtime requirement
   const composerEntry = Object.entries(unzipped).find(([p]) => {
     const clean = String(p ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
@@ -4347,6 +4481,7 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
             emitWorkerLog("info", `Imported project requires PHP ${parsed?.require?.php}; switching runtime to ${target.recommendedVersion}…`);
             activePhpTargetVersion = target.recommendedVersion;
             await setSettingsPhpVersion(target.recommendedVersion);
+            versionChanged = true;
           }
         }
       }
@@ -4407,8 +4542,31 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     // ignore
   }
   await ensureBootstrapped(ORIGIN);
-  await rotatePhpRuntime(`importZip:${mode}`);
-  await persistOverlayNow();
+  workspaceRestored = true;
+  persistSuspended = false;
+  isTransitioningProject = false;
+
+  // Persist imported project overlay snapshot explicitly into IDB so that runtime re-initialization
+  // or worker restarts guarantee 100% file restoration and data integrity.
+  try {
+    const overlayZip = exportOverlayZipBytes({ includeVendor: shouldPersistVendor });
+    if (overlayZip && overlayZip.byteLength > 0) {
+      const overlayBuf = overlayZip.buffer.slice(overlayZip.byteOffset, overlayZip.byteOffset + overlayZip.byteLength) as ArrayBuffer;
+      await idbPutSnapshot({ version: 1, zip: overlayBuf, updatedAt: new Date().toISOString() });
+      if (currentProjectSnapshotName) {
+        await idbPutNamedSnapshot({ version: 1, zip: overlayBuf, updatedAt: new Date().toISOString(), name: currentProjectSnapshotName });
+      }
+    }
+  } catch (err) {
+    emitWorkerLog("warn", "Failed to persist explicit overlay snapshot in importZip", { error: String(err) });
+  }
+
+  if (versionChanged) {
+    emitWorkerLog("info", `Restarting PHP-WASM worker runtime for PHP ${activePhpTargetVersion} after import…`);
+    await restartPhpWorker();
+  } else {
+    await rotatePhpRuntime(`importZip:${mode}`);
+  }
   try {
     await setBaseline({ includeVendor: shouldPersistVendor });
   } catch {
@@ -5598,6 +5756,21 @@ async function runComposer(args: string[]): Promise<ArtisanResult> {
     const ok = await ensureComposerInstalled();
     if (!ok) {
       return { exitCode: 1, stdout: "", stderr: "composer.zip not available" };
+    }
+
+    // Preflight extension validation before Composer starts
+    const preflight = await verifyRuntimeIntegrity(activePhpTargetVersion);
+    if (!preflight.ok) {
+      emitWorkerLog("warn", `PHP runtime extension preflight failed before Composer (${preflight.missingExtensions.join(", ")}). Healing runtime…`);
+      await restartPhpWorker();
+      const retryPreflight = await verifyRuntimeIntegrity(activePhpTargetVersion);
+      if (!retryPreflight.ok) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: `Composer execution aborted: PHP runtime is missing required extensions: ${retryPreflight.missingExtensions.join(", ")}. Please restart the playground.\n`
+        };
+      }
     }
 
     const targetPlatformPhp = cachedRuntimePhpVersion || (activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30");

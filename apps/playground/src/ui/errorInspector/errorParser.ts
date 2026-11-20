@@ -170,6 +170,30 @@ export function parseStackTrace(text: string): StackFrame[] {
 }
 
 /**
+ * Strips HTML, scripts, and styles from HTML error pages (e.g. Laravel 500 pages)
+ * to leave readable error text and stack traces.
+ */
+export function stripHtml(input: string): string {
+  if (!input || (!input.includes("<") && !input.includes(">"))) {
+    return input;
+  }
+  return input
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<svg[^>]*>[\s\S]*?<\/svg>/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n/g, "\n")
+    .trim();
+}
+
+/**
  * Inspects raw text or HTML to extract structured Laravel error information.
  */
 export function parseLaravelError(
@@ -181,7 +205,8 @@ export function parseLaravelError(
     timestamp?: string;
   }
 ): LaravelErrorDetail {
-  const rawText = rawInput || "";
+  const isHtml = typeof rawInput === "string" && (rawInput.includes("<html") || rawInput.includes("<!DOCTYPE") || rawInput.includes("<body"));
+  const rawText = isHtml ? stripHtml(rawInput) : (rawInput || "");
   const timestamp = context?.timestamp || new Date().toISOString();
   const httpStatus = context?.httpStatus;
   const requestPath = context?.requestPath;
@@ -318,14 +343,19 @@ export function parseLaravelError(
 
   // 8. General fallback for other errors
   if (!message) {
-    const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const significant = lines.find((l) =>
-      /exception/i.test(l) ||
-      /error/i.test(l) ||
-      /fatal/i.test(l) ||
-      /uncaught/i.test(l)
-    );
-    message = significant || lines[0] || "An unhandled error occurred in the application.";
+    if (/internal server error/i.test(rawText) || /500\s*\|\s*server error/i.test(rawText)) {
+      message = "500 Internal Server Error";
+      errorType = "Internal Server Error";
+    } else {
+      const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const significant = lines.find((l) =>
+        /exception/i.test(l) ||
+        /error/i.test(l) ||
+        /fatal/i.test(l) ||
+        /uncaught/i.test(l)
+      );
+      message = significant || lines[0] || "An unhandled error occurred in the application.";
+    }
   }
 
   // Clean message from redundant prefixes like "Fatal error: Uncaught Exception:"

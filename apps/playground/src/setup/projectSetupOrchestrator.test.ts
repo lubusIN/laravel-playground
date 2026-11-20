@@ -16,6 +16,7 @@ describe("ProjectSetupOrchestrator", () => {
 
     mockFs.set("/workspace/.env.example", "APP_NAME=Laravel\nAPP_KEY=\nDB_CONNECTION=sqlite\n");
     mockFs.set("/workspace/composer.json", JSON.stringify({ name: "my/laravel-app" }));
+    mockFs.set("/workspace/artisan", "#!/usr/bin/env php\n<?php\n");
 
     mockApi = {
       importZip: vi.fn(async () => {}),
@@ -54,6 +55,12 @@ describe("ProjectSetupOrchestrator", () => {
         return { exitCode: 0, stdout: "Artisan command OK", stderr: "" };
       }),
       sqliteListTables: vi.fn(async () => ["migrations", "users", "sessions"]),
+      getPreviewUrl: vi.fn(async () => "http://localhost/"),
+      request: vi.fn(async () => ({
+        httpStatusCode: 200,
+        headers: {},
+        bytes: new Uint8Array(),
+      })),
       getStatus: vi.fn(async () => ({
         ready: true,
         installedLaravel: true,
@@ -64,6 +71,7 @@ describe("ProjectSetupOrchestrator", () => {
       }),
       getSetupState: vi.fn(async () => savedState),
       allFiles: vi.fn(async () => Array.from(mockFs.keys())),
+      list: vi.fn(async () => Array.from(mockFs.keys()).map((k) => ({ name: k, isDirectory: false, path: k }))),
     };
 
     const mockNodeFs = {
