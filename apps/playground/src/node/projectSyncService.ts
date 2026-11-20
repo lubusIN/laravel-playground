@@ -495,18 +495,24 @@ class Scanner {
   scan() {
     const candidates = new Set();
     const filesToScan = new Set();
+    const negatedFiles = new Set();
 
     for (const src of this.sources) {
-      if (!src || src.negated) continue;
-      const baseDir = path.resolve(src.base || '.');
-      this._walkDir(baseDir, filesToScan);
+      if (!src) continue;
+      const targetSet = src.negated ? negatedFiles : filesToScan;
+      const { rootDir, globPattern } = this._resolveSource(src.base, src.pattern);
+      this._walk(rootDir, globPattern, targetSet, src.pattern && src.pattern.includes('vendor'));
     }
 
     if (filesToScan.size === 0) {
-      for (const d of ['resources', 'app', 'routes', 'vendor']) {
+      for (const d of ['resources', 'app', 'routes']) {
         const full = path.resolve(d);
-        this._walkDir(full, filesToScan);
+        this._walk(full, '**/*', filesToScan, false);
       }
+    }
+
+    for (const neg of negatedFiles) {
+      filesToScan.delete(neg);
     }
 
     this._files = Array.from(filesToScan);
@@ -543,36 +549,71 @@ class Scanner {
   getCandidatesWithPositions(input = {}) {
     const content = input.content || (input.file ? fs.readFileSync(input.file, 'utf8') : '');
     const results = [];
-    const re = /(?:^|[\\s\"'<>{}[\\\\\\]=:,])([a-zA-Z0-9_\\-:\\/\\[\\]%#!.]+)(?=[\\s\"'<>{}[\\\\\\]=:,]|$)/g;
-    let match;
-    while ((match = re.exec(content)) !== null) {
-      const candidate = match[1].replace(/^[.,:;]+|[.,:;]+$/g, '');
-      if (candidate.length >= 2 && !/^\\d+$/.test(candidate)) {
-        results.push({ candidate, position: match.index });
+    const candidates = new Set();
+    this._extractCandidates(content, candidates);
+    for (const candidate of candidates) {
+      let idx = 0;
+      while ((idx = content.indexOf(candidate, idx)) !== -1) {
+        results.push({ candidate, position: idx });
+        idx += candidate.length;
       }
     }
     return results;
   }
 
-  _walkDir(dir, fileSet) {
+  _resolveSource(base, pattern) {
+    if (!pattern) return { rootDir: path.resolve(base || '.'), globPattern: '**/*' };
+    let clean = pattern.trim();
+    if (clean.startsWith('!')) clean = clean.slice(1).trim();
+    const parts = clean.split('/');
+    const prefixParts = [];
+    const globParts = [];
+    let foundWildcard = false;
+    for (const p of parts) {
+      if (!foundWildcard && (p.includes('*') || p.includes('?') || p.includes('{'))) {
+        foundWildcard = true;
+      }
+      if (foundWildcard) {
+        globParts.push(p);
+      } else {
+        prefixParts.push(p);
+      }
+    }
+    const rootDir = path.resolve(base || '.', ...prefixParts);
+    const globPattern = globParts.length > 0 ? globParts.join('/') : '';
+    return { rootDir, globPattern };
+  }
+
+  _walk(target, globPattern, fileSet, allowVendor = false) {
     try {
-      if (!fs.existsSync(dir)) return;
-      const stat = fs.statSync(dir);
+      if (!fs.existsSync(target)) return;
+      const stat = fs.statSync(target);
       if (stat.isFile()) {
-        if (this._isScannable(dir)) fileSet.add(dir);
+        if (this._isScannable(target) && this._matchesGlob(target, globPattern)) {
+          fileSet.add(target);
+        }
         return;
       }
       if (!stat.isDirectory()) return;
 
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = fs.readdirSync(target, { withFileTypes: true });
       for (const entry of entries) {
-        const full = path.join(dir, entry.name);
+        const full = path.join(target, entry.name);
         if (entry.isDirectory()) {
-          if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'storage' || entry.name === 'cache') {
+          if (
+            entry.name === 'node_modules' ||
+            entry.name === '.git' ||
+            entry.name === 'storage' ||
+            entry.name === 'cache' ||
+            entry.name === '.vite'
+          ) {
             continue;
           }
-          this._walkDir(full, fileSet);
-        } else if (entry.isFile() && this._isScannable(entry.name)) {
+          if (entry.name === 'vendor' && !allowVendor) {
+            continue;
+          }
+          this._walk(full, globPattern, fileSet, allowVendor);
+        } else if (entry.isFile() && this._isScannable(entry.name) && this._matchesGlob(full, globPattern)) {
           fileSet.add(full);
         }
       }
@@ -581,16 +622,81 @@ class Scanner {
     }
   }
 
+  _matchesGlob(filePath, globPattern) {
+    if (!globPattern || globPattern === '**/*' || globPattern === '*' || globPattern === '') return true;
+    let cleanPattern = globPattern;
+    if (cleanPattern.startsWith('**/')) {
+      cleanPattern = cleanPattern.slice(3);
+    }
+    if (cleanPattern.includes('{')) {
+      const start = cleanPattern.indexOf('{');
+      const end = cleanPattern.indexOf('}');
+      if (start !== -1 && end > start) {
+        const exts = cleanPattern.slice(start + 1, end).split(',').map(e => {
+          const t = e.trim();
+          return t.startsWith('.') ? t.slice(1) : t;
+        });
+        return exts.some(ext => filePath.endsWith('.' + ext));
+      }
+    }
+    if (globPattern.endsWith('.blade.php')) return filePath.endsWith('.blade.php');
+    if (globPattern.endsWith('.php')) return filePath.endsWith('.php');
+    if (globPattern.endsWith('.js')) return filePath.endsWith('.js');
+    if (globPattern.endsWith('.ts')) return filePath.endsWith('.ts');
+    if (globPattern.endsWith('.vue')) return filePath.endsWith('.vue');
+    if (globPattern.endsWith('.html')) return filePath.endsWith('.html');
+    if (globPattern.endsWith('.css')) return filePath.endsWith('.css');
+    return true;
+  }
+
   _isScannable(filename) {
-    return /\\.(php|blade\\.php|html|js|mjs|cjs|ts|jsx|tsx|vue|svelte|md|mdx|json|css)$/i.test(filename);
+    const ext = path.extname(filename).toLowerCase();
+    return ext === '.php' || filename.endsWith('.blade.php') ||
+      ['.html', '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.vue', '.svelte', '.md', '.mdx', '.json', '.css'].includes(ext);
   }
 
   _extractCandidates(text, candidateSet) {
-    const re = /(?:^|[\\s\"'<>{}[\\\\\\]=:,])([a-zA-Z0-9_\\-:\\/\\[\\]%#!.]+)(?=[\\s\"'<>{}[\\\\\\]=:,]|$)/g;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-      const token = match[1].replace(/^[.,:;]+|[.,:;]+$/g, '');
-      if (token.length >= 2 && !/^\\d+$/.test(token)) {
+    const len = text.length;
+    let i = 0;
+    while (i < len) {
+      while (i < len) {
+        const ch = text.charCodeAt(i);
+        if (
+          ch <= 32 ||
+          ch === 34 || ch === 39 || ch === 96 || ch === 60 || ch === 62 ||
+          ch === 61 || ch === 123 || ch === 125 || ch === 59 || ch === 44
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (i >= len) break;
+
+      const start = i;
+      let bracketDepth = 0;
+
+      while (i < len) {
+        const ch = text.charCodeAt(i);
+        if (
+          ch <= 32 || ch === 34 || ch === 39 || ch === 96 || ch === 60 || ch === 62 ||
+          ch === 61 || ch === 123 || ch === 125 || ch === 59
+        ) {
+          break;
+        }
+        if (ch === 91) {
+          bracketDepth++;
+        } else if (ch === 93) {
+          if (bracketDepth > 0) bracketDepth--;
+        } else if (ch === 44 && bracketDepth === 0) {
+          break;
+        }
+        i++;
+      }
+
+      let token = text.slice(start, i);
+      token = token.replace(/^[.,:;()]+|[.,:;()]+$/g, '');
+      if (token.length >= 2 && !/^[0-9]+$/.test(token)) {
         candidateSet.add(token);
       }
     }
@@ -607,6 +713,7 @@ export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
   const wasiDir = "/project/node_modules/@tailwindcss/oxide-wasm32-wasi";
   const oxidePkgPath = `${oxideDir}/package.json`;
   const oxideIndexPath = `${oxideDir}/index.js`;
+  const oxideJsScannerPath = `${oxideDir}/js-scanner.cjs`;
 
   const nodeModulesExists = await fs.exists("/project/node_modules").catch(() => false);
   if (!nodeModulesExists) return false;
@@ -616,57 +723,162 @@ export async function ensureTailwindOxideShim(fs: any): Promise<boolean> {
   const hasWasiPkg = await fs.exists(wasiDir).catch(() => false);
 
   if (hasViteTailwind || hasOxide || hasWasiPkg) {
-    if (!hasOxide) {
-      await fs.mkdir("/project/node_modules/@tailwindcss", { recursive: true }).catch(() => {});
-      await fs.mkdir(oxideDir, { recursive: true }).catch(() => {});
-    }
+    await fs.mkdir("/project/node_modules/@tailwindcss", { recursive: true }).catch(() => {});
+    await fs.mkdir(oxideDir, { recursive: true }).catch(() => {});
+
+    // Ensure package.json ALWAYS points unconditionally to index.js
+    const pkgContent = JSON.stringify(
+      {
+        name: "@tailwindcss/oxide",
+        version: "4.1.18",
+        main: "index.js",
+        module: "index.js",
+        browser: "index.js",
+        exports: {
+          ".": {
+            import: "./index.js",
+            require: "./index.js",
+            default: "./index.js",
+          },
+        },
+      },
+      null,
+      2
+    );
+    await fs.writeFile(oxidePkgPath, pkgContent).catch(() => {});
+
+    // Always ensure robust JS Scanner fallback exists in oxideDir
+    await fs.writeFile(oxideJsScannerPath, TAILWIND_OXIDE_JS_SCANNER).catch(() => {});
+
+    // Ensure direct requires of wasi entrypoints also forward to index.js
+    const forwarderContent = "module.exports = require('./index.js');\n";
+    await fs.writeFile(`${oxideDir}/tailwindcss-oxide.wasi.cjs`, forwarderContent).catch(() => {});
+    await fs.writeFile(`${oxideDir}/tailwindcss-oxide.wasi-browser.js`, forwarderContent).catch(() => {});
 
     // Check if official WASI binary exists in oxideDir or wasiDir
     const hasWasmInOxide = await fs.exists(`${oxideDir}/tailwindcss-oxide.wasm32-wasi.wasm`).catch(() => false);
     const hasWasmInWasiPkg = await fs.exists(`${wasiDir}/tailwindcss-oxide.wasm32-wasi.wasm`).catch(() => false);
 
     if (hasWasmInOxide) {
-      // @tailwindcss/oxide is the WASI package directly; route index.js to tailwindcss-oxide.wasi.cjs
-      const indexCjs = `module.exports = require('./tailwindcss-oxide.wasi.cjs');\n`;
+      // @tailwindcss/oxide is the WASI package directly; route index.js to tailwindcss-oxide.wasi.cjs with JS Scanner hybrid
+      const indexCjs = `
+const { Scanner: JsScanner } = require('./js-scanner.cjs');
+let WasiScanner = null;
+try {
+  WasiScanner = require('./tailwindcss-oxide.wasi.cjs').Scanner;
+} catch (e) {}
+
+class Scanner {
+  constructor(opts) {
+    const cleanOpts = opts ? { ...opts } : {};
+    if (cleanOpts.sources && Array.isArray(cleanOpts.sources)) {
+      cleanOpts.sources = cleanOpts.sources.map(s => ({
+        base: s.base || '.',
+        pattern: s.pattern || '**/*',
+        negated: Boolean(s.negated)
+      }));
+    }
+    this.opts = cleanOpts;
+    this.js = new JsScanner(cleanOpts);
+    if (WasiScanner) {
+      try { this.wasi = new WasiScanner(cleanOpts); } catch (e) {}
+    }
+  }
+  get files() { return this.js.files; }
+  get globs() { return this.js.globs; }
+  get normalizedSources() { return this.js.normalizedSources; }
+  scan() {
+    const jsCandidates = this.js.scan();
+    let wasiCandidates = [];
+    if (this.wasi) {
+      try { wasiCandidates = this.wasi.scan(); } catch (e) {}
+    }
+    const combined = new Set([...jsCandidates, ...wasiCandidates]);
+    return Array.from(combined);
+  }
+  scanFiles(input) {
+    const jsCandidates = this.js.scanFiles(input);
+    let wasiCandidates = [];
+    if (this.wasi) {
+      try { wasiCandidates = this.wasi.scanFiles(input); } catch (e) {}
+    }
+    const combined = new Set([...jsCandidates, ...wasiCandidates]);
+    return Array.from(combined);
+  }
+  getCandidatesWithPositions(input) {
+    return this.js.getCandidatesWithPositions(input);
+  }
+}
+module.exports = { Scanner };
+module.exports.Scanner = Scanner;
+module.exports.default = { Scanner };
+`;
       await fs.writeFile(oxideIndexPath, indexCjs).catch(() => {});
-      console.log("[ProjectSync] Enabled official @tailwindcss/oxide WASI engine");
+      console.log("[ProjectSync] Enabled official @tailwindcss/oxide WASI engine with JS Scanner hybrid");
       return true;
     }
 
     if (hasWasmInWasiPkg) {
-      // Forward @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi
-      const indexCjs = `module.exports = require('@tailwindcss/oxide-wasm32-wasi');\n`;
+      // Forward @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi with JS Scanner hybrid
+      const indexCjs = `
+const { Scanner: JsScanner } = require('./js-scanner.cjs');
+let WasiScanner = null;
+try {
+  WasiScanner = require('@tailwindcss/oxide-wasm32-wasi').Scanner;
+} catch (e) {}
+
+class Scanner {
+  constructor(opts) {
+    const cleanOpts = opts ? { ...opts } : {};
+    if (cleanOpts.sources && Array.isArray(cleanOpts.sources)) {
+      cleanOpts.sources = cleanOpts.sources.map(s => ({
+        base: s.base || '.',
+        pattern: s.pattern || '**/*',
+        negated: Boolean(s.negated)
+      }));
+    }
+    this.opts = cleanOpts;
+    this.js = new JsScanner(cleanOpts);
+    if (WasiScanner) {
+      try { this.wasi = new WasiScanner(cleanOpts); } catch (e) {}
+    }
+  }
+  get files() { return this.js.files; }
+  get globs() { return this.js.globs; }
+  get normalizedSources() { return this.js.normalizedSources; }
+  scan() {
+    const jsCandidates = this.js.scan();
+    let wasiCandidates = [];
+    if (this.wasi) {
+      try { wasiCandidates = this.wasi.scan(); } catch (e) {}
+    }
+    const combined = new Set([...jsCandidates, ...wasiCandidates]);
+    return Array.from(combined);
+  }
+  scanFiles(input) {
+    const jsCandidates = this.js.scanFiles(input);
+    let wasiCandidates = [];
+    if (this.wasi) {
+      try { wasiCandidates = this.wasi.scanFiles(input); } catch (e) {}
+    }
+    const combined = new Set([...jsCandidates, ...wasiCandidates]);
+    return Array.from(combined);
+  }
+  getCandidatesWithPositions(input) {
+    return this.js.getCandidatesWithPositions(input);
+  }
+}
+module.exports = { Scanner };
+module.exports.Scanner = Scanner;
+module.exports.default = { Scanner };
+`;
       await fs.writeFile(oxideIndexPath, indexCjs).catch(() => {});
-      console.log("[ProjectSync] Forwarded @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi");
+      console.log("[ProjectSync] Forwarded @tailwindcss/oxide to installed @tailwindcss/oxide-wasm32-wasi with JS Scanner hybrid");
       return true;
     }
 
-    // WASM binary not yet downloaded/installed; provide pure JS Scanner fallback
-    const pkgExists = await fs.exists(oxidePkgPath).catch(() => false);
-    if (!pkgExists) {
-      await fs.writeFile(
-        oxidePkgPath,
-        JSON.stringify(
-          {
-            name: "@tailwindcss/oxide",
-            version: "4.0.0",
-            main: "index.js",
-            exports: {
-              ".": {
-                import: "./index.js",
-                require: "./index.js",
-                default: "./index.js",
-              },
-            },
-          },
-          null,
-          2
-        )
-      );
-    }
-
     await fs.writeFile(oxideIndexPath, TAILWIND_OXIDE_JS_SCANNER);
-    console.log("[ProjectSync] Injected @tailwindcss/oxide JS Scanner fallback");
+    console.log("[ProjectSync] Injected @tailwindcss/oxide JS Scanner");
     return true;
   }
   return false;
@@ -902,6 +1114,16 @@ export class ProjectSyncService {
       (p) => p.startsWith("/workspace/resources/") && !p.includes(".git/")
     );
 
+    // Auto-discover template files (resources, app, routes) where Tailwind utility classes reside
+    const templateFiles = allProjectFiles.filter((p) => {
+      if (p.includes(".git/") || p.includes("/storage/") || p.includes("/vendor/")) return false;
+      return (
+        p.startsWith("/workspace/resources/") ||
+        p.startsWith("/workspace/app/") ||
+        p.startsWith("/workspace/routes/")
+      );
+    });
+
     // 3. Discover vendor frontend files if API supports it
     let vendorFrontendFiles: string[] = [];
     if (typeof this.api.listVendorFrontendFiles === "function") {
@@ -909,15 +1131,15 @@ export class ProjectSyncService {
     }
 
     // 4. Dependency-aware reference resolution
-    const queue: string[] = [...existingConfigFiles, ...resourceFiles];
+    const queue: string[] = [...existingConfigFiles, ...templateFiles];
     const visited = new Set<string>();
-    const toSync = new Set<string>(resourceFiles);
+    const toSync = new Set<string>(templateFiles);
     const referencedVendorPkgs = new Set<string>();
 
     const TEXT_EXTS = new Set([
       ".css", ".scss", ".sass", ".less", ".pcss",
       ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx",
-      ".json", ".vue", ".svelte"
+      ".json", ".vue", ".svelte", ".php", ".html"
     ]);
 
     while (queue.length > 0) {
@@ -970,20 +1192,50 @@ export class ProjectSyncService {
             }
           }
         } else {
-          // Concrete file reference
-          toSync.add(resolved);
+          // Check if resolved is a directory reference (e.g. @source '../../../../app/Filament'; or @source '../views';)
+          const isDirInProject = allProjectFiles.some((pf) => pf.startsWith(resolved + "/"));
+          const isDirInVendor = vendorFrontendFiles.some((vf) => vf.startsWith(resolved + "/"));
 
-          if (resolved.startsWith("/workspace/vendor/")) {
-            const vendorRel = resolved.slice("/workspace/vendor/".length);
-            const parts = vendorRel.split("/");
-            if (parts.length >= 2) {
-              referencedVendorPkgs.add(`${parts[0]}/${parts[1]}`);
+          if (isDirInProject || isDirInVendor) {
+            for (const pf of allProjectFiles) {
+              if (pf.startsWith(resolved + "/")) {
+                toSync.add(pf);
+                const ext = pf.slice(pf.lastIndexOf(".")).toLowerCase();
+                if (TEXT_EXTS.has(ext) && !visited.has(pf)) {
+                  queue.push(pf);
+                }
+              }
             }
-          }
+            for (const vf of vendorFrontendFiles) {
+              if (vf.startsWith(resolved + "/")) {
+                toSync.add(vf);
+                const ext = vf.slice(vf.lastIndexOf(".")).toLowerCase();
+                if (TEXT_EXTS.has(ext) && !visited.has(vf)) {
+                  queue.push(vf);
+                }
+                const vendorRel = vf.slice("/workspace/vendor/".length);
+                const parts = vendorRel.split("/");
+                if (parts.length >= 2) {
+                  referencedVendorPkgs.add(`${parts[0]}/${parts[1]}`);
+                }
+              }
+            }
+          } else {
+            // Concrete file reference
+            toSync.add(resolved);
 
-          const ext = resolved.slice(resolved.lastIndexOf(".")).toLowerCase();
-          if (TEXT_EXTS.has(ext) && !visited.has(resolved)) {
-            queue.push(resolved);
+            if (resolved.startsWith("/workspace/vendor/")) {
+              const vendorRel = resolved.slice("/workspace/vendor/".length);
+              const parts = vendorRel.split("/");
+              if (parts.length >= 2) {
+                referencedVendorPkgs.add(`${parts[0]}/${parts[1]}`);
+              }
+            }
+
+            const ext = resolved.slice(resolved.lastIndexOf(".")).toLowerCase();
+            if (TEXT_EXTS.has(ext) && !visited.has(resolved)) {
+              queue.push(resolved);
+            }
           }
         }
       }

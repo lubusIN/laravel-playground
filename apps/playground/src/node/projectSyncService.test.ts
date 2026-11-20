@@ -894,6 +894,38 @@ module.exports = {};
       expect(indexJs).toContain("require('@tailwindcss/oxide-wasm32-wasi')");
     });
 
+    it("ensureTailwindOxideShim unconditionally rewrites pre-existing package.json containing wasi entrypoints to index.js", async () => {
+      const fs = mockRuntime.getFs!();
+      // Simulate npm having installed @tailwindcss/oxide-wasm32-wasi with wasi entrypoints in package.json
+      mockVfs.set(
+        "/project/node_modules/@tailwindcss/oxide/package.json",
+        JSON.stringify({
+          name: "@tailwindcss/oxide-wasm32-wasi",
+          main: "tailwindcss-oxide.wasi.cjs",
+          browser: "tailwindcss-oxide.wasi-browser.js",
+        })
+      );
+      mockVfs.set("/project/node_modules/@tailwindcss/oxide/tailwindcss-oxide.wasm32-wasi.wasm", "wasm-binary-content");
+
+      const injected = await ensureTailwindOxideShim(fs);
+      expect(injected).toBe(true);
+
+      const pkgJson = JSON.parse(mockVfs.get("/project/node_modules/@tailwindcss/oxide/package.json"));
+      expect(pkgJson.main).toBe("index.js");
+      expect(pkgJson.browser).toBe("index.js");
+      expect(pkgJson.module).toBe("index.js");
+      expect(pkgJson.exports["."].import).toBe("./index.js");
+      expect(pkgJson.exports["."].require).toBe("./index.js");
+
+      // Verify forwarders for direct requires of wasi files
+      expect(mockVfs.get("/project/node_modules/@tailwindcss/oxide/tailwindcss-oxide.wasi.cjs")).toContain(
+        "module.exports = require('./index.js')"
+      );
+      expect(mockVfs.get("/project/node_modules/@tailwindcss/oxide/tailwindcss-oxide.wasi-browser.js")).toContain(
+        "module.exports = require('./index.js')"
+      );
+    });
+
     it("ensureLightningCssCompatibility writes napi-wasm and nested fallbacks", async () => {
       const fs = mockRuntime.getFs!();
       mockVfs.set("/project/node_modules/lightningcss/package.json", JSON.stringify({ name: "lightningcss" }));
