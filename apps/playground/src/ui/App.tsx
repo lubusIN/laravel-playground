@@ -2523,10 +2523,20 @@ export function App() {
     function updateStage(
       id: string,
       status: "pending" | "running" | "completed" | "failed" | "skipped",
-      detail?: string
+      detail?: string | null
     ) {
       setGitHubLauncherStages((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, status, detail: detail ?? s.detail } : s))
+        prev.map((s) => {
+          if (s.id !== id) return s;
+          let nextDetail = detail !== undefined ? (detail ?? undefined) : s.detail;
+          if (status === "completed" && detail === undefined) {
+            // Clear transient in-progress strings like "Analyzing..." or anything ending in "..."
+            if (nextDetail && (nextDetail.endsWith("...") || nextDetail === "Analyzing...")) {
+              nextDetail = undefined;
+            }
+          }
+          return { ...s, status, detail: nextDetail };
+        })
       );
     }
 

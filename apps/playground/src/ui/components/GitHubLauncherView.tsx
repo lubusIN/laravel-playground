@@ -25,10 +25,42 @@ export interface GitHubLauncherViewProps {
   onBackToPlayground: () => void;
 }
 
-function formatElapsed(seconds: number): string {
+/**
+ * Format raw repository or project name into a human-readable title.
+ * Example: "gymie" -> "Gymie", "laravel-starter" -> "Laravel Starter".
+ */
+export function formatReadableProjectName(projectName?: string, repo?: string): string {
+  const candidate = (projectName || repo || "").trim();
+  if (!candidate) return "Project";
+
+  // If candidate includes an owner/repo slash, extract repo part
+  const baseName = candidate.includes("/") ? candidate.split("/").pop() || candidate : candidate;
+
+  // Split on dashes, underscores, and dots, capitalize each word
+  const words = baseName
+    .replace(/[-_.]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+
+  const formatted = words.join(" ");
+
+  if (formatted.toLowerCase() === "gymie") return "Gymie";
+  if (formatted.toLowerCase() === "laravel") return "Laravel";
+
+  return formatted || "Project";
+}
+
+/**
+ * Format elapsed seconds as "Elapsed MM:SS".
+ * Example: 11 -> "Elapsed 00:11", 75 -> "Elapsed 01:15".
+ */
+export function formatElapsedTimer(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
-  return `${m}:${s < 10 ? "0" : ""}${s}`;
+  const mm = m < 10 ? `0${m}` : `${m}`;
+  const ss = s < 10 ? `0${s}` : `${s}`;
+  return `Elapsed ${mm}:${ss}`;
 }
 
 export function GitHubLauncherView({
@@ -90,13 +122,14 @@ export function GitHubLauncherView({
         ]
     : stages;
 
-  const displayProjectName = projectName || repo;
+  const displayProjectName = formatReadableProjectName(projectName, repo);
   const hasMeasurableProgress =
     typeof progressPct === "number" && !Number.isNaN(progressPct) && progressPct >= 0 && progressPct <= 100;
+  const elapsedText = formatElapsedTimer(elapsedSeconds);
 
   const statusAnnouncement = error
     ? "Setup encountered an error."
-    : `${currentStepMessage || activeStage?.label || "Preparing workspace"}. ${formatElapsed(elapsedSeconds)} elapsed.`;
+    : `${currentStepMessage || activeStage?.label || "Preparing workspace"}. ${elapsedText}.`;
 
   return (
     <div
@@ -109,20 +142,20 @@ export function GitHubLauncherView({
         {statusAnnouncement}
       </div>
 
-      {/* Centered Main Card (approximately 580px wide) */}
-      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-8 shadow-xs text-center transition-all">
+      {/* Centered Main Card (compact ~580px wide with refined vertical spacing) */}
+      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-5 sm:p-6 shadow-xs text-center transition-all">
         {/* Small Laravel Playground Branding */}
         <div className="flex justify-center">
           <PlaygroundBrand variant="compact" />
         </div>
 
-        {/* Heading */}
-        <h1 className="mt-4 text-xl font-semibold tracking-tight text-zinc-900">
+        {/* Heading with readable project name (e.g. "Getting Gymie ready") */}
+        <h1 className="mt-3 text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
           Getting {displayProjectName} ready
         </h1>
 
-        {/* Repository name and branch below heading */}
-        <div className="mt-1.5 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
+        {/* Repository name, branch, and elapsed timer below heading */}
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5 text-xs text-zinc-500">
           <span className="font-medium text-zinc-700">{owner}/{repo}</span>
           {refName ? (
             <>
@@ -132,24 +165,22 @@ export function GitHubLauncherView({
               </span>
             </>
           ) : null}
+          <span className="text-zinc-300">•</span>
+          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {elapsedText}
+          </span>
         </div>
 
-        {/* Setup information */}
-        <div className="mt-4 rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5 text-center text-xs text-zinc-600 leading-relaxed">
-          {isReturningVisit ? (
-            <span>Restoring your saved project.</span>
-          ) : (
-            <span>
-              The first setup may take a few minutes.
-              <br />
-              Your project will be saved in this browser.
-            </span>
-          )}
-        </div>
+        {/* Subtle single-line setup information (replaces large bulky box) */}
+        <p className="mt-2 text-xs text-zinc-500 text-center">
+          {isReturningVisit
+            ? "Restoring your saved project."
+            : "The first setup may take a few minutes. Your project will be saved in this browser."}
+        </p>
 
         {/* Error Section */}
-        {error ? (
-          <div className="mt-5 rounded-lg border border-red-200 bg-red-50/80 p-4 text-left">
+        {error && (
+          <div className="mt-3.5 rounded-lg border border-red-200 bg-red-50/80 p-3.5 text-left">
             <div className="flex items-start gap-2.5">
               <svg className="w-4 h-4 text-[#EF3028] shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
                 <path
@@ -187,44 +218,11 @@ export function GitHubLauncherView({
               </div>
             </div>
           </div>
-        ) : (
-          /* Normal Progress Feedback */
-          <div className="mt-5 space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-zinc-800 truncate pr-2">
-                {currentStepMessage || activeStage?.label || "Preparing workspace..."}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                {hasMeasurableProgress ? (
-                  <span className="font-mono text-xs font-semibold tabular-nums text-zinc-700">
-                    {Math.round(progressPct!)}%
-                  </span>
-                ) : null}
-                <span className="font-mono text-[11px] text-zinc-400 tabular-nums" title="Elapsed time">
-                  {formatElapsed(elapsedSeconds)}
-                </span>
-              </div>
-            </div>
-
-            {/* Progress Bar: Measurable progress only, never invented percentages */}
-            {hasMeasurableProgress ? (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
-                <div
-                  className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
-                  style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
-                />
-              </div>
-            ) : (
-              <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100">
-                <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
-              </div>
-            )}
-          </div>
         )}
 
-        {/* Setup Stages List */}
-        <div className="mt-6 border-t border-zinc-100 pt-5">
-          <ol className="space-y-2 text-xs text-left" aria-label="Setup stages">
+        {/* Setup Stages Checklist (No duplicate progress header; active step contains current operation & progress bar) */}
+        <div className="mt-3.5 border-t border-zinc-100 pt-3">
+          <ol className="space-y-1.5 text-xs text-left" aria-label="Setup stages">
             {displayStages.map((stage) => {
               const isRunning = stage.status === "running";
               const isCompleted = stage.status === "completed";
@@ -232,25 +230,75 @@ export function GitHubLauncherView({
               const isSkipped = stage.status === "skipped";
               const isPending = stage.status === "pending";
 
+              // Suppress transient running strings (like "Analyzing...") on completed steps
+              const isTransientDetail = stage.detail && (stage.detail.endsWith("...") || stage.detail === "Analyzing...");
+              const displayDetail = isCompleted && isTransientDetail ? null : stage.detail;
+
+              if (isRunning) {
+                return (
+                  <li
+                    key={stage.id}
+                    className="bg-zinc-50 border border-zinc-200/90 rounded-lg p-2.5 sm:p-3 transition-all"
+                  >
+                    <div className="flex items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="shrink-0 flex items-center justify-center w-4 h-4">
+                          <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                            <path
+                              className="opacity-90"
+                              fill="currentColor"
+                              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                            />
+                          </svg>
+                        </span>
+                        <span className="font-semibold text-zinc-900 truncate">
+                          {stage.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {hasMeasurableProgress ? (
+                          <span className="font-mono text-xs font-semibold tabular-nums text-zinc-700">
+                            {Math.round(progressPct!)}%
+                          </span>
+                        ) : null}
+                        <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                          {elapsedText}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Current operation description inside active step */}
+                    <div className="mt-1 pl-6.5 text-[11px] text-zinc-600 truncate">
+                      {currentStepMessage || stage.detail || "Working…"}
+                    </div>
+
+                    {/* Progress bar inside active step (measurable only, otherwise clean indeterminate line) */}
+                    <div className="mt-1.5 pl-6.5">
+                      {hasMeasurableProgress ? (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
+                          <div
+                            className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                            style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200/80">
+                          <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                );
+              }
+
               return (
                 <li
                   key={stage.id}
-                  className={`flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg transition-colors ${
-                    isRunning ? "bg-zinc-50 border border-zinc-200/80" : "border border-transparent"
-                  }`}
+                  className="flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-md transition-colors"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="shrink-0 flex items-center justify-center w-4 h-4">
-                      {isRunning && (
-                        <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
-                          <path
-                            className="opacity-90"
-                            fill="currentColor"
-                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                          />
-                        </svg>
-                      )}
                       {isCompleted && (
                         <svg className="h-4 w-4 text-emerald-600" viewBox="0 0 20 20" fill="currentColor">
                           <path
@@ -278,15 +326,11 @@ export function GitHubLauncherView({
                     </span>
                     <span
                       className={`truncate ${
-                        isRunning
-                          ? "font-semibold text-zinc-900"
-                          : isCompleted
-                          ? "text-zinc-600"
+                        isCompleted
+                          ? "text-zinc-600 font-normal"
                           : isFailed
                           ? "font-semibold text-[#EF3028]"
-                          : isSkipped
-                          ? "text-zinc-400"
-                          : "text-zinc-400"
+                          : "text-zinc-400 font-normal"
                       }`}
                     >
                       {stage.label}
@@ -299,9 +343,9 @@ export function GitHubLauncherView({
                         Skipped
                       </span>
                     )}
-                    {stage.detail && !isSkipped && (
+                    {displayDetail && !isSkipped && (
                       <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
-                        {stage.detail}
+                        {displayDetail}
                       </span>
                     )}
                   </div>
@@ -312,7 +356,7 @@ export function GitHubLauncherView({
         </div>
 
         {/* Collapsible Technical Details (Commit SHA, preview route, logs) */}
-        <div className="mt-5 border-t border-zinc-100 pt-4">
+        <div className="mt-3.5 border-t border-zinc-100 pt-3">
           <button
             type="button"
             onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
@@ -339,7 +383,7 @@ export function GitHubLauncherView({
           </button>
 
           {showTechnicalDetails && (
-            <div className="mt-3.5 space-y-3 text-left">
+            <div className="mt-2.5 space-y-2.5 text-left">
               {/* Technical Metadata Grid */}
               <div className="grid grid-cols-2 gap-2 text-[11px] bg-zinc-50 border border-zinc-100 rounded-lg p-2.5">
                 <div>
@@ -363,7 +407,7 @@ export function GitHubLauncherView({
               {/* Real Setup Logs Container */}
               <div
                 ref={logContainerRef}
-                className="h-44 w-full overflow-y-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text"
+                className="h-36 w-full overflow-y-auto rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text"
               >
                 {logs.length === 0 ? (
                   <div className="text-zinc-500 italic">Waiting for setup output…</div>
