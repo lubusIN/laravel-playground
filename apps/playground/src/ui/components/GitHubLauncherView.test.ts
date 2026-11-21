@@ -38,192 +38,233 @@ describe("GitHubLauncherView UX Refinements", () => {
     });
   });
 
-  it("renders readable heading 'Getting Gymie ready' while preserving repository name separately", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      projectName: "gymie",
-      refName: "3.x",
-      commitSha: "95066e80eba6cb022013e9c23720d71b7e6c353e",
-      targetPath: "/login",
-      stages: default6Stages,
-      currentStepMessage: "Installing Composer packages...",
-      progressPct: null,
-      logs: ["Composer: Installing dependencies..."],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+  describe("First-Time Setup Layout", () => {
+    it("renders restored original visual hierarchy, spacing, and checklist", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        projectName: "gymie",
+        refName: "3.x",
+        commitSha: "95066e80eba6cb022013e9c23720d71b7e6c353e",
+        targetPath: "/login",
+        isReturningVisit: false,
+        stages: default6Stages,
+        currentStepMessage: "Installing Composer packages...",
+        progressPct: null,
+        logs: ["Composer: Installing dependencies..."],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
 
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
 
-    // Readable project name heading
-    expect(html).toContain("Getting Gymie ready");
-    // Original repository name and ref preserved separately
-    expect(html).toContain("lubusIN/gymie");
-    expect(html).toContain("3.x");
-    // Timer displayed in Elapsed MM:SS format
-    expect(html).toContain("Elapsed 00:00");
+      // Heading: "Getting Gymie ready"
+      expect(html).toContain("Getting Gymie ready");
+      // Repository and branch below heading
+      expect(html).toContain("lubusIN/gymie");
+      expect(html).toContain("3.x");
+
+      // Original informative setup box
+      expect(html).toContain("The first setup may take a few minutes.");
+      expect(html).toContain("Your project will be saved in this browser.");
+      expect(html).toContain("rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5");
+
+      // Progress operation and timer
+      expect(html).toContain("Installing Composer packages...");
+      expect(html).toContain("Elapsed 00:00");
+
+      // Original card sizing & padding (580px wide with p-6 sm:p-8)
+      expect(html).toContain("max-w-[580px]");
+      expect(html).toContain("p-6 sm:p-8");
+
+      // Six-stage checklist rendered
+      expect(html).toContain("Download project");
+      expect(html).toContain("Import files");
+      expect(html).toContain("Install dependencies");
+      expect(html).toContain("Configure application");
+      expect(html).toContain("Build assets");
+      expect(html).toContain("Start preview");
+
+      // Technical details collapsed
+      expect(html).toContain("Technical details");
+    });
+
+    it("fixes inconsistent statuses: completed steps do not show 'Analyzing...'", () => {
+      const stagesWithStaleDetail: GitHubLauncherStage[] = [
+        { id: "download", label: "Download project", status: "completed", detail: "5.4 MB" },
+        { id: "import_files", label: "Import files", status: "completed", detail: "Analyzing..." },
+        { id: "dependencies", label: "Install dependencies", status: "running" },
+        { id: "configure", label: "Configure application", status: "pending" },
+        { id: "assets", label: "Build assets", status: "pending" },
+        { id: "preview", label: "Start preview", status: "pending" },
+      ];
+
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: false,
+        stages: stagesWithStaleDetail,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+
+      // Stale "Analyzing..." detail must NOT be rendered on completed step
+      expect(html).not.toContain("Analyzing...");
+      // Legitimate detail like "5.4 MB" on completed download remains visible
+      expect(html).toContain("5.4 MB");
+    });
+
+    it("never shows a fake progress percentage when progress is indeterminate", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: false,
+        stages: default6Stages,
+        currentStepMessage: "Running database migrations...",
+        progressPct: null,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+
+      // No percentage strings like 45% or 0%
+      expect(html).not.toMatch(/\b\d+%\b/);
+      // Indeterminate pulse line is used
+      expect(html).toContain("animate-pulse");
+    });
+
+    it("displays actual measurable percentage when progress is available", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: false,
+        stages: default6Stages,
+        currentStepMessage: "Downloading repository archive...",
+        progressPct: 73,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      expect(html).toContain("73%");
+      expect(html).toContain('style="width:73%"');
+    });
+
+    it("handles setup errors with short understandable message and action buttons", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "unknown",
+        repo: "non-existent",
+        isReturningVisit: false,
+        stages: [{ id: "download", label: "Download project", status: "failed" }],
+        error: 'Repository "unknown/non-existent" was not found or is private.',
+        logs: ["404 Not Found"],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+
+      expect(html).toContain("Setup failed");
+      expect(html).toContain('Repository &quot;unknown/non-existent&quot; was not found or is private.');
+      expect(html).toContain("Retry Setup");
+      expect(html).toContain("Open Playground");
+    });
   });
 
-  it("moves current operation and progress bar inside the active step (no duplicate progress section)", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      stages: default6Stages,
-      currentStepMessage: "Resolving and downloading Composer packages...",
-      progressPct: null,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+  describe("Cached Project Restoration Layout", () => {
+    it("renders separate compact layout without checklist or duplicate timers", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        projectName: "gymie",
+        refName: "3.x",
+        commitSha: "95066e80eba6cb022013e9c23720d71b7e6c353e",
+        targetPath: "/login",
+        isReturningVisit: true,
+        stages: default6Stages,
+        currentStepMessage: "Restoring your saved project...",
+        progressPct: null,
+        logs: ["Snapshot restored successfully."],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
 
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
 
-    // Current operation is displayed inside the active step container
-    expect(html).toContain("Resolving and downloading Composer packages...");
-    // Active running step contains the spinner and active styling
-    expect(html).toContain("animate-spin");
-    expect(html).toContain("#EF3028");
+      // Heading: "Opening Gymie"
+      expect(html).toContain("Opening Gymie");
+      expect(html).not.toContain("Getting Gymie ready");
 
-    // The checklist contains all 6 steps
-    expect(html).toContain("Download project");
-    expect(html).toContain("Import files");
-    expect(html).toContain("Install dependencies");
-    expect(html).toContain("Configure application");
-    expect(html).toContain("Build assets");
-    expect(html).toContain("Start preview");
-  });
+      // Repository and branch below heading
+      expect(html).toContain("lubusIN/gymie");
+      expect(html).toContain("3.x");
 
-  it("replaces large introductory information box with a subtle single-line message", () => {
-    const firstVisitProps: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      isReturningVisit: false,
-      stages: default6Stages,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+      // Compact card sizing: max-w-[460px] p-6 sm:p-7 (smaller than installation screen)
+      expect(html).toContain("max-w-[460px]");
+      expect(html).toContain("p-6 sm:p-7");
 
-    const firstVisitHtml = renderToStaticMarkup(React.createElement(GitHubLauncherView, firstVisitProps));
-    expect(firstVisitHtml).toContain("The first setup may take a few minutes. Your project will be saved in this browser.");
-    // Should NOT have the bulky bg-zinc-50 border box wrapper for the intro
-    expect(firstVisitHtml).not.toContain("rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5");
+      // One status message
+      expect(html).toContain("Restoring your saved project...");
 
-    const cachedVisitProps: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      isReturningVisit: true,
-      stages: default6Stages,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+      // One elapsed timer
+      expect(html).toContain("Elapsed 00:00");
 
-    const cachedHtml = renderToStaticMarkup(React.createElement(GitHubLauncherView, cachedVisitProps));
-    expect(cachedHtml).toContain("Restoring your saved project.");
-  });
+      // One progress indicator
+      expect(html).toContain("animate-pulse");
 
-  it("fixes inconsistent statuses: completed steps do not show 'Analyzing...'", () => {
-    const stagesWithStaleDetail: GitHubLauncherStage[] = [
-      { id: "download", label: "Download project", status: "completed", detail: "5.4 MB" },
-      { id: "import_files", label: "Import files", status: "completed", detail: "Analyzing..." }, // Stale running detail
-      { id: "dependencies", label: "Install dependencies", status: "running" },
-      { id: "configure", label: "Configure application", status: "pending" },
-      { id: "assets", label: "Build assets", status: "pending" },
-      { id: "preview", label: "Start preview", status: "pending" },
-    ];
+      // Collapsible technical details present
+      expect(html).toContain("Technical details");
 
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      stages: stagesWithStaleDetail,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+      // NO checklist! (neither 6-step checklist nor 2-step checklist)
+      expect(html).not.toContain('<ol class="space-y-2');
+      expect(html).not.toContain("Download project");
+      expect(html).not.toContain("Install dependencies");
+      expect(html).not.toContain("Restore project");
+      expect(html).not.toContain("Start preview");
 
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      // NO large introductory box or highlighted progress card
+      expect(html).not.toContain("The first setup may take a few minutes.");
+    });
 
-    // Stale "Analyzing..." detail must NOT be rendered on completed step
-    expect(html).not.toContain("Analyzing...");
-    // Legitimate detail like "5.4 MB" on completed download remains visible
-    expect(html).toContain("5.4 MB");
-  });
+    it("displays measurable progress on cached restoration when progressPct is provided", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: true,
+        stages: default6Stages,
+        progressPct: 85,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
 
-  it("never shows a fake progress percentage when progress is indeterminate", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      stages: default6Stages,
-      currentStepMessage: "Running database migrations...",
-      progressPct: null, // Indeterminate progress
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      expect(html).toContain('style="width:85%"');
+    });
 
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+    it("handles cached restoration errors gracefully", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: true,
+        stages: default6Stages,
+        error: "Snapshot storage corrupted or expired.",
+        logs: ["Error: IndexedDB transaction failed."],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
 
-    // No percentage strings like 45% or 0%
-    expect(html).not.toMatch(/\b\d+%\b/);
-    // Indeterminate pulse line is used
-    expect(html).toContain("animate-pulse");
-  });
-
-  it("displays actual measurable percentage when progress is available", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      stages: default6Stages,
-      currentStepMessage: "Downloading repository archive...",
-      progressPct: 73,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
-
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
-    expect(html).toContain("73%");
-    expect(html).toContain('style="width:73%"');
-  });
-
-  it("has compact padding and layout (~15-20% more compact)", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "lubusIN",
-      repo: "gymie",
-      stages: default6Stages,
-      logs: [],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
-
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
-
-    // Compact card padding: p-5 sm:p-6 instead of p-6 sm:p-8
-    expect(html).toContain("p-5 sm:p-6");
-    expect(html).toContain("max-w-[580px]");
-    expect(html).toContain("bg-white");
-    expect(html).toContain('role="status"');
-    expect(html).toContain('aria-live="polite"');
-  });
-
-  it("handles errors gracefully with short understandable message and action buttons", () => {
-    const props: GitHubLauncherViewProps = {
-      owner: "unknown",
-      repo: "non-existent",
-      stages: [{ id: "download", label: "Download project", status: "failed" }],
-      error: 'Repository "unknown/non-existent" was not found or is private.',
-      logs: ["404 Not Found"],
-      onRetry: vi.fn(),
-      onBackToPlayground: vi.fn(),
-    };
-
-    const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
-
-    expect(html).toContain("Setup failed");
-    expect(html).toContain('Repository &quot;unknown/non-existent&quot; was not found or is private.');
-    expect(html).toContain("Retry Setup");
-    expect(html).toContain("Open Playground");
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+      expect(html).toContain("Restoration issue");
+      expect(html).toContain("Snapshot storage corrupted or expired.");
+      expect(html).toContain("Retry");
+      expect(html).toContain("Open Playground");
+    });
   });
 });
