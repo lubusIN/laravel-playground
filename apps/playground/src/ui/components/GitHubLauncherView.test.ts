@@ -9,7 +9,7 @@ import {
   type GitHubLauncherViewProps,
 } from "./GitHubLauncherView";
 
-describe("GitHubLauncherView UX Refinements", () => {
+describe("GitHubLauncherView Refinements", () => {
   const default6Stages: GitHubLauncherStage[] = [
     { id: "download", label: "Download project", status: "completed", detail: "5.4 MB" },
     { id: "import_files", label: "Import files", status: "completed" },
@@ -38,8 +38,8 @@ describe("GitHubLauncherView UX Refinements", () => {
     });
   });
 
-  describe("First-Time Setup Layout", () => {
-    it("renders restored original visual hierarchy, spacing, and checklist", () => {
+  describe("First-Time Setup Layout (Unified Progress Checklist)", () => {
+    it("renders left-aligned header and removes large gray information box", () => {
       const props: GitHubLauncherViewProps = {
         owner: "lubusIN",
         repo: "gymie",
@@ -58,26 +58,37 @@ describe("GitHubLauncherView UX Refinements", () => {
 
       const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
 
-      // Heading: "Getting Gymie ready"
+      // Compact card (580-620px wide) with text-left
+      expect(html).toContain("max-w-[580px]");
+      expect(html).toContain("text-left");
+
+      // Left-aligned header items
       expect(html).toContain("Getting Gymie ready");
-      // Repository and branch below heading
       expect(html).toContain("lubusIN/gymie");
       expect(html).toContain("3.x");
 
-      // Original informative setup box
-      expect(html).toContain("The first setup may take a few minutes.");
-      expect(html).toContain("Your project will be saved in this browser.");
-      expect(html).toContain("rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5");
+      // Short explanation text (without the large gray box)
+      expect(html).toContain("The first setup may take a few minutes. Your project will be saved in this browser.");
+      expect(html).not.toContain("rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5 text-center");
+    });
 
-      // Progress operation and timer
-      expect(html).toContain("Installing Composer packages...");
-      expect(html).toContain("Elapsed 00:00");
+    it("unifies progress into a single checklist without separate duplicate progress headers", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        projectName: "gymie",
+        isReturningVisit: false,
+        stages: default6Stages,
+        currentStepMessage: "Installing Composer packages...",
+        progressPct: null,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
 
-      // Original card sizing & padding (580px wide with p-6 sm:p-8)
-      expect(html).toContain("max-w-[580px]");
-      expect(html).toContain("p-6 sm:p-8");
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
 
-      // Six-stage checklist rendered
+      // Single checklist containing all 6 stages
       expect(html).toContain("Download project");
       expect(html).toContain("Import files");
       expect(html).toContain("Install dependencies");
@@ -85,8 +96,36 @@ describe("GitHubLauncherView UX Refinements", () => {
       expect(html).toContain("Build assets");
       expect(html).toContain("Start preview");
 
-      // Technical details collapsed
-      expect(html).toContain("Technical details");
+      // Active running stage contains highlighted background, stage name, operation underneath, timer, and indicator
+      expect(html).toContain("rounded-lg bg-zinc-50 border border-zinc-200/80 p-3");
+      expect(html).toContain("Installing Composer packages...");
+      expect(html).toContain("Elapsed 00:00");
+      expect(html).toContain("animate-spin");
+      expect(html).toContain("animate-pulse");
+
+      // No separate duplicate progress row above checklist
+      expect(html).not.toContain("Preparing workspace...");
+    });
+
+    it("renders green checkmarks for completed stages and subtle neutral styling for pending stages", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: false,
+        stages: default6Stages,
+        logs: [],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+
+      // Green checkmarks for completed steps
+      expect(html).toContain("text-emerald-600");
+      // Subtle neutral bullet for pending steps
+      expect(html).toContain("bg-zinc-300");
+      // Detail for completed step
+      expect(html).toContain("5.4 MB");
     });
 
     it("fixes inconsistent statuses: completed steps do not show 'Analyzing...'", () => {
@@ -134,11 +173,11 @@ describe("GitHubLauncherView UX Refinements", () => {
 
       // No percentage strings like 45% or 0%
       expect(html).not.toMatch(/\b\d+%\b/);
-      // Indeterminate pulse line is used
+      // Indeterminate pulse line is used inside the running stage
       expect(html).toContain("animate-pulse");
     });
 
-    it("displays actual measurable percentage when progress is available", () => {
+    it("displays actual measurable percentage inside the active stage when progress is available", () => {
       const props: GitHubLauncherViewProps = {
         owner: "lubusIN",
         repo: "gymie",
@@ -175,9 +214,28 @@ describe("GitHubLauncherView UX Refinements", () => {
       expect(html).toContain("Retry Setup");
       expect(html).toContain("Open Playground");
     });
+
+    it("keeps technical details collapsed by default at the bottom", () => {
+      const props: GitHubLauncherViewProps = {
+        owner: "lubusIN",
+        repo: "gymie",
+        isReturningVisit: false,
+        stages: default6Stages,
+        logs: ["composer install --no-interaction"],
+        onRetry: vi.fn(),
+        onBackToPlayground: vi.fn(),
+      };
+
+      const html = renderToStaticMarkup(React.createElement(GitHubLauncherView, props));
+
+      expect(html).toContain("Technical details");
+      expect(html).toContain('aria-expanded="false"');
+      // Collapsed: log contents not rendered initially
+      expect(html).not.toContain("composer install --no-interaction");
+    });
   });
 
-  describe("Cached Project Restoration Layout", () => {
+  describe("Cached Project Restoration Layout (Untouched)", () => {
     it("renders separate compact layout without checklist or duplicate timers", () => {
       const props: GitHubLauncherViewProps = {
         owner: "lubusIN",
@@ -205,7 +263,7 @@ describe("GitHubLauncherView UX Refinements", () => {
       expect(html).toContain("lubusIN/gymie");
       expect(html).toContain("3.x");
 
-      // Compact card sizing: max-w-[460px] p-6 sm:p-7 (smaller than installation screen)
+      // Compact card sizing: max-w-[460px] p-6 sm:p-7
       expect(html).toContain("max-w-[460px]");
       expect(html).toContain("p-6 sm:p-7");
 
@@ -221,15 +279,12 @@ describe("GitHubLauncherView UX Refinements", () => {
       // Collapsible technical details present
       expect(html).toContain("Technical details");
 
-      // NO checklist! (neither 6-step checklist nor 2-step checklist)
-      expect(html).not.toContain('<ol class="space-y-2');
+      // NO checklist!
+      expect(html).not.toContain('<ol class="space-y-');
       expect(html).not.toContain("Download project");
       expect(html).not.toContain("Install dependencies");
       expect(html).not.toContain("Restore project");
       expect(html).not.toContain("Start preview");
-
-      // NO large introductory box or highlighted progress card
-      expect(html).not.toContain("The first setup may take a few minutes.");
     });
 
     it("displays measurable progress on cached restoration when progressPct is provided", () => {

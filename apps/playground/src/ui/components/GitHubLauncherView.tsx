@@ -289,7 +289,7 @@ export function GitHubLauncherView({
   }
 
   // ---------------------------------------------------------------------------
-  // LAYOUT 2: FIRST-TIME INSTALLATION (Restored original spacing & hierarchy)
+  // LAYOUT 2: FIRST-TIME INSTALLATION (Unified progress checklist)
   // ---------------------------------------------------------------------------
   return (
     <div
@@ -302,20 +302,20 @@ export function GitHubLauncherView({
         {statusAnnouncement}
       </div>
 
-      {/* Centered Main Card (standard ~580px wide with original comfortable padding) */}
-      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-8 shadow-xs text-center transition-all">
-        {/* Small Laravel Playground Branding */}
-        <div className="flex justify-center">
+      {/* Main Card (approximately 580–620px wide, compact padding) */}
+      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-left transition-all">
+        {/* Left-aligned Header: Branding */}
+        <div className="flex items-center">
           <PlaygroundBrand variant="compact" />
         </div>
 
         {/* Heading: "Getting {displayProjectName} ready" */}
-        <h1 className="mt-4 text-xl font-semibold tracking-tight text-zinc-900">
+        <h1 className="mt-3.5 text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
           Getting {displayProjectName} ready
         </h1>
 
-        {/* Repository name and branch below heading */}
-        <div className="mt-1.5 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
+        {/* Repository name and branch */}
+        <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
           <span className="font-medium text-zinc-700">{owner}/{repo}</span>
           {refName ? (
             <>
@@ -327,12 +327,10 @@ export function GitHubLauncherView({
           ) : null}
         </div>
 
-        {/* Setup information box */}
-        <div className="mt-4 rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5 text-center text-xs text-zinc-600 leading-relaxed">
-          The first setup may take a few minutes.
-          <br />
-          Your project will be saved in this browser.
-        </div>
+        {/* Short first-time setup explanation */}
+        <p className="mt-2 text-xs text-zinc-500 leading-relaxed">
+          The first setup may take a few minutes. Your project will be saved in this browser.
+        </p>
 
         {/* Error Section */}
         {error ? (
@@ -374,44 +372,11 @@ export function GitHubLauncherView({
               </div>
             </div>
           </div>
-        ) : (
-          /* Normal Progress Feedback (Operation + timer on top, progress bar below) */
-          <div className="mt-5 space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-zinc-800 truncate pr-2">
-                {currentStepMessage || activeStage?.label || "Preparing workspace..."}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                {hasMeasurableProgress ? (
-                  <span className="font-mono text-xs font-semibold tabular-nums text-zinc-700">
-                    {Math.round(progressPct!)}%
-                  </span>
-                ) : null}
-                <span className="font-mono text-[11px] text-zinc-400 tabular-nums" title="Elapsed time">
-                  {elapsedText}
-                </span>
-              </div>
-            </div>
+        ) : null}
 
-            {/* Progress Bar: Measurable progress only, never invented percentages */}
-            {hasMeasurableProgress ? (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
-                <div
-                  className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
-                  style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
-                />
-              </div>
-            ) : (
-              <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100">
-                <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Six-step Checklist */}
-        <div className="mt-6 border-t border-zinc-100 pt-5">
-          <ol className="space-y-2 text-xs text-left" aria-label="Setup stages">
+        {/* ONE unified progress checklist */}
+        <div className="mt-5 border-t border-zinc-100 pt-4">
+          <ol className="space-y-1.5 text-xs text-left" aria-label="Setup stages">
             {stages.map((stage) => {
               const isRunning = stage.status === "running";
               const isCompleted = stage.status === "completed";
@@ -423,25 +388,79 @@ export function GitHubLauncherView({
               const isTransientDetail = stage.detail && (stage.detail.endsWith("...") || stage.detail === "Analyzing...");
               const displayDetail = isCompleted && isTransientDetail ? null : stage.detail;
 
+              // -----------------------------------------------------------------
+              // Running stage: subtle highlighted background, stage name,
+              // current operation underneath, elapsed time, progress indicator.
+              // -----------------------------------------------------------------
+              if (isRunning) {
+                return (
+                  <li
+                    key={stage.id}
+                    className="rounded-lg bg-zinc-50 border border-zinc-200/80 p-3 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="shrink-0 flex items-center justify-center w-4 h-4">
+                          <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                            <path
+                              className="opacity-90"
+                              fill="currentColor"
+                              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                            />
+                          </svg>
+                        </span>
+                        <span className="font-semibold text-zinc-900 truncate">
+                          {stage.label}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {hasMeasurableProgress ? (
+                          <span className="font-mono text-[11px] font-semibold tabular-nums text-zinc-700">
+                            {Math.round(progressPct!)}%
+                          </span>
+                        ) : null}
+                        <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                          {elapsedText}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Current operation underneath */}
+                    <div className="mt-1.5 pl-[26px] text-[11px] text-zinc-600 truncate">
+                      {currentStepMessage || stage.detail || "Working…"}
+                    </div>
+
+                    {/* Progress indicator inside this stage */}
+                    <div className="mt-2 pl-[26px]">
+                      {hasMeasurableProgress ? (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
+                          <div
+                            className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                            style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200/80">
+                          <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                );
+              }
+
+              // -----------------------------------------------------------------
+              // Standard step (Completed, Pending, Skipped, or Failed)
+              // -----------------------------------------------------------------
               return (
                 <li
                   key={stage.id}
-                  className={`flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg transition-colors ${
-                    isRunning ? "bg-zinc-50 border border-zinc-200/80" : "border border-transparent"
-                  }`}
+                  className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg border border-transparent transition-colors"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="shrink-0 flex items-center justify-center w-4 h-4">
-                      {isRunning && (
-                        <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
-                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
-                          <path
-                            className="opacity-90"
-                            fill="currentColor"
-                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                          />
-                        </svg>
-                      )}
                       {isCompleted && (
                         <svg className="h-4 w-4 text-emerald-600" viewBox="0 0 20 20" fill="currentColor">
                           <path
@@ -464,20 +483,18 @@ export function GitHubLauncherView({
                         <span className="w-2.5 h-0.5 bg-zinc-300 rounded" title="Skipped" />
                       )}
                       {isPending && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-200" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-300" />
                       )}
                     </span>
                     <span
                       className={`truncate ${
-                        isRunning
-                          ? "font-semibold text-zinc-900"
-                          : isCompleted
-                          ? "text-zinc-600"
+                        isCompleted
+                          ? "text-zinc-600 font-normal"
                           : isFailed
                           ? "font-semibold text-[#EF3028]"
                           : isSkipped
-                          ? "text-zinc-400"
-                          : "text-zinc-400"
+                          ? "text-zinc-400 font-normal"
+                          : "text-zinc-400 font-normal"
                       }`}
                     >
                       {stage.label}
