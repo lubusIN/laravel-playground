@@ -205,8 +205,8 @@ return array(
       await page.goto(launchUrl, { waitUntil: "domcontentloaded" });
 
       // Verify launcher UI components
-      await page.waitForSelector("text=Preparing Laravel Project", { timeout: 15_000 });
-      console.log("  ✓ 'Preparing Laravel Project' launcher screen active");
+      await page.waitForSelector("[data-testid='github-launcher-view']", { timeout: 15_000 });
+      console.log("  ✓ Launcher screen active");
 
       // Verify repository pills
       await page.waitForSelector("text=acme-corp/laravel-starter", { timeout: 10_000 });
@@ -214,7 +214,7 @@ return array(
       console.log("  ✓ Repository badge and ref pill visible");
 
       // Verify log drawer toggle
-      const logToggleBtn = page.locator("button:has-text('View Setup Logs')");
+      const logToggleBtn = page.locator("button:has-text('Technical details'), button:has-text('View Setup Logs')").first();
       await logToggleBtn.waitFor({ state: "visible", timeout: 5000 });
       await logToggleBtn.click();
       console.log("  ✓ Logs drawer toggle functional");

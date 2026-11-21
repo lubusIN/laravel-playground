@@ -90,3 +90,4 @@ describe("GitHub Demo Launcher — Workspace Restoration & Preview Regression", 
     expect(content).toContain("Route::get('/login'");
   });
 });
+

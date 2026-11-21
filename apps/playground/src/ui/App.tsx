@@ -349,13 +349,12 @@ export function App() {
   const [gitHubLauncherParams, setGitHubLauncherParams] = useState<GitHubLauncherParams | null>(initialLauncherParams);
   const [gitHubLauncherResolution, setGitHubLauncherResolution] = useState<GitHubRepoResolution | null>(null);
   const [gitHubLauncherStages, setGitHubLauncherStages] = useState<GitHubLauncherStage[]>(() => [
-    { id: "resolve", label: "Resolving repository...", status: "running" },
-    { id: "download", label: "Downloading repository...", status: "pending" },
-    { id: "composer_install", label: "Installing dependencies...", status: "pending" },
-    { id: "prepare_env", label: "Configuring environment...", status: "pending" },
-    { id: "database", label: "Preparing database...", status: "pending" },
-    { id: "assets", label: "Building assets...", status: "pending" },
-    { id: "preview", label: "Starting preview...", status: "pending" },
+    { id: "download", label: "Download project", status: "running" },
+    { id: "import_files", label: "Import files", status: "pending" },
+    { id: "dependencies", label: "Install dependencies", status: "pending" },
+    { id: "configure", label: "Configure application", status: "pending" },
+    { id: "assets", label: "Build assets", status: "pending" },
+    { id: "preview", label: "Start preview", status: "pending" },
   ]);
   const [gitHubLauncherStepMsg, setGitHubLauncherStepMsg] = useState<string>("Resolving repository information...");
   const [gitHubLauncherProgress, setGitHubLauncherProgress] = useState<number | null>(null);
@@ -2512,17 +2511,20 @@ export function App() {
     setAppScreen("github-launcher");
 
     const initialStages: GitHubLauncherStage[] = [
-      { id: "resolve", label: "Resolving repository...", status: "running" },
-      { id: "download", label: "Downloading repository...", status: "pending" },
-      { id: "composer_install", label: "Installing dependencies...", status: "pending" },
-      { id: "prepare_env", label: "Configuring environment...", status: "pending" },
-      { id: "database", label: "Preparing database...", status: "pending" },
-      { id: "assets", label: "Building assets...", status: "pending" },
-      { id: "preview", label: "Starting preview...", status: "pending" },
+      { id: "download", label: "Download project", status: "running" },
+      { id: "import_files", label: "Import files", status: "pending" },
+      { id: "dependencies", label: "Install dependencies", status: "pending" },
+      { id: "configure", label: "Configure application", status: "pending" },
+      { id: "assets", label: "Build assets", status: "pending" },
+      { id: "preview", label: "Start preview", status: "pending" },
     ];
     setGitHubLauncherStages(initialStages);
 
-    function updateStage(id: string, status: "pending" | "running" | "completed" | "failed", detail?: string) {
+    function updateStage(
+      id: string,
+      status: "pending" | "running" | "completed" | "failed" | "skipped",
+      detail?: string
+    ) {
       setGitHubLauncherStages((prev) =>
         prev.map((s) => (s.id === id ? { ...s, status, detail: detail ?? s.detail } : s))
       );
@@ -2557,7 +2559,6 @@ export function App() {
 
       const resolution = await resolveGitHubRepoAndCommit(params.owner, params.repo, params.ref, composerProxyBase);
       setGitHubLauncherResolution(resolution);
-      updateStage("resolve", "completed", resolution.commitSha.slice(0, 7));
       appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
 
       // 3. RETURNING VISIT CHECK:
@@ -2577,12 +2578,12 @@ export function App() {
           appendLauncherLog(`Found valid saved workspace for ${params.owner}/${params.repo} (${savedProject.snapshotName}). Restoring...`);
           setIsReturningVisit(true);
 
-          updateStage("download", "completed", "Cached");
-          updateStage("composer_install", "completed", "Restored");
-          updateStage("prepare_env", "completed", "Restored");
-          updateStage("database", "completed", "Restored");
-          updateStage("assets", "completed", "Restored");
-          updateStage("preview", "running");
+          const returningStages: GitHubLauncherStage[] = [
+            { id: "restore_project", label: "Restore project", status: "running", detail: "Snapshot" },
+            { id: "preview", label: "Start preview", status: "pending" }
+          ];
+          setGitHubLauncherStages(returningStages);
+          setGitHubLauncherStepMsg("Restoring saved project...");
 
           // Clean workspace transition
           cancelPendingAutoSave();
@@ -2707,6 +2708,7 @@ export function App() {
       }
 
       // 4. FIRST VISIT: Download repository archive
+      setIsReturningVisit(false);
       updateStage("download", "running");
       setGitHubLauncherStepMsg("Downloading repository archive...");
       appendLauncherLog(`Downloading archive from GitHub for ${params.owner}/${params.repo} @ ${resolution.commitSha}...`);
@@ -2717,13 +2719,17 @@ export function App() {
         resolution.commitSha || resolution.ref,
         composerProxyBase,
         (bytes) => {
-          setGitHubLauncherStepMsg(`Downloading repository... (${(bytes / (1024 * 1024)).toFixed(2)} MB)`);
+          const mb = (bytes / (1024 * 1024)).toFixed(1);
+          setGitHubLauncherStepMsg(`Downloading repository archive... (${mb} MB)`);
+          updateStage("download", "running", `${mb} MB`);
         }
       );
       updateStage("download", "completed", `${(zipBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB`);
       appendLauncherLog(`Downloaded ${(zipBuffer.byteLength / 1024).toFixed(1)} KB archive successfully.`);
 
       // 5. Inspect .laravel-playground.json and analyze archive
+      updateStage("import_files", "running", "Analyzing...");
+      setGitHubLauncherStepMsg("Analyzing project requirements...");
       const config = parseLaravelPlaygroundConfig(zipBuffer);
       if (config) {
         appendLauncherLog(`Found .laravel-playground.json (PHP: ${config.php || "auto"}, EntryRoute: ${config.entryRoute || "/"})`);
@@ -2771,20 +2777,36 @@ export function App() {
         onStepChange: (_updatedSteps, activeStep) => {
           if (activeStep) {
             setGitHubLauncherStepMsg(activeStep.label);
-            if (activeStep.id === "composer_install") {
-              updateStage("composer_install", "running");
+            if (activeStep.id === "import_files") {
+              updateStage("import_files", "running");
+            } else if (activeStep.id === "composer_install") {
+              updateStage("import_files", "completed");
+              updateStage("dependencies", "running");
             } else if (activeStep.id === "prepare_env") {
-              updateStage("composer_install", "completed");
-              updateStage("prepare_env", "running");
+              updateStage("dependencies", "completed");
+              updateStage("configure", "running");
             } else if (activeStep.id === "database_setup" || activeStep.id === "database_migrate" || activeStep.id === "database_seed") {
-              updateStage("prepare_env", "completed");
-              updateStage("database", "running");
+              updateStage("dependencies", "completed");
+              updateStage("configure", "running");
             } else if (activeStep.id === "npm_install" || activeStep.id === "frontend_build" || activeStep.id === "filament_assets") {
-              updateStage("database", "completed");
+              updateStage("configure", "completed");
               updateStage("assets", "running");
             } else if (activeStep.id === "prepare_preview") {
-              updateStage("assets", "completed");
-              updateStage("preview", "running");
+              updateStage("configure", "completed");
+              setGitHubLauncherStages((prev) =>
+                prev.map((s) => {
+                  if (s.id === "assets") {
+                    return {
+                      ...s,
+                      status: s.status === "running" ? "completed" : s.status === "pending" ? "skipped" : s.status,
+                    };
+                  }
+                  if (s.id === "preview") {
+                    return { ...s, status: "running" };
+                  }
+                  return s;
+                })
+              );
             }
           }
         },
@@ -5384,6 +5406,7 @@ export function App() {
       <GitHubLauncherView
         owner={gitHubLauncherParams.owner}
         repo={gitHubLauncherParams.repo}
+        projectName={gitHubLauncherParams.repo}
         refName={gitHubLauncherParams.ref || gitHubLauncherResolution?.defaultBranch}
         commitSha={gitHubLauncherResolution?.commitSha}
         targetPath={gitHubLauncherParams.path || (gitHubLauncherResolution ? "/" : undefined)}

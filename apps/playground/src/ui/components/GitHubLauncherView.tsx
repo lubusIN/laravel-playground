@@ -4,13 +4,14 @@ import { PlaygroundBrand } from "./Brand";
 export interface GitHubLauncherStage {
   id: string;
   label: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "completed" | "failed" | "skipped";
   detail?: string;
 }
 
 export interface GitHubLauncherViewProps {
   owner: string;
   repo: string;
+  projectName?: string;
   refName?: string;
   commitSha?: string;
   targetPath?: string;
@@ -24,9 +25,16 @@ export interface GitHubLauncherViewProps {
   onBackToPlayground: () => void;
 }
 
+function formatElapsed(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
 export function GitHubLauncherView({
   owner,
   repo,
+  projectName,
   refName,
   commitSha,
   targetPath,
@@ -39,224 +47,337 @@ export function GitHubLauncherView({
   onRetry,
   onBackToPlayground,
 }: GitHubLauncherViewProps) {
-  const [showLogs, setShowLogs] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
 
+  // Track real elapsed time while setup is running
   useEffect(() => {
-    if (showLogs && logContainerRef.current) {
+    if (error) return;
+    const timer = setInterval(() => {
+      setElapsedSeconds((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [error]);
+
+  // Auto-scroll logs when expanded
+  useEffect(() => {
+    if (showTechnicalDetails && logContainerRef.current) {
       logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
     }
-  }, [showLogs, logs.length]);
+  }, [showTechnicalDetails, logs.length]);
 
   const activeStage = stages.find((s) => s.status === "running") || stages.find((s) => s.status === "failed");
   const failedStage = stages.find((s) => s.status === "failed");
 
+  // Determine display stages: for returning visitors, use simplified restoration progress
+  // without displaying installation steps as running.
+  const displayStages: GitHubLauncherStage[] = isReturningVisit
+    ? stages.some((s) => s.id === "restore_project")
+      ? stages
+      : [
+          {
+            id: "restore_project",
+            label: "Restore project",
+            status: stages.find((s) => s.id === "preview")?.status === "completed" ? "completed" : "running",
+            detail: "Cached snapshot",
+          },
+          {
+            id: "preview",
+            label: "Start preview",
+            status: stages.find((s) => s.id === "preview")?.status || "pending",
+          },
+        ]
+    : stages;
+
+  const displayProjectName = projectName || repo;
+  const hasMeasurableProgress =
+    typeof progressPct === "number" && !Number.isNaN(progressPct) && progressPct >= 0 && progressPct <= 100;
+
+  const statusAnnouncement = error
+    ? "Setup encountered an error."
+    : `${currentStepMessage || activeStage?.label || "Preparing workspace"}. ${formatElapsed(elapsedSeconds)} elapsed.`;
+
   return (
     <div
       data-testid="github-launcher-view"
-      className="min-h-screen bg-[#FAFAFA] flex flex-col items-center justify-center p-4 selection:bg-[#EF3028] selection:text-white"
+      data-screen="github-launcher"
+      className="min-h-screen bg-white flex flex-col items-center justify-center p-4 selection:bg-[#EF3028] selection:text-white text-zinc-900"
     >
-      {/* Centered Main Card */}
-      <div className="w-full max-w-[540px] rounded-2xl border border-[#E5E5E5] bg-white p-8 sm:p-9 shadow-[0_4px_24px_rgba(0,0,0,0.04)] text-center transition-all">
-        {/* Brand */}
+      {/* Accessible live status announcement */}
+      <div role="status" aria-live="polite" className="sr-only">
+        {statusAnnouncement}
+      </div>
+
+      {/* Centered Main Card (approximately 580px wide) */}
+      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-8 shadow-xs text-center transition-all">
+        {/* Small Laravel Playground Branding */}
         <div className="flex justify-center">
-          <PlaygroundBrand variant="full" />
+          <PlaygroundBrand variant="compact" />
         </div>
 
         {/* Heading */}
-        <h1 className="mt-5 text-xl font-bold tracking-tight text-[#171717]">
-          {isReturningVisit ? "Restoring Laravel Project" : "Preparing Laravel Project"}
+        <h1 className="mt-4 text-xl font-semibold tracking-tight text-zinc-900">
+          Getting {displayProjectName} ready
         </h1>
 
-        {/* Repository & Ref Info Badge */}
-        <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-xs text-[#71717A]">
-          <span className="font-semibold text-[#171717]">{owner}/{repo}</span>
+        {/* Repository name and branch below heading */}
+        <div className="mt-1.5 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
+          <span className="font-medium text-zinc-700">{owner}/{repo}</span>
           {refName ? (
-            <span className="rounded-md bg-[#F4F4F5] border border-[#E4E4E7] px-2 py-0.5 text-[11px] font-mono text-[#52525B]">
-              {refName}
-            </span>
+            <>
+              <span className="text-zinc-300">•</span>
+              <span className="font-mono text-zinc-600 bg-zinc-100 rounded px-1.5 py-0.5 text-[11px]">
+                {refName}
+              </span>
+            </>
           ) : null}
-          {commitSha ? (
-            <span className="rounded-md bg-[#F4F4F5] border border-[#E4E4E7] px-2 py-0.5 text-[11px] font-mono text-[#71717A]">
-              {commitSha.slice(0, 7)}
+        </div>
+
+        {/* Setup information */}
+        <div className="mt-4 rounded-lg bg-zinc-50 border border-zinc-100 px-4 py-2.5 text-center text-xs text-zinc-600 leading-relaxed">
+          {isReturningVisit ? (
+            <span>Restoring your saved project.</span>
+          ) : (
+            <span>
+              The first setup may take a few minutes.
+              <br />
+              Your project will be saved in this browser.
             </span>
-          ) : null}
-          {targetPath && targetPath !== "/" ? (
-            <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-mono text-blue-700">
-              {targetPath}
-            </span>
-          ) : null}
+          )}
         </div>
 
         {/* Error Section */}
         {error ? (
-          <div className="w-full mt-7 rounded-xl border border-red-200 bg-red-50/90 p-4 text-left shadow-xs">
-            <div className="text-sm font-semibold text-red-900 flex items-center gap-2">
-              <svg className="w-4 h-4 text-red-600 shrink-0" viewBox="0 0 20 20" fill="currentColor">
+          <div className="mt-5 rounded-lg border border-red-200 bg-red-50/80 p-4 text-left">
+            <div className="flex items-start gap-2.5">
+              <svg className="w-4 h-4 text-[#EF3028] shrink-0 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
                 <path
                   fillRule="evenodd"
                   d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.28 7.22a.75.75 0 00-1.06 1.06L8.94 10l-1.72 1.72a.75.75 0 101.06 1.06L10 11.06l1.72 1.72a.75.75 0 101.06-1.06L11.06 10l1.72-1.72a.75.75 0 00-1.06-1.06L10 8.94 8.28 7.22z"
                   clipRule="evenodd"
                 />
               </svg>
-              <span>Setup Encountered an Issue</span>
-            </div>
-            {failedStage ? (
-              <div className="mt-1 text-xs text-red-800 font-medium">
-                Stage: <span className="font-semibold">{failedStage.label}</span>
+              <div className="flex-1 min-w-0">
+                <h2 className="text-xs font-semibold text-red-900">Setup failed</h2>
+                {failedStage && (
+                  <p className="text-[11px] text-red-700 mt-0.5">
+                    Stage: <span className="font-medium">{failedStage.label}</span>
+                  </p>
+                )}
+                <p className="mt-1.5 text-xs text-red-800 font-mono bg-white/70 p-2 rounded border border-red-100 break-words">
+                  {error}
+                </p>
+                <div className="mt-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="rounded-md bg-[#EF3028] px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-[#DC2626] transition cursor-pointer"
+                  >
+                    Retry Setup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBackToPlayground}
+                    className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition shadow-xs cursor-pointer"
+                  >
+                    Open Playground
+                  </button>
+                </div>
               </div>
-            ) : null}
-            <p className="mt-2 text-xs text-red-700 leading-relaxed font-mono break-words bg-white/60 p-2.5 rounded-lg border border-red-100">
-              {error}
-            </p>
-            <div className="mt-4 flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={onRetry}
-                className="rounded-lg bg-[#EF3028] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#DC2626] transition cursor-pointer"
-              >
-                Retry Setup
-              </button>
-              <button
-                type="button"
-                onClick={onBackToPlayground}
-                className="rounded-lg border border-[#D6D6D6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#171717] hover:bg-[#F5F5F5] transition shadow-xs cursor-pointer"
-              >
-                Open Playground
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowLogs(!showLogs)}
-                className="ml-auto text-xs text-red-800 underline hover:text-red-900 cursor-pointer"
-              >
-                {showLogs ? "Hide Logs" : "View Logs"}
-              </button>
             </div>
           </div>
         ) : (
-          /* Normal Progress Section */
-          <div className="w-full mt-7">
-            {/* Progress Headline & Detail */}
-            <div className="flex items-center justify-between text-xs font-medium text-[#171717]">
-              <span>{currentStepMessage || activeStage?.label || "Preparing workspace..."}</span>
-              {progressPct !== null ? (
-                <span className="font-semibold tabular-nums text-[#171717]">{progressPct}%</span>
-              ) : (
-                <span className="text-[11px] text-[#71717A] italic">Working…</span>
-              )}
+          /* Normal Progress Feedback */
+          <div className="mt-5 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-zinc-800 truncate pr-2">
+                {currentStepMessage || activeStage?.label || "Preparing workspace..."}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {hasMeasurableProgress ? (
+                  <span className="font-mono text-xs font-semibold tabular-nums text-zinc-700">
+                    {Math.round(progressPct!)}%
+                  </span>
+                ) : null}
+                <span className="font-mono text-[11px] text-zinc-400 tabular-nums" title="Elapsed time">
+                  {formatElapsed(elapsedSeconds)}
+                </span>
+              </div>
             </div>
 
-            {/* Progress Bar */}
-            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E5E5]">
-              {progressPct !== null ? (
+            {/* Progress Bar: Measurable progress only, never invented percentages */}
+            {hasMeasurableProgress ? (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
                 <div
-                  className="h-full bg-[#EF3028] transition-all duration-300 rounded-full"
-                  style={{ width: `${Math.min(Math.max(progressPct, 0), 100)}%` }}
+                  className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                  style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
                 />
-              ) : (
+              </div>
+            ) : (
+              <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100">
                 <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* Setup Stages List */}
-        <div className="w-full mt-7 space-y-3.5 text-left">
-          {stages.map((stage) => (
-            <div key={stage.id} className="flex items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-3">
-                <span className="shrink-0 flex items-center justify-center w-4 h-4">
-                  {stage.status === "completed" && (
-                    <svg className="h-4 w-4 text-[#16A34A]" viewBox="0 0 20 20" fill="currentColor">
-                      <path
-                        fillRule="evenodd"
-                        d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z"
-                        clipRule="evenodd"
-                      />
-                    </svg>
-                  )}
-                  {stage.status === "running" && (
-                    <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
-                      <path
-                        className="opacity-80"
-                        fill="currentColor"
-                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                      />
-                    </svg>
-                  )}
-                  {stage.status === "failed" && (
-                    <svg className="h-4 w-4 text-[#EF3028]" viewBox="0 0 20 20" fill="currentColor">
-                      <path
-                        fillRule="evenodd"
-                        d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z"
-                        clipRule="evenodd"
-                      />
-                    </svg>
-                  )}
-                  {stage.status === "pending" && <span className="h-1.5 w-1.5 rounded-full bg-[#D4D4D8]" />}
-                </span>
-                <span
-                  className={
-                    stage.status === "running"
-                      ? "font-semibold text-[#171717]"
-                      : stage.status === "completed"
-                        ? "text-[#52525B]"
-                        : stage.status === "failed"
-                          ? "font-semibold text-red-700"
-                          : "text-[#A1A1AA]"
-                  }
+        <div className="mt-6 border-t border-zinc-100 pt-5">
+          <ol className="space-y-2 text-xs text-left" aria-label="Setup stages">
+            {displayStages.map((stage) => {
+              const isRunning = stage.status === "running";
+              const isCompleted = stage.status === "completed";
+              const isFailed = stage.status === "failed";
+              const isSkipped = stage.status === "skipped";
+              const isPending = stage.status === "pending";
+
+              return (
+                <li
+                  key={stage.id}
+                  className={`flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg transition-colors ${
+                    isRunning ? "bg-zinc-50 border border-zinc-200/80" : "border border-transparent"
+                  }`}
                 >
-                  {stage.label}
-                </span>
-              </div>
-              {stage.detail ? (
-                <span className="text-[11px] text-[#71717A] tabular-nums font-mono">{stage.detail}</span>
-              ) : null}
-            </div>
-          ))}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="shrink-0 flex items-center justify-center w-4 h-4">
+                      {isRunning && (
+                        <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                          <path
+                            className="opacity-90"
+                            fill="currentColor"
+                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                          />
+                        </svg>
+                      )}
+                      {isCompleted && (
+                        <svg className="h-4 w-4 text-emerald-600" viewBox="0 0 20 20" fill="currentColor">
+                          <path
+                            fillRule="evenodd"
+                            d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z"
+                            clipRule="evenodd"
+                          />
+                        </svg>
+                      )}
+                      {isFailed && (
+                        <svg className="h-4 w-4 text-[#EF3028]" viewBox="0 0 20 20" fill="currentColor">
+                          <path
+                            fillRule="evenodd"
+                            d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z"
+                            clipRule="evenodd"
+                          />
+                        </svg>
+                      )}
+                      {isSkipped && (
+                        <span className="w-2.5 h-0.5 bg-zinc-300 rounded" title="Skipped" />
+                      )}
+                      {isPending && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-200" />
+                      )}
+                    </span>
+                    <span
+                      className={`truncate ${
+                        isRunning
+                          ? "font-semibold text-zinc-900"
+                          : isCompleted
+                          ? "text-zinc-600"
+                          : isFailed
+                          ? "font-semibold text-[#EF3028]"
+                          : isSkipped
+                          ? "text-zinc-400"
+                          : "text-zinc-400"
+                      }`}
+                    >
+                      {stage.label}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isSkipped && (
+                      <span className="text-[10px] text-zinc-400 font-mono uppercase tracking-wider">
+                        Skipped
+                      </span>
+                    )}
+                    {stage.detail && !isSkipped && (
+                      <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                        {stage.detail}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
         </div>
 
-        {/* Logs Drawer Toggle Button */}
-        <div className="mt-7 pt-5 border-t border-[#F4F4F5] flex items-center justify-between text-xs text-[#71717A]">
+        {/* Collapsible Technical Details (Commit SHA, preview route, logs) */}
+        <div className="mt-5 border-t border-zinc-100 pt-4">
           <button
             type="button"
-            onClick={() => setShowLogs(!showLogs)}
-            className="flex items-center gap-1.5 hover:text-[#171717] transition cursor-pointer font-medium"
+            onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
+            aria-expanded={showTechnicalDetails}
+            className="flex w-full items-center justify-between text-xs text-zinc-500 hover:text-zinc-800 transition font-medium cursor-pointer"
           >
-            <svg
-              className={`w-3.5 h-3.5 transition-transform ${showLogs ? "rotate-90" : ""}`}
-              viewBox="0 0 20 20"
-              fill="currentColor"
-            >
-              <path
-                fillRule="evenodd"
-                d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
-                clipRule="evenodd"
-              />
-            </svg>
-            <span>{showLogs ? "Hide Setup Logs" : `View Setup Logs (${logs.length} lines)`}</span>
+            <span className="flex items-center gap-1.5">
+              <svg
+                className={`w-3.5 h-3.5 transition-transform text-zinc-400 ${showTechnicalDetails ? "rotate-90" : ""}`}
+                viewBox="0 0 20 20"
+                fill="currentColor"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+                  clipRule="evenodd"
+                />
+              </svg>
+              Technical details
+            </span>
+            <span className="text-[11px] text-zinc-400 tabular-nums">
+              {logs.length > 0 ? `${logs.length} ${logs.length === 1 ? "log" : "logs"}` : "Details"}
+            </span>
           </button>
-          <span className="text-[11px] text-[#A1A1AA]">Powered by WebAssembly</span>
-        </div>
 
-        {/* Expandable Terminal Log Box */}
-        {showLogs && (
-          <div
-            ref={logContainerRef}
-            className="mt-3.5 h-48 w-full overflow-y-auto rounded-xl bg-[#090D16] p-3 text-left font-mono text-[11px] text-[#94A3B8] border border-[#1E293B] shadow-inner select-text"
-          >
-            {logs.length === 0 ? (
-              <div className="text-slate-500 italic">Waiting for execution output…</div>
-            ) : (
-              logs.map((log, i) => (
-                <div key={i} className="leading-relaxed whitespace-pre-wrap break-all font-mono">
-                  {log}
+          {showTechnicalDetails && (
+            <div className="mt-3.5 space-y-3 text-left">
+              {/* Technical Metadata Grid */}
+              <div className="grid grid-cols-2 gap-2 text-[11px] bg-zinc-50 border border-zinc-100 rounded-lg p-2.5">
+                <div>
+                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                    Commit SHA
+                  </span>
+                  <span className="font-mono text-zinc-700 break-all select-all">
+                    {commitSha ? commitSha : "Latest commit"}
+                  </span>
                 </div>
-              ))
-            )}
-          </div>
-        )}
+                <div>
+                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                    Requested Preview
+                  </span>
+                  <span className="font-mono text-zinc-700 select-all">
+                    {targetPath || "/"}
+                  </span>
+                </div>
+              </div>
+
+              {/* Real Setup Logs Container */}
+              <div
+                ref={logContainerRef}
+                className="h-44 w-full overflow-y-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text"
+              >
+                {logs.length === 0 ? (
+                  <div className="text-zinc-500 italic">Waiting for setup output…</div>
+                ) : (
+                  logs.map((log, i) => (
+                    <div key={i} className="leading-relaxed whitespace-pre-wrap break-all">
+                      {log}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
