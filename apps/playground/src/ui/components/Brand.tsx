@@ -47,9 +47,9 @@ export function PlaygroundLogo({
       {...props}
     >
       {/* Runway / Slide ascending Bézier curve */}
-      <path d="M 9 33 H 16 C 23.5 33, 24.5 15, 32 15 H 39" />
+      <path d="M7 34 H12 C18 34 19 15 31 15 H40" />
       {/* Separate lower horizontal stroke beneath the right side */}
-      <path d="M 27 33 H 39" />
+      <path d="M29 34 H40" />
     </svg>
   );
 }
@@ -59,9 +59,9 @@ export type LogoVariant = "small" | "default" | "large";
 export interface LogoProps {
   /**
    * Sizing variant for box, icon, and wordmark typography:
-   * - 'small': 28px box, 18px icon, 14px primary text
-   * - 'default': 36px box, 24px icon, 16px primary text
-   * - 'large': 44px box, 30px icon, 18px primary text
+   * - 'small': 28px box, 20px icon, 14px primary text
+   * - 'default': 36px box, 26px icon, 16px primary text
+   * - 'large': 44px box, 32px icon, 18px primary text
    * @default 'large'
    */
   size?: LogoVariant;
@@ -102,7 +102,7 @@ interface VariantConfig {
 const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
   small: {
     boxClass: "w-[28px] h-[28px]",
-    iconClass: "w-[18px] h-[18px]",
+    iconClass: "w-[20px] h-[20px]",
     strokeWidth: 5.5,
     gapClass: "gap-2",
     primaryClass: "text-[14px] leading-[17px]",
@@ -112,7 +112,7 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
   },
   default: {
     boxClass: "w-[36px] h-[36px]",
-    iconClass: "w-[24px] h-[24px]",
+    iconClass: "w-[26px] h-[26px]",
     strokeWidth: 5.5,
     gapClass: "gap-2.5",
     primaryClass: "text-[16px] leading-[20px]",
@@ -122,7 +122,7 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
   },
   large: {
     boxClass: "w-[44px] h-[44px]",
-    iconClass: "w-[30px] h-[30px]",
+    iconClass: "w-[32px] h-[32px]",
     strokeWidth: 5.5,
     gapClass: "gap-3",
     primaryClass: "text-[18px] leading-[22px]",
