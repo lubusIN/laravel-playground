@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
 import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 import { formatElapsedTime } from "../composer/composer-output-parser";
+import { PlaygroundLogo } from "./Brand";
 
 export type HeaderProps = {
   projectName: string;
@@ -171,8 +172,20 @@ export function Header({
 
   return (
     <header className="relative z-30 flex h-[60px] w-full shrink-0 select-none items-center justify-between border-b border-[#E5E7EB] bg-white px-4 text-[#171717]">
-      {/* LEFT: Sidebar Toggle & Project Dropdown */}
-      <div className="flex items-center gap-2.5 shrink-0 z-10">
+      {/* LEFT: Logo / Home, Sidebar Toggle & Project Dropdown */}
+      <div className="flex items-center gap-2 shrink-0 z-10">
+        {onOpenWelcome ? (
+          <button
+            type="button"
+            onClick={onOpenWelcome}
+            aria-label="Playground for Laravel"
+            title="Playground for Laravel"
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5E7EB] bg-white text-[#171717] hover:bg-[#F4F4F5] transition shrink-0"
+          >
+            <PlaygroundLogo className="h-4.5 w-4.5 text-[#171717]" />
+          </button>
+        ) : null}
+
         <button
           type="button"
           onClick={onToggleSidebar}

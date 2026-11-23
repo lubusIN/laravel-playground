@@ -379,7 +379,7 @@ export class ProjectSetupOrchestrator {
     const phpCompat = this.options.analysis?.phpCompatibility;
     if (phpCompat && !phpCompat.compatible) {
       if (phpCompat.rootRequiresNewerPhp) {
-        const errorMsg = `This project requires PHP ${phpCompat.rootPhpRequirement}, but Laravel Playground runtime is PHP ${phpCompat.runtimeVersion}. The current runtime cannot execute this project.`;
+        const errorMsg = `This project requires PHP ${phpCompat.rootPhpRequirement}, but Playground for Laravel runtime is PHP ${phpCompat.runtimeVersion}. The current runtime cannot execute this project.`;
         this.appendStepLog(step.id, `[error] ${errorMsg}`);
         throw new Error(errorMsg);
       }

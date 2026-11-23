@@ -60,7 +60,7 @@ export function resolveTargetPhpVersion(constraint: string | null | undefined): 
   return {
     recommendedVersion: "8.4",
     supported: false,
-    unsupportedReason: `This project requires PHP ${clean}, but Laravel Playground only supports PHP 8.3 and PHP 8.4.`
+    unsupportedReason: `This project requires PHP ${clean}, but Playground for Laravel only supports PHP 8.3 and PHP 8.4.`
   };
 }
 

@@ -21,7 +21,7 @@ export function BlueprintModal({
 
   const blueprintData = useMemo(() => {
     return {
-      name: "Laravel Playground Blueprint",
+      name: "Playground for Laravel Blueprint",
       version: "1.0",
       landingPage: "/",
       preferredVersions: {
@@ -40,7 +40,7 @@ export function BlueprintModal({
         "hash"
       ],
       environment: {
-        APP_NAME: "Laravel Playground",
+        APP_NAME: "Playground for Laravel",
         APP_ENV: "local",
         APP_DEBUG: "true",
         APP_KEY: "base64:...",

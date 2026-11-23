@@ -330,9 +330,8 @@ export function WorkspaceInitScreen({
   return (
     <div className="min-h-screen w-full bg-[#FAFAFA] text-[#171717] flex flex-col justify-center items-center py-12 px-6 select-none font-sans">
       <div className="w-full max-w-[460px] flex flex-col items-start text-left">
-        {/* Laravel Playground branding: left-aligned, 18-20px icon, 8-10px gap */}
+        {/* Playground for Laravel branding: left-aligned */}
         <PlaygroundBrand
-          logoClassName="h-[19px] w-[18px] text-[#EF3028] shrink-0"
           className="w-fit mb-6"
         />
 

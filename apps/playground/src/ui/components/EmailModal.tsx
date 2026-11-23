@@ -87,7 +87,7 @@ export function EmailModal({
     setSending(true);
     setStatusMessage(null);
     try {
-      const code = `\\Illuminate\\Support\\Facades\\Mail::raw("Hello from Laravel Playground!\\n\\nThis email was dispatched via Laravel Mail and captured by the log driver in the playground environment.\\n\\nHappy building!", function($m){ $m->to("developer@laravel-playground.test")->subject("Welcome to Laravel Playground: Test Email #" . rand(100, 999)); }); echo "MAIL_SENT";`;
+      const code = `\\Illuminate\\Support\\Facades\\Mail::raw("Hello from Playground for Laravel!\\n\\nThis email was dispatched via Laravel Mail and captured by the log driver in the playground environment.\\n\\nHappy building!", function($m){ $m->to("developer@laravel-playground.test")->subject("Welcome to Playground for Laravel: Test Email #" . rand(100, 999)); }); echo "MAIL_SENT";`;
       const res = await api.runArtisan(["tinker", "--execute", code]);
       if (res.stdout.includes("MAIL_SENT") || res.exitCode === 0) {
         setStatusMessage("Test email sent!");

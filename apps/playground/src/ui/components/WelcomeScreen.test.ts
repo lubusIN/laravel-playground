@@ -161,18 +161,13 @@ describe("WelcomeScreen & Create New Project Dialog", () => {
     const filePath = path.resolve(__dirname, "WelcomeScreen.tsx");
     const content = fs.readFileSync(filePath, "utf-8");
 
-    it("verifies consistent left-aligned container and restrained two-tone branding", () => {
+    it("verifies consistent left-aligned container and Playground for Laravel branding", () => {
       // Left-aligned container
       expect(content).toContain("items-start text-left");
-      // Laravel red logo with 8–10px gap and slightly tightened margin
-      expect(content).toContain("<LaravelLogo className=\"h-[24px] w-[23px] text-[#EF3028] shrink-0\" />");
-      expect(content).toContain("flex items-center gap-2.5 w-fit mb-5 sm:mb-6");
-      // Restrained two-tone wordmark on identical baseline with readable #6B6B6B gray
-      expect(content).toContain("<span className=\"text-[17px] tracking-tight leading-none select-none\">");
-      expect(content).toContain("<span className=\"font-semibold text-[#171717]\">Laravel</span>");
-      expect(content).toContain("<span className=\"font-normal text-[#6B6B6B]\">Playground</span>");
-      // Ensure "Playground" is muted gray and not black
-      expect(content).not.toContain("<span className=\"font-semibold text-[#171717]\">Playground</span>");
+      // Uses reusable PlaygroundBrand component with margin
+      expect(content).toContain('<PlaygroundBrand className="w-fit mb-5 sm:mb-6" />');
+      // Does not contain obsolete official Laravel logo
+      expect(content).not.toContain("LaravelLogo");
     });
 
     it("verifies left-aligned heading with period and subtitle", () => {

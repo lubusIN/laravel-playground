@@ -1,28 +1,43 @@
 import React from "react";
 
+export interface PlaygroundLogoProps extends React.SVGProps<SVGSVGElement> {
+  size?: number | string;
+  strokeWidth?: number;
+}
+
 /**
- * Authentic, official compact Laravel SVG mark.
- * Intrinsic viewBox 0 0 40 42 (preserving 40:42 aspect ratio).
+ * Pure Prompt (`>_`) application logo.
+ * Minimal terminal prompt symbol with chevron and cursor in clean Heroicons outline style.
+ * Designed to remain crisp and balanced across 14px, 16px, 18px, 20px, 24px, and 32px.
  */
-export function LaravelLogo({
-  className = "h-[24px] w-[23px] text-[#EF3028]",
+export function PlaygroundLogo({
+  className = "h-6 w-6 text-current shrink-0",
+  strokeWidth = 2,
+  size,
+  width,
+  height,
   ...props
-}: React.SVGProps<SVGSVGElement>) {
+}: PlaygroundLogoProps) {
+  const finalWidth = size ?? width;
+  const finalHeight = size ?? height;
+
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 40 42"
-      fill="currentColor"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
       className={className}
+      width={finalWidth}
+      height={finalHeight}
       aria-hidden="true"
       {...props}
     >
-      <path
-        fill="currentColor"
-        fillRule="evenodd"
-        clipRule="evenodd"
-        d="M17.2 5.633 8.6.855 0 5.633v26.51l16.2 9 16.2-9v-8.442l7.6-4.223V9.856l-8.6-4.777-8.6 4.777V18.3l-5.6 3.111V5.633ZM38 18.301l-5.6 3.11v-6.157l5.6-3.11V18.3Zm-1.06-7.856-5.54 3.078-5.54-3.079 5.54-3.078 5.54 3.079ZM24.8 18.3v-6.157l5.6 3.111v6.158L24.8 18.3Zm-1 1.732 5.54 3.078-13.14 7.302-5.54-3.078 13.14-7.3v-.002Zm-16.2 7.89 7.6 4.222V38.3L2 30.966V7.92l5.6 3.111v16.892ZM8.6 9.3 3.06 6.222 8.6 3.143l5.54 3.08L8.6 9.3Zm21.8 15.51-13.2 7.334V38.3l13.2-7.334v-6.156ZM9.6 11.034l5.6-3.11v14.6l-5.6 3.11v-14.6Z"
-      />
+      <path d="M4.5 7l6 5-6 5" />
+      <path d="M13.5 17h6" />
     </svg>
   );
 }
@@ -34,25 +49,24 @@ export interface PlaygroundBrandProps {
 }
 
 /**
- * Standardized Laravel Playground branding component.
- * Features the authentic red Laravel SVG mark and restrained two-tone wordmark:
- * - "Laravel": #171717, Inter font, weight 600.
- * - "Playground": #6B6B6B, Inter font, weight 400.
- * Both words share the same font size and typographic baseline with natural spacing.
+ * Standardized "Playground for Laravel" branding component.
+ * Features the Pure Prompt (`>_`) monochrome icon and clean two-tone wordmark:
+ * - "Playground": #171717 (Inter, weight 600)
+ * - "for Laravel": #71717A (Inter, weight 400)
  */
 export function PlaygroundBrand({
   variant = "full",
   className = "",
-  logoClassName
+  logoClassName,
 }: PlaygroundBrandProps) {
   if (variant === "icon") {
-    return <LaravelLogo className={logoClassName || "h-[24px] w-[23px] text-[#EF3028] shrink-0"} />;
+    return <PlaygroundLogo className={logoClassName || "h-6 w-6 text-[#171717] dark:text-[#F4F4F5] shrink-0"} />;
   }
 
   const isCompact = variant === "compact";
   const defaultLogoClass = isCompact
-    ? "h-[18px] w-[17px] text-[#EF3028] shrink-0"
-    : "h-[24px] w-[23px] text-[#EF3028] shrink-0";
+    ? "h-4.5 w-4.5 text-[#171717] shrink-0"
+    : "h-5 w-5 text-[#171717] shrink-0";
   const textClass = isCompact
     ? "text-[14px] tracking-tight leading-none select-none"
     : "text-[17px] tracking-tight leading-none select-none";
@@ -60,12 +74,11 @@ export function PlaygroundBrand({
 
   return (
     <div className={`flex items-center ${gapClass} ${className}`}>
-      <LaravelLogo className={logoClassName || defaultLogoClass} />
+      <PlaygroundLogo className={logoClassName || defaultLogoClass} />
       <span className={textClass}>
-        <span className="font-semibold text-[#171717]">Laravel</span>{" "}
-        <span className="font-normal text-[#6B6B6B]">Playground</span>
+        <span className="font-semibold text-[#171717]">Playground</span>{" "}
+        <span className="font-normal text-[#71717A]">for Laravel</span>
       </span>
     </div>
   );
 }
-

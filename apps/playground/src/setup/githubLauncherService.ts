@@ -388,7 +388,7 @@ export function validateLaravelProjectCompatibility(
     const required = analysis.phpCompatibility.rootPhpRequirement || "unknown";
     return {
       compatible: false,
-      error: `Project requires PHP ${required}, which is incompatible with Laravel Playground's supported PHP 8.3 and 8.4 WebAssembly runtimes.`,
+      error: `Project requires PHP ${required}, which is incompatible with Playground for Laravel's supported PHP 8.3 and 8.4 WebAssembly runtimes.`,
     };
   }
 

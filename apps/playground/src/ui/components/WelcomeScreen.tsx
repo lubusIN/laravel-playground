@@ -10,11 +10,11 @@ import {
 } from "../projects/projectService";
 import { RenameProjectModal } from "./RenameProjectModal";
 import { DeleteProjectModal } from "./DeleteProjectModal";
-import { LaravelLogo, PlaygroundBrand } from "./Brand";
+import { PlaygroundLogo, PlaygroundBrand } from "./Brand";
 import { ModalTitle } from "./ModalTitle";
 import { CreateNewProjectModal } from "./CreateNewProjectModal";
 
-export { DEFAULT_PROJECT_ENVIRONMENT, type ProjectEnvironment, LaravelLogo, PlaygroundBrand };
+export { DEFAULT_PROJECT_ENVIRONMENT, type ProjectEnvironment, PlaygroundLogo, PlaygroundBrand };
 
 // Backward-compatible AdvancedSetupOptions if any existing import references it
 export interface AdvancedSetupOptions {
@@ -447,14 +447,8 @@ export function WelcomeScreen({
   return (
     <div className="min-h-screen w-full bg-[#FAFAFA] text-[#171717] flex flex-col justify-center items-center py-12 px-4 sm:px-6 select-none font-sans">
       <div className="w-full max-w-[580px] flex flex-col items-start text-left">
-        {/* Branding: [Official Laravel Logo] Laravel Playground (restrained two-tone wordmark) */}
-        <div className="flex items-center gap-2.5 w-fit mb-5 sm:mb-6">
-          <LaravelLogo className="h-[24px] w-[23px] text-[#EF3028] shrink-0" />
-          <span className="text-[17px] tracking-tight leading-none select-none">
-            <span className="font-semibold text-[#171717]">Laravel</span>{" "}
-            <span className="font-normal text-[#6B6B6B]">Playground</span>
-          </span>
-        </div>
+        {/* Branding: Playground for Laravel */}
+        <PlaygroundBrand className="w-fit mb-5 sm:mb-6" />
 
         {/* Heading & Subtitle: Left-aligned with period */}
         <h1 className="text-[30px] sm:text-[32px] font-semibold tracking-tight text-[#171717] leading-tight">

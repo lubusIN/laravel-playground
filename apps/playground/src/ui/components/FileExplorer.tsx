@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { FsEntry, PlaygroundApi } from "../../php/client";
 import { fileChangeNotifier, canonicalizeWorkspacePath } from "../preview/autoRefreshService";
 import { ModalTitle } from "./ModalTitle";
+import { PlaygroundLogo } from "./Brand";
 
 /* -------------------------------------------------------------------------
    Heroicons v2 Outline Icons (24x24 outline with 1.75 - 2px stroke width)
@@ -1036,9 +1037,12 @@ export function FileExplorer({
     >
       {/* ---------------- Header ---------------- */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-white px-3">
-        <span className="text-[12px] font-semibold tracking-wider text-[#171717] uppercase">
-          EXPLORER
-        </span>
+        <div className="flex items-center gap-2">
+          <PlaygroundLogo className="h-3.5 w-3.5 text-[#71717A] shrink-0" />
+          <span className="text-[12px] font-semibold tracking-wider text-[#171717] uppercase">
+            EXPLORER
+          </span>
+        </div>
         <div className="flex items-center gap-0.5">
           <button
             type="button"

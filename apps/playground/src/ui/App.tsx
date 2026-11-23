@@ -2751,7 +2751,7 @@ export function App() {
       }
       const compat = validateLaravelProjectCompatibility(analysis, config);
       if (!compat.compatible) {
-        throw new Error(compat.error || "Repository is not compatible with Laravel Playground.");
+        throw new Error(compat.error || "Repository is not compatible with Playground for Laravel.");
       }
       appendLauncherLog(`Project analysis complete: Laravel detected, PHP target: ${analysis.targetPhpVersion || "8.3"}`);
 
@@ -5579,7 +5579,7 @@ export function App() {
     <>
       <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans select-none">
       {/* Accessible heading for smoke test and screen readers */}
-      <h1 className="sr-only">Laravel Playground</h1>
+      <h1 className="sr-only">Playground for Laravel</h1>
 
       {/* SW Warning if not controlled */}
       {!swControlled ? (
