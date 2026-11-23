@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
 import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 import { formatElapsedTime } from "../composer/composer-output-parser";
-import { PlaygroundLogo, Logo } from "./Brand";
+import { Logo } from "./Brand";
 
 export type HeaderProps = {
   projectName: string;
