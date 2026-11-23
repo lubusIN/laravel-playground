@@ -92,18 +92,18 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
     iconClass: "w-[17px] h-[17px]",
     strokeWidth: 2.5,
     gapClass: "gap-2",
-    primaryClass: "text-[14px] leading-[18px]",
-    secondaryClass: "text-[11px] leading-[14px]",
-    lineGapClass: "gap-0",
+    primaryClass: "text-[14px] leading-[17px]",
+    secondaryClass: "text-[11px] leading-[13px]",
+    lineGapClass: "gap-[1px]",
   },
   default: {
     boxClass: "w-[36px] h-[36px]",
     iconClass: "w-[22px] h-[22px]",
     strokeWidth: 2.5,
     gapClass: "gap-2.5",
-    primaryClass: "text-[16px] leading-[20px]",
-    secondaryClass: "text-[12px] leading-[16px]",
-    lineGapClass: "gap-0",
+    primaryClass: "text-[16px] leading-[19px]",
+    secondaryClass: "text-[12px] leading-[15px]",
+    lineGapClass: "gap-[2px]",
   },
   large: {
     boxClass: "w-[44px] h-[44px]",
@@ -111,8 +111,8 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
     strokeWidth: 2.5,
     gapClass: "gap-3",
     primaryClass: "text-[18px] leading-[22px]",
-    secondaryClass: "text-[13px] leading-[18px]",
-    lineGapClass: "gap-[1px]",
+    secondaryClass: "text-[13px] leading-[17px]",
+    lineGapClass: "gap-[3px]",
   },
 };
 
@@ -120,7 +120,7 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
  * Reusable Playground for Laravel logo component.
  *
  * Implements:
- * - Square #0052FF container with 6px border radius
+ * - Square #0052FF container with 8px border radius
  * - Pure white outline terminal prompt `>_` (optically centered)
  * - Two-line wordmark:
  *   "Playground" (weight 600, primary text, -0.02em letter spacing)
@@ -156,8 +156,8 @@ export function Logo({
 
   const iconBox = (
     <div
-      className={`flex items-center justify-center shrink-0 bg-[#0052FF] text-white rounded-[6px] shadow-none border-0 ${config.boxClass} ${boxClassName}`}
-      style={{ borderRadius: "6px" }}
+      className={`flex items-center justify-center shrink-0 bg-[#0052FF] text-white rounded-[8px] shadow-none border-0 ${config.boxClass} ${boxClassName}`}
+      style={{ borderRadius: "8px" }}
       aria-hidden={!isIconOnly}
     >
       <PlaygroundLogo
@@ -185,7 +185,7 @@ export function Logo({
           Playground
         </span>
         <span
-          className={`${config.secondaryClass} font-normal text-[#71717A] dark:text-[#A1A1AA] tracking-normal whitespace-nowrap`}
+          className={`${config.secondaryClass} font-normal text-[#52525B] dark:text-[#A1A1AA] tracking-normal whitespace-nowrap`}
         >
           for Laravel
         </span>

@@ -180,7 +180,7 @@ export function Header({
             onClick={onOpenWelcome}
             aria-label="Playground for Laravel"
             title="Playground for Laravel"
-            className="flex h-9 w-9 items-center justify-center rounded-[6px] overflow-hidden transition shrink-0 hover:opacity-90 cursor-pointer"
+            className="flex h-9 w-9 items-center justify-center rounded-[8px] overflow-hidden transition shrink-0 hover:opacity-90 cursor-pointer"
           >
             <Logo size="default" iconOnly />
           </button>

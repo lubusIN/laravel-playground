@@ -21,15 +21,15 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(html).not.toContain("#EF3028");
   });
 
-  it("renders Large variant with 44px container, #0052FF background, 6px border radius, and 26px white icon", () => {
+  it("renders Large variant with 44px container, #0052FF background, 8px border radius, and 26px white icon", () => {
     const el = React.createElement(Logo, { size: "large" });
     const html = renderToStaticMarkup(el);
 
-    // 44px container box with #0052FF background and 6px border-radius
+    // 44px container box with #0052FF background and 8px border-radius
     expect(html).toContain("w-[44px] h-[44px]");
     expect(html).toContain("bg-[#0052FF]");
-    expect(html).toContain("rounded-[6px]");
-    expect(html).toContain("border-radius:6px");
+    expect(html).toContain("rounded-[8px]");
+    expect(html).toContain("border-radius:8px");
 
     // 26px white terminal icon with 2.5px stroke width
     expect(html).toContain("w-[26px] h-[26px]");
@@ -39,14 +39,15 @@ describe("Playground for Laravel Logo Specification", () => {
     // Gap between container and wordmark is 12px (gap-3)
     expect(html).toContain("gap-3");
 
-    // Two-line wordmark: Playground (18px, 600, leading 22px, tracking -0.02em) and for Laravel (13px, 400, leading 18px)
+    // Two-line wordmark with breathing room: Playground (18px, 600) and for Laravel (13px, darker #52525B)
     expect(html).toContain("text-[18px] leading-[22px]");
     expect(html).toContain("font-semibold text-black");
     expect(html).toContain("tracking-[-0.02em]");
     expect(html).toContain("Playground");
 
-    expect(html).toContain("text-[13px] leading-[18px]");
-    expect(html).toContain("font-normal text-[#71717A]");
+    expect(html).toContain("gap-[3px]");
+    expect(html).toContain("text-[13px] leading-[17px]");
+    expect(html).toContain("font-normal text-[#52525B]");
     expect(html).toContain("tracking-normal");
     expect(html).toContain("for Laravel");
   });
@@ -56,19 +57,21 @@ describe("Playground for Laravel Logo Specification", () => {
     const defaultHtml = renderToStaticMarkup(React.createElement(Logo, { size: "default" }));
     expect(defaultHtml).toContain("w-[36px] h-[36px]");
     expect(defaultHtml).toContain("w-[22px] h-[22px]");
-    expect(defaultHtml).toContain("text-[16px] leading-[20px]");
-    expect(defaultHtml).toContain("text-[12px] leading-[16px]");
+    expect(defaultHtml).toContain("text-[16px] leading-[19px]");
+    expect(defaultHtml).toContain("text-[12px] leading-[15px]");
     expect(defaultHtml).toContain("bg-[#0052FF]");
-    expect(defaultHtml).toContain("rounded-[6px]");
+    expect(defaultHtml).toContain("rounded-[8px]");
+    expect(defaultHtml).toContain("text-[#52525B]");
 
     // Small variant: 28px box, 17px icon, 14px text
     const smallHtml = renderToStaticMarkup(React.createElement(Logo, { size: "small" }));
     expect(smallHtml).toContain("w-[28px] h-[28px]");
     expect(smallHtml).toContain("w-[17px] h-[17px]");
-    expect(smallHtml).toContain("text-[14px] leading-[18px]");
-    expect(smallHtml).toContain("text-[11px] leading-[14px]");
+    expect(smallHtml).toContain("text-[14px] leading-[17px]");
+    expect(smallHtml).toContain("text-[11px] leading-[13px]");
     expect(smallHtml).toContain("bg-[#0052FF]");
-    expect(smallHtml).toContain("rounded-[6px]");
+    expect(smallHtml).toContain("rounded-[8px]");
+    expect(smallHtml).toContain("text-[#52525B]");
   });
 
   it("supports icon-only mode for compact navigation and favicon-related use", () => {
