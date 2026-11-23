@@ -47,7 +47,7 @@ describe("Playground for Laravel Logo Specification", () => {
 
     expect(html).toContain("gap-[3px]");
     expect(html).toContain("text-[13px] leading-[17px]");
-    expect(html).toContain("font-normal text-[#6B7280]");
+    expect(html).toContain("font-normal text-[#71717A]");
     expect(html).toContain("tracking-normal");
     expect(html).toContain("for Laravel");
   });
@@ -61,7 +61,7 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(defaultHtml).toContain("text-[12px] leading-[14px]");
     expect(defaultHtml).toContain("bg-[#0052FF]");
     expect(defaultHtml).toContain("rounded-[8px]");
-    expect(defaultHtml).toContain("text-[#6B7280]");
+    expect(defaultHtml).toContain("text-[#71717A]");
 
     // Small variant: 28px box, 17px icon, 14px text
     const smallHtml = renderToStaticMarkup(React.createElement(Logo, { size: "small" }));
@@ -71,7 +71,7 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(smallHtml).toContain("text-[11px] leading-[13px]");
     expect(smallHtml).toContain("bg-[#0052FF]");
     expect(smallHtml).toContain("rounded-[8px]");
-    expect(smallHtml).toContain("text-[#6B7280]");
+    expect(smallHtml).toContain("text-[#71717A]");
   });
 
   it("supports icon-only mode for compact navigation and favicon-related use", () => {
@@ -107,6 +107,6 @@ describe("Playground for Laravel Logo Specification", () => {
   it("keeps Playground text black in both light and dark mode", () => {
     const html = renderToStaticMarkup(React.createElement(Logo, { size: "large" }));
     expect(html).toContain("text-black dark:text-black");
-    expect(html).toContain("dark:text-[#9CA3AF]");
+    expect(html).toContain("dark:text-[#A1A1AA]");
   });
 });
