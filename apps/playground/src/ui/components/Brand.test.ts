@@ -104,9 +104,9 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(brandIcon).not.toContain("for Laravel");
   });
 
-  it("supports dark theme classes on typography and white icon", () => {
+  it("keeps Playground text black in both light and dark mode", () => {
     const html = renderToStaticMarkup(React.createElement(Logo, { size: "large" }));
-    expect(html).toContain("dark:text-[#FAFAFA]");
+    expect(html).toContain("text-black dark:text-black");
     expect(html).toContain("dark:text-[#A1A1AA]");
   });
 });
