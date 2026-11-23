@@ -6,13 +6,23 @@ export interface PlaygroundLogoProps extends SVGProps<SVGSVGElement> {
 }
 
 /**
- * Pure Prompt (`>_`) terminal prompt glyph in clean Heroicons outline style.
- * Uses currentColor for stroke styling so colors can be controlled by parent containers.
- * Optically and geometrically centered at (12, 12) in a 24x24 viewBox.
+ * Runway / Slide (#01) application symbol for Playground for Laravel.
+ *
+ * Visual metaphor:
+ * - One smooth, continuous Bézier curve rising from the lower-left to the upper-right,
+ *   with short horizontal sections at both ends.
+ * - One separate, short horizontal stroke positioned beneath the right side.
+ * - Represents a playground, experimentation, takeoff runway, and running code in the browser.
+ *
+ * Geometry:
+ * - viewBox: 0 0 48 48
+ * - strokeWidth: 5.5
+ * - strokeLinecap: round, strokeLinejoin: round
+ * - Optically centered at (24, 24) with balanced negative space.
  */
 export function PlaygroundLogo({
   className = "h-6 w-6 text-current shrink-0",
-  strokeWidth = 2.5,
+  strokeWidth = 5.5,
   size,
   width,
   height,
@@ -24,7 +34,7 @@ export function PlaygroundLogo({
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
+      viewBox="0 0 48 48"
       fill="none"
       stroke="currentColor"
       strokeWidth={strokeWidth}
@@ -36,8 +46,10 @@ export function PlaygroundLogo({
       aria-hidden="true"
       {...props}
     >
-      <path d="M4.5 7l6 5-6 5" />
-      <path d="M13.5 17h6" />
+      {/* Runway / Slide ascending Bézier curve */}
+      <path d="M 9 33 H 16 C 23.5 33, 24.5 15, 32 15 H 39" />
+      {/* Separate lower horizontal stroke beneath the right side */}
+      <path d="M 27 33 H 39" />
     </svg>
   );
 }
@@ -47,9 +59,9 @@ export type LogoVariant = "small" | "default" | "large";
 export interface LogoProps {
   /**
    * Sizing variant for box, icon, and wordmark typography:
-   * - 'small': 28px box, 17px icon, 14px primary text
-   * - 'default': 36px box, 22px icon, 16px primary text
-   * - 'large': 44px box, 26px icon, 18px primary text
+   * - 'small': 28px box, 18px icon, 14px primary text
+   * - 'default': 36px box, 24px icon, 16px primary text
+   * - 'large': 44px box, 30px icon, 18px primary text
    * @default 'large'
    */
   size?: LogoVariant;
@@ -84,35 +96,39 @@ interface VariantConfig {
   primaryClass: string;
   secondaryClass: string;
   lineGapClass: string;
+  borderRadius: string;
 }
 
 const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
   small: {
     boxClass: "w-[28px] h-[28px]",
-    iconClass: "w-[17px] h-[17px]",
-    strokeWidth: 2.5,
+    iconClass: "w-[18px] h-[18px]",
+    strokeWidth: 5.5,
     gapClass: "gap-2",
     primaryClass: "text-[14px] leading-[17px]",
-    secondaryClass: "text-[11px] leading-[13px]",
-    lineGapClass: "gap-[2px]",
+    secondaryClass: "text-[11px] leading-[14px]",
+    lineGapClass: "gap-[1.5px]",
+    borderRadius: "6px",
   },
   default: {
     boxClass: "w-[36px] h-[36px]",
-    iconClass: "w-[22px] h-[22px]",
-    strokeWidth: 2.5,
-    gapClass: "gap-3",
-    primaryClass: "text-[16px] leading-[19px]",
-    secondaryClass: "text-[12px] leading-[14px]",
-    lineGapClass: "gap-[3px]",
+    iconClass: "w-[24px] h-[24px]",
+    strokeWidth: 5.5,
+    gapClass: "gap-2.5",
+    primaryClass: "text-[16px] leading-[20px]",
+    secondaryClass: "text-[13px] leading-[16px]",
+    lineGapClass: "gap-[2px]",
+    borderRadius: "8px",
   },
   large: {
     boxClass: "w-[44px] h-[44px]",
-    iconClass: "w-[26px] h-[26px]",
-    strokeWidth: 2.5,
+    iconClass: "w-[30px] h-[30px]",
+    strokeWidth: 5.5,
     gapClass: "gap-3",
     primaryClass: "text-[18px] leading-[22px]",
-    secondaryClass: "text-[13px] leading-[17px]",
+    secondaryClass: "text-[14px] leading-[18px]",
     lineGapClass: "gap-[3px]",
+    borderRadius: "8px",
   },
 };
 
@@ -121,11 +137,13 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
  *
  * Implements:
  * - Square #0052FF container with 8px border radius
- * - Pure white outline terminal prompt `>_` (optically centered)
+ * - Pure white Runway / Slide (#01) symbol (optically centered)
  * - Two-line wordmark:
- *   "Playground" (weight 600, primary text, -0.02em letter spacing)
- *   "for Laravel" (weight 400, secondary text)
- * - Three variants: Small (28px), Default (36px), Large (44px)
+ *   "Playground" (weight 600, 18px on large, -0.02em letter spacing, black)
+ *   "for Laravel" (weight 500, 14px on large, #52525B)
+ * - 3px vertical gap between text lines
+ * - 12px gap between icon container and wordmark
+ * - Responsive variants: Small (28px), Default (36px), Large (44px)
  * - Icon-only mode for compact navigation and favicon-related use.
  */
 export function Logo({
@@ -156,8 +174,8 @@ export function Logo({
 
   const iconBox = (
     <div
-      className={`flex items-center justify-center shrink-0 bg-[#0052FF] text-white rounded-[8px] shadow-none border-0 ${config.boxClass} ${boxClassName}`}
-      style={{ borderRadius: "8px" }}
+      className={`flex items-center justify-center shrink-0 bg-[#0052FF] text-white shadow-none border-0 ${config.boxClass} ${boxClassName}`}
+      style={{ borderRadius: config.borderRadius }}
       aria-hidden={!isIconOnly}
     >
       <PlaygroundLogo
@@ -185,7 +203,7 @@ export function Logo({
           Playground
         </span>
         <span
-          className={`${config.secondaryClass} font-normal text-[#71717A] dark:text-[#71717A] tracking-normal whitespace-nowrap`}
+          className={`${config.secondaryClass} font-medium text-[#52525B] dark:text-[#A1A1AA] tracking-normal whitespace-nowrap`}
         >
           for Laravel
         </span>

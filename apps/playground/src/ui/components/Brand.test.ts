@@ -3,75 +3,74 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PlaygroundLogo, Logo, PlaygroundBrand } from "./Brand";
 
-describe("Playground for Laravel Logo Specification", () => {
-  it("renders Pure Prompt PlaygroundLogo with 24x24 viewBox, outline strokes, 2.5px stroke width, and no Laravel official mark", () => {
+describe("Playground for Laravel Logo — Runway / Slide (#01) Specification", () => {
+  it("renders Runway / Slide PlaygroundLogo with 48x48 viewBox, Bézier ascending curve, separate lower stroke, and 5.5 stroke width", () => {
     const rendered = PlaygroundLogo({ className: "h-6 w-6 text-white" });
-    expect(rendered.props.viewBox).toBe("0 0 24 24");
+    expect(rendered.props.viewBox).toBe("0 0 48 48");
     expect(rendered.props.className).toContain("text-white");
-    expect(rendered.props.strokeWidth).toBe(2.5);
+    expect(rendered.props.strokeWidth).toBe(5.5);
     expect(rendered.props.strokeLinecap).toBe("round");
     expect(rendered.props.strokeLinejoin).toBe("round");
 
     const html = renderToStaticMarkup(rendered);
-    // Contains chevron and cursor path coordinates
-    expect(html).toContain("M4.5 7l6 5-6 5");
-    expect(html).toContain("M13.5 17h6");
-    // Does NOT contain official Laravel isometric cube coordinates
+    // Contains Runway / Slide Bézier curve and lower horizontal stroke
+    expect(html).toContain("M 9 33 H 16 C 23.5 33, 24.5 15, 32 15 H 39");
+    expect(html).toContain("M 27 33 H 39");
+    // Does NOT contain old >_ or Laravel marks
+    expect(html).not.toContain("M4.5 7l6 5-6 5");
     expect(html).not.toContain("M17.2 5.633");
-    expect(html).not.toContain("#EF3028");
   });
 
-  it("renders Large variant with 44px container, #0052FF background, 8px border radius, and 26px white icon", () => {
+  it("renders Large variant with 44px container, #0052FF background, 8px border radius, and ~30px white icon", () => {
     const el = React.createElement(Logo, { size: "large" });
     const html = renderToStaticMarkup(el);
 
     // 44px container box with #0052FF background and 8px border-radius
     expect(html).toContain("w-[44px] h-[44px]");
     expect(html).toContain("bg-[#0052FF]");
-    expect(html).toContain("rounded-[8px]");
     expect(html).toContain("border-radius:8px");
 
-    // 26px white terminal icon with 2.5px stroke width
-    expect(html).toContain("w-[26px] h-[26px]");
+    // ~30px white Runway icon with 5.5 stroke width
+    expect(html).toContain("w-[30px] h-[30px]");
     expect(html).toContain("text-white");
-    expect(html).toContain('stroke-width="2.5"');
+    expect(html).toContain('stroke-width="5.5"');
 
     // Gap between container and wordmark is 12px (gap-3)
     expect(html).toContain("gap-3");
 
-    // Two-line wordmark with breathing room: Playground (18px, 600) and for Laravel (13px, darker #6B7280)
+    // Two-line wordmark: Playground (18px, weight 600) and for Laravel (14px, weight 500, #52525B)
     expect(html).toContain("text-[18px] leading-[22px]");
     expect(html).toContain("font-semibold text-black");
     expect(html).toContain("tracking-[-0.02em]");
     expect(html).toContain("Playground");
 
     expect(html).toContain("gap-[3px]");
-    expect(html).toContain("text-[13px] leading-[17px]");
-    expect(html).toContain("font-normal text-[#71717A]");
+    expect(html).toContain("text-[14px] leading-[18px]");
+    expect(html).toContain("font-medium text-[#52525B]");
     expect(html).toContain("tracking-normal");
     expect(html).toContain("for Laravel");
   });
 
   it("renders Default and Small variants with matching proportional dimensions", () => {
-    // Default variant: 36px box, 22px icon, 16px text
+    // Default variant: 36px box, 24px icon, 16px text
     const defaultHtml = renderToStaticMarkup(React.createElement(Logo, { size: "default" }));
     expect(defaultHtml).toContain("w-[36px] h-[36px]");
-    expect(defaultHtml).toContain("w-[22px] h-[22px]");
-    expect(defaultHtml).toContain("text-[16px] leading-[19px]");
-    expect(defaultHtml).toContain("text-[12px] leading-[14px]");
+    expect(defaultHtml).toContain("w-[24px] h-[24px]");
+    expect(defaultHtml).toContain("text-[16px] leading-[20px]");
+    expect(defaultHtml).toContain("text-[13px] leading-[16px]");
     expect(defaultHtml).toContain("bg-[#0052FF]");
-    expect(defaultHtml).toContain("rounded-[8px]");
-    expect(defaultHtml).toContain("text-[#71717A]");
+    expect(defaultHtml).toContain("border-radius:8px");
+    expect(defaultHtml).toContain("text-[#52525B]");
 
-    // Small variant: 28px box, 17px icon, 14px text
+    // Small variant: 28px box, 18px icon, 14px text
     const smallHtml = renderToStaticMarkup(React.createElement(Logo, { size: "small" }));
     expect(smallHtml).toContain("w-[28px] h-[28px]");
-    expect(smallHtml).toContain("w-[17px] h-[17px]");
+    expect(smallHtml).toContain("w-[18px] h-[18px]");
     expect(smallHtml).toContain("text-[14px] leading-[17px]");
-    expect(smallHtml).toContain("text-[11px] leading-[13px]");
+    expect(smallHtml).toContain("text-[11px] leading-[14px]");
     expect(smallHtml).toContain("bg-[#0052FF]");
-    expect(smallHtml).toContain("rounded-[8px]");
-    expect(smallHtml).toContain("text-[#71717A]");
+    expect(smallHtml).toContain("border-radius:6px");
+    expect(smallHtml).toContain("text-[#52525B]");
   });
 
   it("supports icon-only mode for compact navigation and favicon-related use", () => {
@@ -81,7 +80,7 @@ describe("Playground for Laravel Logo Specification", () => {
     // Contains the blue container and SVG icon
     expect(html).toContain("w-[36px] h-[36px]");
     expect(html).toContain("bg-[#0052FF]");
-    expect(html).toContain("w-[22px] h-[22px]");
+    expect(html).toContain("w-[24px] h-[24px]");
     expect(html).toContain("text-white");
 
     // Does NOT render wordmark text in icon-only mode
@@ -104,9 +103,9 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(brandIcon).not.toContain("for Laravel");
   });
 
-  it("keeps Playground text black and for Laravel text #71717A in both light and dark mode", () => {
+  it("keeps Playground text black in both light and dark mode and preserves #52525B secondary hierarchy", () => {
     const html = renderToStaticMarkup(React.createElement(Logo, { size: "large" }));
     expect(html).toContain("text-black dark:text-black");
-    expect(html).toContain("text-[#71717A] dark:text-[#71717A]");
+    expect(html).toContain("text-[#52525B]");
   });
 });
