@@ -94,16 +94,16 @@ const VARIANT_CONFIGS: Record<LogoVariant, VariantConfig> = {
     gapClass: "gap-2",
     primaryClass: "text-[14px] leading-[17px]",
     secondaryClass: "text-[11px] leading-[13px]",
-    lineGapClass: "gap-[1px]",
+    lineGapClass: "gap-[2px]",
   },
   default: {
     boxClass: "w-[36px] h-[36px]",
     iconClass: "w-[22px] h-[22px]",
     strokeWidth: 2.5,
-    gapClass: "gap-2.5",
+    gapClass: "gap-3",
     primaryClass: "text-[16px] leading-[19px]",
-    secondaryClass: "text-[12px] leading-[15px]",
-    lineGapClass: "gap-[2px]",
+    secondaryClass: "text-[12px] leading-[14px]",
+    lineGapClass: "gap-[3px]",
   },
   large: {
     boxClass: "w-[44px] h-[44px]",
@@ -185,7 +185,7 @@ export function Logo({
           Playground
         </span>
         <span
-          className={`${config.secondaryClass} font-normal text-[#52525B] dark:text-[#A1A1AA] tracking-normal whitespace-nowrap`}
+          className={`${config.secondaryClass} font-normal text-[#6B7280] dark:text-[#9CA3AF] tracking-normal whitespace-nowrap`}
         >
           for Laravel
         </span>
