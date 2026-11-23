@@ -185,7 +185,7 @@ export function Logo({
           Playground
         </span>
         <span
-          className={`${config.secondaryClass} font-normal text-[#71717A] dark:text-[#A1A1AA] tracking-normal whitespace-nowrap`}
+          className={`${config.secondaryClass} font-normal text-[#71717A] dark:text-[#71717A] tracking-normal whitespace-nowrap`}
         >
           for Laravel
         </span>

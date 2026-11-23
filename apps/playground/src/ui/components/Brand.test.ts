@@ -104,9 +104,9 @@ describe("Playground for Laravel Logo Specification", () => {
     expect(brandIcon).not.toContain("for Laravel");
   });
 
-  it("keeps Playground text black in both light and dark mode", () => {
+  it("keeps Playground text black and for Laravel text #71717A in both light and dark mode", () => {
     const html = renderToStaticMarkup(React.createElement(Logo, { size: "large" }));
     expect(html).toContain("text-black dark:text-black");
-    expect(html).toContain("dark:text-[#A1A1AA]");
+    expect(html).toContain("text-[#71717A] dark:text-[#71717A]");
   });
 });
