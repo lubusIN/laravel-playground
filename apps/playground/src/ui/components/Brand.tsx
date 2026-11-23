@@ -180,7 +180,7 @@ export function Logo({
       {iconBox}
       <div className={`flex flex-col text-left justify-center ${config.lineGapClass}`}>
         <span
-          className={`${config.primaryClass} font-semibold text-[#171717] dark:text-[#FAFAFA] tracking-[-0.02em] whitespace-nowrap`}
+          className={`${config.primaryClass} font-semibold text-black dark:text-[#FAFAFA] tracking-[-0.02em] whitespace-nowrap`}
         >
           Playground
         </span>

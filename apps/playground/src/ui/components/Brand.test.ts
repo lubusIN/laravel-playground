@@ -41,7 +41,7 @@ describe("Playground for Laravel Logo Specification", () => {
 
     // Two-line wordmark: Playground (18px, 600, leading 22px, tracking -0.02em) and for Laravel (13px, 400, leading 18px)
     expect(html).toContain("text-[18px] leading-[22px]");
-    expect(html).toContain("font-semibold text-[#171717]");
+    expect(html).toContain("font-semibold text-black");
     expect(html).toContain("tracking-[-0.02em]");
     expect(html).toContain("Playground");
 
