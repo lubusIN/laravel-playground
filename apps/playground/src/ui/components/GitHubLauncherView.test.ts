@@ -259,6 +259,14 @@ describe("GitHubLauncherView Refinements", () => {
       expect(html).toContain("Opening Gymie");
       expect(html).not.toContain("Getting Gymie ready");
 
+      // Centered branding with 40px spacing (mb-10) and responsive large/default variants
+      expect(html).toContain("mb-10");
+      expect(html).toContain("flex justify-center");
+      expect(html).toContain("bg-[#0052FF]");
+      expect(html).toContain("w-[44px] h-[44px]");
+      expect(html).toContain("Playground");
+      expect(html).toContain("for Laravel");
+
       // Repository and branch below heading
       expect(html).toContain("lubusIN/gymie");
       expect(html).toContain("3.x");

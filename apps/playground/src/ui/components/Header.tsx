@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
 import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 import { formatElapsedTime } from "../composer/composer-output-parser";
-import { PlaygroundLogo } from "./Brand";
+import { PlaygroundLogo, Logo } from "./Brand";
 
 export type HeaderProps = {
   projectName: string;
@@ -180,9 +180,9 @@ export function Header({
             onClick={onOpenWelcome}
             aria-label="Playground for Laravel"
             title="Playground for Laravel"
-            className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5E7EB] bg-white text-[#171717] hover:bg-[#F4F4F5] transition shrink-0"
+            className="flex h-9 w-9 items-center justify-center rounded-[6px] overflow-hidden transition shrink-0 hover:opacity-90 cursor-pointer"
           >
-            <PlaygroundLogo className="h-4.5 w-4.5 text-[#171717]" />
+            <Logo size="default" iconOnly />
           </button>
         ) : null}
 

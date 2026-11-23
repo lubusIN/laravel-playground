@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { PlaygroundBrand } from "./Brand";
+import { PlaygroundBrand, Logo } from "./Brand";
 
 export interface GitHubLauncherStage {
   id: string;
@@ -130,13 +130,18 @@ export function GitHubLauncherView({
 
         {/* Compact Card (smaller than installation screen: ~460px wide) */}
         <div className="w-full max-w-[460px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center transition-all">
-          {/* Small Laravel Playground Branding */}
-          <div className="flex justify-center">
-            <PlaygroundBrand variant="compact" />
+          {/* Centered Playground for Laravel Branding: Large on desktop, Default on mobile */}
+          <div className="flex justify-center mb-10">
+            <div className="sm:hidden">
+              <Logo size="default" />
+            </div>
+            <div className="hidden sm:inline-flex">
+              <Logo size="large" />
+            </div>
           </div>
 
           {/* Heading: "Opening {ProjectName}" */}
-          <h1 className="mt-3.5 text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
+          <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
             Opening {displayProjectName}
           </h1>
 
@@ -306,7 +311,7 @@ export function GitHubLauncherView({
       <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-left transition-all">
         {/* Left-aligned Header: Branding */}
         <div className="flex items-center">
-          <PlaygroundBrand variant="compact" />
+          <Logo size="default" />
         </div>
 
         {/* Heading: "Getting {displayProjectName} ready" */}

@@ -1,14 +1,14 @@
 import { describe, it, expect } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PlaygroundLogo, PlaygroundBrand } from "./Brand";
+import { PlaygroundLogo, Logo, PlaygroundBrand } from "./Brand";
 
-describe("Playground Brand & Standardized Branding", () => {
-  it("renders Pure Prompt PlaygroundLogo with 24x24 viewBox, outline strokes, and no Laravel official mark", () => {
-    const rendered = PlaygroundLogo({ className: "h-6 w-6 text-[#171717]" });
+describe("Playground for Laravel Logo Specification", () => {
+  it("renders Pure Prompt PlaygroundLogo with 24x24 viewBox, outline strokes, 2.5px stroke width, and no Laravel official mark", () => {
+    const rendered = PlaygroundLogo({ className: "h-6 w-6 text-white" });
     expect(rendered.props.viewBox).toBe("0 0 24 24");
-    expect(rendered.props.className).toContain("text-[#171717]");
-    expect(rendered.props.strokeWidth).toBe(2);
+    expect(rendered.props.className).toContain("text-white");
+    expect(rendered.props.strokeWidth).toBe(2.5);
     expect(rendered.props.strokeLinecap).toBe("round");
     expect(rendered.props.strokeLinejoin).toBe("round");
 
@@ -21,35 +21,89 @@ describe("Playground Brand & Standardized Branding", () => {
     expect(html).not.toContain("#EF3028");
   });
 
-  it("renders PlaygroundBrand full variant with 'Playground for Laravel' two-tone wordmark", () => {
-    const el = React.createElement(PlaygroundBrand, { variant: "full" });
+  it("renders Large variant with 44px container, #0052FF background, 6px border radius, and 26px white icon", () => {
+    const el = React.createElement(Logo, { size: "large" });
     const html = renderToStaticMarkup(el);
 
-    expect(html).toContain("Playground");
-    expect(html).toContain("for Laravel");
+    // 44px container box with #0052FF background and 6px border-radius
+    expect(html).toContain("w-[44px] h-[44px]");
+    expect(html).toContain("bg-[#0052FF]");
+    expect(html).toContain("rounded-[6px]");
+    expect(html).toContain("border-radius:6px");
+
+    // 26px white terminal icon with 2.5px stroke width
+    expect(html).toContain("w-[26px] h-[26px]");
+    expect(html).toContain("text-white");
+    expect(html).toContain('stroke-width="2.5"');
+
+    // Gap between container and wordmark is 12px (gap-3)
+    expect(html).toContain("gap-3");
+
+    // Two-line wordmark: Playground (18px, 600, leading 22px, tracking -0.02em) and for Laravel (13px, 400, leading 18px)
+    expect(html).toContain("text-[18px] leading-[22px]");
     expect(html).toContain("font-semibold text-[#171717]");
+    expect(html).toContain("tracking-[-0.02em]");
+    expect(html).toContain("Playground");
+
+    expect(html).toContain("text-[13px] leading-[18px]");
     expect(html).toContain("font-normal text-[#71717A]");
+    expect(html).toContain("tracking-normal");
+    expect(html).toContain("for Laravel");
   });
 
-  it("renders PlaygroundBrand compact and icon variants", () => {
-    const compactEl = React.createElement(PlaygroundBrand, { variant: "compact" });
-    const compactHtml = renderToStaticMarkup(compactEl);
-    expect(compactHtml).toContain("Playground");
-    expect(compactHtml).toContain("for Laravel");
-    expect(compactHtml).toContain("text-[14px]");
+  it("renders Default and Small variants with matching proportional dimensions", () => {
+    // Default variant: 36px box, 22px icon, 16px text
+    const defaultHtml = renderToStaticMarkup(React.createElement(Logo, { size: "default" }));
+    expect(defaultHtml).toContain("w-[36px] h-[36px]");
+    expect(defaultHtml).toContain("w-[22px] h-[22px]");
+    expect(defaultHtml).toContain("text-[16px] leading-[20px]");
+    expect(defaultHtml).toContain("text-[12px] leading-[16px]");
+    expect(defaultHtml).toContain("bg-[#0052FF]");
+    expect(defaultHtml).toContain("rounded-[6px]");
 
-    const iconEl = React.createElement(PlaygroundBrand, { variant: "icon" });
-    const iconHtml = renderToStaticMarkup(iconEl);
-    expect(iconHtml).toContain("viewBox=\"0 0 24 24\"");
-    expect(iconHtml).not.toContain("for Laravel");
+    // Small variant: 28px box, 17px icon, 14px text
+    const smallHtml = renderToStaticMarkup(React.createElement(Logo, { size: "small" }));
+    expect(smallHtml).toContain("w-[28px] h-[28px]");
+    expect(smallHtml).toContain("w-[17px] h-[17px]");
+    expect(smallHtml).toContain("text-[14px] leading-[18px]");
+    expect(smallHtml).toContain("text-[11px] leading-[14px]");
+    expect(smallHtml).toContain("bg-[#0052FF]");
+    expect(smallHtml).toContain("rounded-[6px]");
   });
 
-  it("scales cleanly and supports light and dark themes using monochrome currentColor", () => {
-    const rendered16 = renderToStaticMarkup(React.createElement(PlaygroundLogo, { className: "h-4 w-4 text-current" }));
-    expect(rendered16).toContain("h-4 w-4");
-    expect(rendered16).toContain("stroke=\"currentColor\"");
+  it("supports icon-only mode for compact navigation and favicon-related use", () => {
+    const iconOnlyEl = React.createElement(Logo, { iconOnly: true, size: "default" });
+    const html = renderToStaticMarkup(iconOnlyEl);
 
-    const rendered32 = renderToStaticMarkup(React.createElement(PlaygroundLogo, { className: "h-8 w-8 text-white" }));
-    expect(rendered32).toContain("h-8 w-8");
+    // Contains the blue container and SVG icon
+    expect(html).toContain("w-[36px] h-[36px]");
+    expect(html).toContain("bg-[#0052FF]");
+    expect(html).toContain("w-[22px] h-[22px]");
+    expect(html).toContain("text-white");
+
+    // Does NOT render wordmark text in icon-only mode
+    expect(html).not.toContain("Playground");
+    expect(html).not.toContain("for Laravel");
+  });
+
+  it("maintains backwards compatibility with PlaygroundBrand alias and legacy variants", () => {
+    const brandFull = renderToStaticMarkup(React.createElement(PlaygroundBrand, { variant: "full" }));
+    expect(brandFull).toContain("w-[44px] h-[44px]");
+    expect(brandFull).toContain("Playground");
+    expect(brandFull).toContain("for Laravel");
+
+    const brandCompact = renderToStaticMarkup(React.createElement(PlaygroundBrand, { variant: "compact" }));
+    expect(brandCompact).toContain("w-[36px] h-[36px]");
+    expect(brandCompact).toContain("Playground");
+
+    const brandIcon = renderToStaticMarkup(React.createElement(PlaygroundBrand, { variant: "icon" }));
+    expect(brandIcon).toContain("bg-[#0052FF]");
+    expect(brandIcon).not.toContain("for Laravel");
+  });
+
+  it("supports dark theme classes on typography and white icon", () => {
+    const html = renderToStaticMarkup(React.createElement(Logo, { size: "large" }));
+    expect(html).toContain("dark:text-[#FAFAFA]");
+    expect(html).toContain("dark:text-[#A1A1AA]");
   });
 });
