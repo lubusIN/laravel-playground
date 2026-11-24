@@ -119,25 +119,36 @@ describe("LinkGeneratorPage and Route Resolution", () => {
   });
 
   describe("Source Code & Non-PHP-WASM Isolation Verification", () => {
-    it("ensures LinkGeneratorPage does NOT trigger workspace initialization or PHP-WASM", () => {
+    it("ensures LinkGeneratorPage follows the understated two-column layout and does NOT trigger PHP-WASM", () => {
       const pageFile = path.resolve(__dirname, "LinkGeneratorPage.tsx");
       const content = fs.readFileSync(pageFile, "utf-8");
 
-      // Verify essential sections exist
-      expect(content).toContain("Playground Link &amp; Badge Generator");
-      expect(content).toContain("GitHub Repository");
-      expect(content).toContain("Repository Configuration (playground.json)");
-      expect(content).toContain("Launch Configuration &amp; Overrides");
-      expect(content).toContain("Official README Badge");
-      expect(content).toContain("Generated Links &amp; Snippets");
+      // Verify new minimal heading and description
+      expect(content).toContain("Create a Playground link");
+      expect(content).toContain("Let anyone try your Laravel project in their browser.");
 
-      // Verify snippet outputs and actions
-      expect(content).toContain("Direct Playground URL");
-      expect(content).toContain("Markdown (for GitHub README.md)");
-      expect(content).toContain("HTML (for Documentation &amp; Blogs)");
+      // Verify removed SaaS wizard elements
+      expect(content).not.toContain("Standalone Developer Tool");
+      expect(content).not.toContain("Official README Badge");
+      expect(content).not.toContain("approved Runway / Slide mark");
+
+      // Verify left column controls
+      expect(content).toContain("GitHub repository");
+      expect(content).toContain("Branch, tag or commit");
+      expect(content).toContain("Starting route");
+      expect(content).toContain("Workspace view");
+      expect(content).toContain("playground.json detected");
+
+      // Verify right column outputs & tabs
       expect(content).toContain("Download SVG");
-      expect(content).toContain("Open in Playground");
+      expect(content).toContain("Markdown");
+      expect(content).toContain("HTML");
+      expect(content).toContain("URL");
+      expect(content).toContain("Test link");
       expect(content).toContain("Copied!");
+
+      // Verify two-column layout class
+      expect(content).toContain("grid-cols-1 lg:grid-cols-12");
 
       // Verify no workspace initialization, no PHP-WASM, no Monaco
       expect(content).not.toContain("getPlaygroundApi");
