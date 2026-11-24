@@ -88,6 +88,8 @@ const SETTINGS_KEY = "settings-v1";
 const BASELINE_KEY = "baseline-v1";
 const NAMED_PREFIX = "named-v1:";
 const SETUP_STATE_KEY = "setup-state-v1";
+const COOKIES_PREFIX = "cookies-v1:";
+const LOGOUT_PREFIX = "logged-out-v1:";
 
 export interface FsOperationContext {
   projectId?: string;
@@ -425,6 +427,101 @@ async function idbDeleteBaseline(): Promise<void> {
       tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
       tx.objectStore(SNAPSHOT_STORE).delete(getBaselineKey());
     });
+  } finally {
+    db.close();
+  }
+}
+
+function projectCookiesKey(projectId: string): string {
+  return `${COOKIES_PREFIX}${projectId}`;
+}
+
+async function idbGetProjectCookies(projectId: string): Promise<Record<string, string> | null> {
+  if (!projectId) return null;
+  const db = await openSnapshotDb();
+  try {
+    return await new Promise((resolve) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readonly");
+      const store = tx.objectStore(SNAPSHOT_STORE);
+      const req = store.get(projectCookiesKey(projectId));
+      req.onsuccess = () => resolve((req.result as Record<string, string>) ?? null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+async function idbPutProjectCookies(projectId: string, cookies: Record<string, string>): Promise<void> {
+  if (!projectId) return;
+  const db = await openSnapshotDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
+      tx.objectStore(SNAPSHOT_STORE).put(cookies, projectCookiesKey(projectId));
+    });
+  } catch {
+    // ignore
+  } finally {
+    db.close();
+  }
+}
+
+async function idbDeleteProjectCookies(projectId: string): Promise<void> {
+  if (!projectId) return;
+  const db = await openSnapshotDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
+      tx.objectStore(SNAPSHOT_STORE).delete(projectCookiesKey(projectId));
+    });
+  } catch {
+    // ignore
+  } finally {
+    db.close();
+  }
+}
+
+function projectLoggedOutKey(projectId: string): string {
+  return `${LOGOUT_PREFIX}${projectId}`;
+}
+
+async function idbGetProjectLoggedOut(projectId: string): Promise<boolean> {
+  if (!projectId) return false;
+  const db = await openSnapshotDb();
+  try {
+    return await new Promise((resolve) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readonly");
+      const store = tx.objectStore(SNAPSHOT_STORE);
+      const req = store.get(projectLoggedOutKey(projectId));
+      req.onsuccess = () => resolve(Boolean(req.result));
+      req.onerror = () => resolve(false);
+    });
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+async function idbPutProjectLoggedOut(projectId: string, loggedOut: boolean): Promise<void> {
+  if (!projectId) return;
+  const db = await openSnapshotDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
+      tx.objectStore(SNAPSHOT_STORE).put(loggedOut, projectLoggedOutKey(projectId));
+    });
+  } catch {
+    // ignore
   } finally {
     db.close();
   }
@@ -942,6 +1039,9 @@ type ExposedApi = {
   submitTerminalInput(promptId: string, value: any): Promise<void>;
   cancelTerminalInput(promptId?: string): Promise<void>;
   setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; version: string; error?: string }>;
+  setSessionCookie(name: string, value: string): Promise<void>;
+  getSessionCookies(): Promise<Record<string, string>>;
+  clearSessionCookies(): Promise<void>;
 };
 
 const textEncoder = new TextEncoder();
@@ -2021,13 +2121,13 @@ function exportOverlayZipBytes(options?: { includeVendor?: boolean }): Uint8Arra
 
   const hasApp = !!files["vendor/laravel/framework/src/Illuminate/Foundation/Application.php"];
   emitWorkerLog("info", `exportOverlayZip: collected ${Object.keys(files).length} files (vendor=${shouldIncludeVendor}, hasApp=${hasApp})`);
-  return zipSync(files, { level: 0 });
+  return zipSync(files, { level: 1 });
 }
 
 function exportVendorZipBytes(): { zip: Uint8Array; count: number } {
   const files: Record<string, Uint8Array> = {};
   if (!php || !safeIsDir("/workspace/vendor")) {
-    return { zip: zipSync(files, { level: 0 }), count: 0 };
+    return { zip: zipSync(files, { level: 1 }), count: 0 };
   }
 
   const walk = (abs: string) => {
@@ -2058,7 +2158,7 @@ function exportVendorZipBytes(): { zip: Uint8Array; count: number } {
   walk("/workspace/vendor");
   const count = Object.keys(files).length;
   emitWorkerLog("info", `exportVendorZip: collected ${count} vendor files`);
-  return { zip: zipSync(files, { level: 0 }), count };
+  return { zip: zipSync(files, { level: 1 }), count };
 }
 
 let vendorDirty = false;
@@ -2610,6 +2710,12 @@ async function rebootWorkspace({
   } else {
     // Fast in-place reset: keep PHP runtime alive, restore workspace overlay
     cookieStore = new HttpCookieStore();
+    if (currentOwnerProjectId) {
+      const savedCookies = await idbGetProjectCookies(currentOwnerProjectId);
+      if (savedCookies && Object.keys(savedCookies).length > 0) {
+        cookieStore.cookies = { ...savedCookies };
+      }
+    }
     requestHandler = createRequestHandler();
     status = null;
     missingViewHealAttempted = false;
@@ -3550,6 +3656,16 @@ async function setCurrentProject(projectId: string, snapshotName?: string, sessi
   if (sessionId) {
     currentSessionId = sessionId;
   }
+  if (projectId) {
+    const savedCookies = await idbGetProjectCookies(projectId);
+    cookieStore = new HttpCookieStore();
+    if (savedCookies && Object.keys(savedCookies).length > 0) {
+      cookieStore.cookies = { ...savedCookies };
+    }
+    if (requestHandler) {
+      requestHandler = createRequestHandler();
+    }
+  }
   try {
     const vSnap = await idbGetNamedSnapshot(`proj-vendor-${projectId}`);
     if (vSnap?.zip) {
@@ -3934,6 +4050,7 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
         }
 
         emitWorkerLog("info", `Restoring dependencies from snapshot "${candidate.name}" (${vendorEntries.length} files)...`);
+        const createdDirs = new Set<string>(["/workspace/vendor"]);
         for (const [rel, data] of vendorEntries) {
           if (!rel || rel.endsWith("/")) continue;
           const cleanRel = rel.replace(/^\/+/, "").replace(/\/+$/, "");
@@ -3945,8 +4062,16 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
           }
           const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanRel}`);
           const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
-          if (dir && !safeIsDir(dir)) {
-            try { if (php) php.mkdirTree(dir); } catch {}
+          if (dir && !createdDirs.has(dir)) {
+            if (!safeIsDir(dir)) {
+              try { if (php) php.mkdirTree(dir); } catch {}
+            }
+            let cur = dir;
+            while (cur && cur !== "/workspace" && cur !== "") {
+              createdDirs.add(cur);
+              const slash = cur.lastIndexOf("/");
+              cur = slash > 0 ? cur.slice(0, slash) : "";
+            }
           }
           if (php) php.writeFile(fullPath, data);
         }
@@ -6305,6 +6430,39 @@ const STATIC_ASSET_MIME_TYPES: Record<string, string> = {
   xml: "application/xml; charset=utf-8"
 };
 
+async function setSessionCookie(name: string, value: string): Promise<void> {
+  if (!name) return;
+  cookieStore.cookies[name] = value;
+  if (currentOwnerProjectId) {
+    await idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies);
+    // Setting an active session cookie clears the logged out flag
+    await idbPutProjectLoggedOut(currentOwnerProjectId, false);
+  }
+}
+
+async function getSessionCookies(): Promise<Record<string, string>> {
+  return { ...cookieStore.cookies };
+}
+
+async function clearSessionCookies(): Promise<void> {
+  cookieStore = new HttpCookieStore();
+  requestHandler = createRequestHandler();
+  if (currentOwnerProjectId) {
+    await idbDeleteProjectCookies(currentOwnerProjectId);
+  }
+}
+
+async function isProjectLoggedOut(): Promise<boolean> {
+  if (!currentOwnerProjectId) return false;
+  return await idbGetProjectLoggedOut(currentOwnerProjectId);
+}
+
+async function setProjectLoggedOut(loggedOut: boolean): Promise<void> {
+  if (currentOwnerProjectId) {
+    await idbPutProjectLoggedOut(currentOwnerProjectId, loggedOut);
+  }
+}
+
 const api: ExposedApi = {
   async request(req: any) {
     await init();
@@ -6381,6 +6539,23 @@ const api: ExposedApi = {
           if (name) {
             cookieStore.cookies[name] = val;
           }
+        }
+      }
+      if (currentOwnerProjectId) {
+        idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
+      }
+    }
+
+    const reqMethod = (req?.method || "GET").toUpperCase();
+    if (reqMethod === "POST") {
+      const p = pathname.toLowerCase();
+      if (p === "/logout" || p.endsWith("/logout")) {
+        if (currentOwnerProjectId) {
+          idbPutProjectLoggedOut(currentOwnerProjectId, true).catch(() => {});
+        }
+      } else if (p === "/login" || p.endsWith("/login")) {
+        if (currentOwnerProjectId) {
+          idbPutProjectLoggedOut(currentOwnerProjectId, false).catch(() => {});
         }
       }
     }
@@ -6496,6 +6671,9 @@ if (!function_exists('svg')) {
 
     // Laravel may write sessions/cache/etc during requests.
     schedulePersistOverlay();
+    if (currentOwnerProjectId && Object.keys(cookieStore.cookies).length > 0) {
+      idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
+    }
     return res;
   },
   getStatus,
@@ -6549,6 +6727,11 @@ if (!function_exists('svg')) {
   ensureAdminerTools,
   submitTerminalInput,
   cancelTerminalInput,
+  setSessionCookie,
+  getSessionCookies,
+  clearSessionCookies,
+  isProjectLoggedOut,
+  setProjectLoggedOut,
 };
 
 const [setReady] = exposeAPI(api);

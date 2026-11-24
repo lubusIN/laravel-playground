@@ -246,6 +246,7 @@ describe("Repository Configuration V1 (playground.json) Integration Suite", () =
         readText: vi.fn().mockResolvedValue("APP_KEY=base64:existingkey1234567890\n"),
         writeText: vi.fn().mockResolvedValue(undefined),
         mkdir: vi.fn().mockResolvedValue(undefined),
+        setSessionCookie: vi.fn().mockResolvedValue(undefined),
         runPhp: vi.fn().mockImplementation((args) => {
           executedPhpCode = args[1] || "";
           return Promise.resolve({
@@ -254,6 +255,7 @@ describe("Repository Configuration V1 (playground.json) Integration Suite", () =
               success: true,
               cookieName: "laravel_session",
               sessionId: "sess_abc123456789",
+              cookieValue: "enc_session_val_xyz123",
               userId: 1,
               email: "test@example.com",
             }),
@@ -307,11 +309,15 @@ describe("Repository Configuration V1 (playground.json) Integration Suite", () =
       // Verify PHP authentication snippet executed with configured parameters
       expect(executedPhpCode).toContain("$guard = 'web'");
       expect(executedPhpCode).toContain("$email = 'test@example.com'");
-      expect(executedPhpCode).toContain("Auth::guard($guard)->setUser($user)");
+      expect(executedPhpCode).toContain("$guardInstance->setUser($user)");
+      expect(executedPhpCode).toContain("$guardInstance->login($user)");
+      expect(executedPhpCode).toContain("CookieValuePrefix");
+      expect(executedPhpCode).toContain("encrypter");
 
-      // Verify HTTP smoke test request was sent with the authenticated session cookie
+      // Verify session cookie was set in runtime cookie store and passed in smoke test
+      expect(mockApi.setSessionCookie).toHaveBeenCalledWith("laravel_session", "enc_session_val_xyz123");
       expect(capturedRequestHeaders).toBeDefined();
-      expect(capturedRequestHeaders["cookie"]).toBe("laravel_session=sess_abc123456789");
+      expect(capturedRequestHeaders["cookie"]).toBe("laravel_session=enc_session_val_xyz123");
     });
 
     it("logs a non-fatal warning when configured auto-login user is not found in database", async () => {

@@ -395,7 +395,12 @@ self.addEventListener("fetch", (event: FetchEvent) => {
       // Keep iframe navigations scoped: if a navigation goes to an unscoped same-origin URL
       // (e.g. clicking `<a href="/login">`), redirect it into `/preview/<scope>/...` so
       // subsequent subresource requests keep a scoped referrer.
-      if (event.request.mode === "navigate" && (scopeSource === "referrer" || scopeSource === "client")) {
+      // Note: Only redirect idempotent GET requests; redirecting a POST with 302 converts it to a GET (HTTP spec).
+      if (
+        event.request.mode === "navigate" &&
+        event.request.method === "GET" &&
+        (scopeSource === "referrer" || scopeSource === "client")
+      ) {
         if (!(url.pathname === basePath || url.pathname.startsWith(basePath + "/"))) {
           const redirectUrl = new URL(self.location.origin);
           redirectUrl.pathname = `${basePath}${url.pathname}`.replace(/\/{2,}/g, "/");

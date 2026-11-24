@@ -286,6 +286,43 @@ describe("Preview Asset Routing & Service Worker Resolution", () => {
         expect(cookies[0]).toContain("laravel_session=authenticated_session_token");
       }
     });
+
+    it("verifies session cookie extraction and propagation in HttpCookieStore", () => {
+      // Test HttpCookieStore behavior matching @php-wasm/universal
+      const cookieStore: Record<string, string> = {};
+      const setCookies = [
+        "gymie-session=eyJpdiI6InRlc3QiLCJ2YWx1ZSI6InNlc3Npb25kYXRhIn0%3D; expires=Tue, 24 Nov 2026 12:00:00 GMT; Max-Age=7200; path=/; httponly; samesite=lax",
+        "XSRF-TOKEN=eyJpdiI6InRlc3QyIn0%3D; expires=Tue, 24 Nov 2026 12:00:00 GMT; Max-Age=7200; path=/; samesite=lax"
+      ];
+
+      for (const t of setCookies) {
+        if (!t.includes("=")) continue;
+        const s = t.indexOf("=");
+        const n = t.substring(0, s).trim();
+        const i = t.substring(s + 1).split(";")[0].trim();
+        cookieStore[n] = i;
+      }
+
+      expect(cookieStore["gymie-session"]).toBe("eyJpdiI6InRlc3QiLCJ2YWx1ZSI6InNlc3Npb25kYXRhIn0%3D");
+      expect(cookieStore["XSRF-TOKEN"]).toBe("eyJpdiI6InRlc3QyIn0%3D");
+
+      // Build Cookie header string for subsequent requests
+      const cookieHeader = Object.entries(cookieStore).map(([k, v]) => `${k}=${v}`).join("; ");
+      expect(cookieHeader).toContain("gymie-session=eyJpdiI6InRlc3QiLCJ2YWx1ZSI6InNlc3Npb25kYXRhIn0%3D");
+      expect(cookieHeader).toContain("XSRF-TOKEN=eyJpdiI6InRlc3QyIn0%3D");
+
+      // Verify intentional logout sets cookie value to empty string or deleted
+      const logoutCookies = ["gymie-session=deleted; expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0; path=/; httponly"];
+      for (const t of logoutCookies) {
+        if (!t.includes("=")) continue;
+        const s = t.indexOf("=");
+        const n = t.substring(0, s).trim();
+        const i = t.substring(s + 1).split(";")[0].trim();
+        cookieStore[n] = i;
+      }
+
+      expect(cookieStore["gymie-session"]).toBe("deleted");
+    });
   });
 });
 

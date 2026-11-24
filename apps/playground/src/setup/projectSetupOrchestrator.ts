@@ -46,6 +46,97 @@ export interface SetupOrchestratorOptions {
   onLogChunk?: (stepId: string, chunk: string) => void;
 }
 
+export interface AutoLoginResult {
+  success: boolean;
+  cookieName?: string;
+  sessionId?: string;
+  cookieValue?: string;
+  userId?: string | number;
+  email?: string;
+  error?: string;
+}
+
+export async function executeAutoLoginSession(
+  api: { runPhp: (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>; setSessionCookie?: (name: string, value: string) => Promise<void> },
+  loginConfig: { guard?: string; user?: { email?: string; id?: string | number } }
+): Promise<AutoLoginResult> {
+  const guard = loginConfig.guard || "web";
+  const email = loginConfig.user?.email || "";
+  const userId = loginConfig.user?.id ? String(loginConfig.user.id) : "";
+
+  const phpCode = `
+$guard = '${guard.replace(/'/g, "\\'")}';
+$email = '${email.replace(/'/g, "\\'")}';
+$userId = '${userId.replace(/'/g, "\\'")}';
+$userModel = config('auth.providers.users.model', \\App\\Models\\User::class);
+try {
+    $user = null;
+    if ($email !== '') {
+        $user = $userModel::where('email', $email)->first();
+    } elseif ($userId !== '') {
+        $user = $userModel::find($userId);
+    }
+    if (!$user) {
+        $user = $userModel::first();
+    }
+    if (!$user) {
+        echo json_encode(['success' => false, 'error' => "User not found for auto-login (email: {$email})"]);
+        exit(0);
+    }
+
+    $session = app('session.store');
+    $session->start();
+
+    $guardInstance = \\Illuminate\\Support\\Facades\\Auth::guard($guard);
+    $guardInstance->setUser($user);
+    $guardInstance->login($user);
+
+    if (method_exists($user, 'getAuthPassword') && $user->getAuthPassword()) {
+        $session->put('password_hash_' . $guard, $user->getAuthPassword());
+    }
+
+    $session->save();
+
+    $cookieName = config('session.cookie');
+    $sessionId = $session->getId();
+
+    $encrypter = app('encrypter');
+    if (class_exists(\\Illuminate\\Cookie\\CookieValuePrefix::class)) {
+        $prefix = \\Illuminate\\Cookie\\CookieValuePrefix::create($cookieName, $encrypter->getKey());
+        $encryptedCookie = $encrypter->encrypt($prefix . $sessionId, false);
+    } else {
+        $encryptedCookie = $encrypter->encrypt($sessionId, false);
+    }
+
+    echo json_encode([
+        'success' => true,
+        'cookieName' => $cookieName,
+        'sessionId' => $sessionId,
+        'cookieValue' => $encryptedCookie,
+        'userId' => $user->getAuthIdentifier(),
+        'email' => method_exists($user, 'getEmailForPasswordReset') ? $user->getEmailForPasswordReset() : ($user->email ?? $email)
+    ]);
+} catch (\\Throwable $e) {
+    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+}
+`;
+
+  const loginRes = await api.runPhp(["-r", phpCode]);
+  const stdout = (loginRes.stdout || "").trim();
+  const jsonMatch = stdout.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    return { success: false, error: "Invalid auto-login output from PHP" };
+  }
+  const authData: AutoLoginResult = JSON.parse(jsonMatch[0]);
+  if (authData.success && authData.cookieName && (authData.cookieValue || authData.sessionId)) {
+    const val = authData.cookieValue || authData.sessionId!;
+    if (typeof api.setSessionCookie === "function") {
+      await api.setSessionCookie(authData.cookieName, val).catch(() => {});
+    }
+  }
+  return authData;
+}
+
 export class ProjectSetupOrchestrator {
   private steps: SetupStep[] = [];
   private currentStepId: string | null = null;
@@ -1261,52 +1352,20 @@ export class ProjectSetupOrchestrator {
       const email = loginConfig.user?.email || "";
       this.appendStepLog(step.id, `Executing automated session login for guard '${guard}' (${email})...`);
 
-      const phpCode = `
-$guard = '${guard.replace(/'/g, "\\'")}';
-$email = '${email.replace(/'/g, "\\'")}';
-$userModel = config('auth.providers.users.model', \\App\\Models\\User::class);
-try {
-    $user = $userModel::where('email', $email)->first();
-    if (!$user) {
-        echo json_encode(['success' => false, 'error' => "User not found with email: {$email}"]);
-        exit(0);
-    }
-    $session = app('session.store');
-    $session->start();
-    \\Illuminate\\Support\\Facades\\Auth::guard($guard)->setUser($user);
-    $session->put(\\Illuminate\\Support\\Facades\\Auth::guard($guard)->getName(), $user->getAuthIdentifier());
-    $session->save();
-    $cookieName = config('session.cookie');
-    $sessionId = $session->getId();
-    echo json_encode([
-        'success' => true,
-        'cookieName' => $cookieName,
-        'sessionId' => $sessionId,
-        'userId' => $user->getAuthIdentifier(),
-        'email' => $email
-    ]);
-} catch (\\Throwable $e) {
-    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
-}
-`;
       try {
-        const loginRes = await api.runPhp(["-r", phpCode]);
-        const stdout = (loginRes.stdout || "").trim();
-        const jsonMatch = stdout.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const authData = JSON.parse(jsonMatch[0]);
-          if (authData.success && authData.cookieName && authData.sessionId) {
-            authCookie = { name: authData.cookieName, value: authData.sessionId };
-            this.appendStepLog(
-              step.id,
-              `[auto-login] Successfully authenticated user '${email}' (session: ${authData.sessionId.slice(0, 8)}...).`
-            );
-          } else {
-            this.appendStepLog(
-              step.id,
-              `[auto-login] Warning: ${authData.error || "Unable to find user for auto-login."}`
-            );
-          }
+        const authData = await executeAutoLoginSession(api as any, loginConfig);
+        if (authData.success && authData.cookieName && (authData.cookieValue || authData.sessionId)) {
+          const cookieVal = authData.cookieValue || authData.sessionId!;
+          authCookie = { name: authData.cookieName, value: cookieVal };
+          this.appendStepLog(
+            step.id,
+            `[auto-login] Successfully authenticated user '${authData.email || email}' (session: ${authData.sessionId?.slice(0, 8)}...).`
+          );
+        } else {
+          this.appendStepLog(
+            step.id,
+            `[auto-login] Warning: ${authData.error || "Unable to find user for auto-login."}`
+          );
         }
       } catch (authErr) {
         this.appendStepLog(step.id, `[auto-login] Warning: Authentication script failed: ${String(authErr)}`);

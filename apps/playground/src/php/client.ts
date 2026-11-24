@@ -233,6 +233,11 @@ export type PlaygroundApi = {
   persistOverlayNow?(): Promise<void>;
   request(req: unknown): Promise<unknown>;
   ensureAdminerTools?(): Promise<boolean>;
+  setSessionCookie?(name: string, value: string): Promise<void>;
+  getSessionCookies?(): Promise<Record<string, string>>;
+  clearSessionCookies?(): Promise<void>;
+  isProjectLoggedOut?(): Promise<boolean>;
+  setProjectLoggedOut?(loggedOut: boolean): Promise<void>;
 };
 
 let apiPromise: Promise<PlaygroundApi> | null = null;

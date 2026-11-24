@@ -72,7 +72,7 @@ import {
   GitHubLauncherView,
   type GitHubLauncherStage,
 } from "./components/GitHubLauncherView";
-import { ProjectSetupOrchestrator } from "../setup/projectSetupOrchestrator";
+import { ProjectSetupOrchestrator, executeAutoLoginSession } from "../setup/projectSetupOrchestrator";
 import { analyzeZipArchive } from "../setup/projectAnalyzer";
 import {
   resolveTargetPhpVersion,
@@ -2619,6 +2619,12 @@ export function App() {
             await activeApi.beginProjectTransition();
           }
 
+          // Set target PHP version before restoring project and snapshot
+          const targetPhp = savedProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
+          if (targetPhp && activeApi.setPhpVersion) {
+            await activeApi.setPhpVersion(targetPhp);
+          }
+
           // Switch project in worker context
           const nextSession = crypto.randomUUID();
           activeSessionIdRef.current = nextSession;
@@ -2626,11 +2632,6 @@ export function App() {
             await activeApi.setCurrentProject(savedProject.id, savedProject.snapshotName, nextSession);
           }
           await activeApi.loadSnapshot(savedProject.snapshotName);
-
-          const targetPhp = savedProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
-          if (targetPhp && activeApi.setPhpVersion) {
-            await activeApi.setPhpVersion(targetPhp);
-          }
 
           // Restore dependencies if incomplete
           try {
@@ -2724,6 +2725,37 @@ export function App() {
           // Verify runtime status is ready
           const finalStatus = await activeApi.getStatus();
           setStatus(finalStatus);
+
+          // If auto-login is configured and user hasn't explicitly logged out,
+          // ensure auto-login session is primed so returning visits always open authenticated.
+          let loginCfg: any = null;
+          try {
+            const rawConfig = await activeApi.readText("/workspace/playground.json");
+            if (rawConfig) {
+              const parsed = JSON.parse(rawConfig);
+              loginCfg = parsed?.login;
+            }
+          } catch {
+            try {
+              const legacyRaw = await activeApi.readText("/workspace/.laravel-playground.json");
+              if (legacyRaw) {
+                const legacyParsed = JSON.parse(legacyRaw);
+                loginCfg = legacyParsed?.login;
+              }
+            } catch {}
+          }
+
+          if (loginCfg && loginCfg.enabled !== false && loginCfg.strategy === "session") {
+            try {
+              const hasLoggedOut = activeApi.isProjectLoggedOut ? await activeApi.isProjectLoggedOut() : false;
+              if (!hasLoggedOut) {
+                appendLauncherLog("Priming automated session login for returning visit...");
+                await executeAutoLoginSession(activeApi, loginCfg);
+              }
+            } catch (authErr) {
+              console.warn("Returning visit auto-login warning:", authErr);
+            }
+          }
 
           updateStage("preview", "completed");
           setAppScreen("workspace");
