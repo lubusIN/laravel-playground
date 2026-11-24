@@ -1,0 +1,7 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://laravelplayground.com/playground.schema.json",
+  "title": "Laravel Playground Repository Configuration",
+  "description": "Configuration schema for preparing and running Laravel applications in Playground for Laravel.",
+  "$ref": "./schemas/playground.schema.v1.json"
+}

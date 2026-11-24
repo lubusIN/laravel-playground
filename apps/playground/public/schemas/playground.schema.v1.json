@@ -1,0 +1,161 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://laravelplayground.com/schemas/playground.schema.v1.json",
+  "title": "Laravel Playground Repository Configuration V1",
+  "description": "Configuration schema for preparing and running Laravel applications in Playground for Laravel.",
+  "type": "object",
+  "required": ["version"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "The configuration schema version. Must be 1."
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 100,
+      "description": "Human-readable name for the application."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "A short summary of what this application does."
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "PHP runtime configuration and extension requirements.",
+      "properties": {
+        "php": {
+          "type": "string",
+          "enum": ["8.3", "8.4"],
+          "default": "8.4",
+          "description": "Target PHP runtime version."
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_]+$"
+          },
+          "description": "Required PHP extensions (e.g. intl, pdo_sqlite)."
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "description": "Safe local environment variables to inject into the .env file.",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean"]
+      }
+    },
+    "setup": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ordered operations to initialize the application.",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "description": "List of setup operations executed in sequential order.",
+          "items": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "composer-install",
+                  "composer-script",
+                  "artisan",
+                  "npm-install",
+                  "npm-build",
+                  "storage-link"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Optional human-readable label for the step in the UI."
+              },
+              "continueOnError": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether subsequent steps should proceed if this step fails."
+              },
+              "script": {
+                "type": "string",
+                "description": "Required for composer-script and optional for npm-build."
+              },
+              "command": {
+                "type": "string",
+                "description": "Required for artisan (e.g. 'migrate', 'db:seed')."
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional arguments passed to the script or command."
+              }
+            }
+          }
+        }
+      }
+    },
+    "login": {
+      "type": "object",
+      "required": ["strategy"],
+      "additionalProperties": false,
+      "description": "Optional automated authentication configuration for isolated demos.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether auto-login should be attempted."
+        },
+        "strategy": {
+          "type": "string",
+          "enum": ["session", "route"],
+          "description": "Authentication strategy: 'session' authenticates a specific seeded user, 'route' navigates to a demo login endpoint."
+        },
+        "guard": {
+          "type": "string",
+          "default": "web",
+          "description": "For session strategy: Laravel authentication guard (e.g. 'web')."
+        },
+        "user": {
+          "type": "object",
+          "required": ["email"],
+          "additionalProperties": false,
+          "description": "For session strategy: credentials for the demo user.",
+          "properties": {
+            "email": {
+              "type": "string",
+              "format": "email",
+              "description": "Email address of the existing demo user."
+            }
+          }
+        },
+        "path": {
+          "type": "string",
+          "description": "For route strategy: relative path to the internal demo login route (e.g. '/demo/login')."
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Preview routing and layout configuration.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Initial route to load in the preview frame (e.g. '/dashboard')."
+        },
+        "view": {
+          "type": "string",
+          "enum": ["preview", "editor", "split"],
+          "default": "preview",
+          "description": "Initial layout view when the workspace opens."
+        }
+      }
+    }
+  }
+}
