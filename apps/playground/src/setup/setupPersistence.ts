@@ -127,7 +127,8 @@ export function areFingerprintsEqual(a?: ProjectFingerprint, b?: ProjectFingerpr
     (a.packageLockHash || "") === (b.packageLockHash || "") &&
     (a.manifestHash || "") === (b.manifestHash || "") &&
     (a.migrationsHash || "") === (b.migrationsHash || "") &&
-    (a.seedersHash || "") === (b.seedersHash || "")
+    (a.seedersHash || "") === (b.seedersHash || "") &&
+    (a.playgroundConfigHash || "") === (b.playgroundConfigHash || "")
   );
 }
 
@@ -139,6 +140,15 @@ export function isSetupStateCurrent(
   currentAnalysis: ProjectAnalysis
 ): boolean {
   if (!persistedState || persistedState.version !== 1) {
+    return false;
+  }
+
+  // If configuration hash has changed, setup is no longer current
+  if (
+    currentAnalysis.fingerprint?.playgroundConfigHash &&
+    persistedState.playgroundConfigHash &&
+    persistedState.playgroundConfigHash !== currentAnalysis.fingerprint.playgroundConfigHash
+  ) {
     return false;
   }
 
@@ -167,7 +177,7 @@ export function isSetupStateCurrent(
     return false;
   }
 
-  // Check fingerprint match (including migrationsHash)
+  // Check fingerprint match (including migrationsHash and playgroundConfigHash)
   return areFingerprintsEqual(persistedState.fingerprint, currentAnalysis.fingerprint);
 }
 

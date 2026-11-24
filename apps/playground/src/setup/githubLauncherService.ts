@@ -7,6 +7,7 @@ import {
   type ProjectId,
   type ProjectRecord,
 } from "../ui/projects/projectService";
+import { discoverPlaygroundConfigFromZip } from "./playgroundConfig";
 import type { ProjectAnalysis } from "./types";
 
 export interface GitHubLauncherParams {
@@ -410,4 +411,45 @@ export async function validateSavedProjectSnapshot(
   } catch {
     return false;
   }
+}
+
+export interface GitHubUpdateCheckResult {
+  hasUpdate: boolean;
+  currentCommitSha?: string;
+  latestCommitSha?: string;
+  configChanged?: boolean;
+}
+
+/**
+ * Checks whether a newer commit or configuration exists on GitHub compared to the local project snapshot.
+ */
+export function checkGitHubRepoUpdateAvailable(params: {
+  existingRecord?: ProjectRecord | null;
+  latestResolution: GitHubRepoResolution;
+  latestConfigHash?: string;
+  existingConfigHash?: string;
+}): GitHubUpdateCheckResult {
+  const existingCommit = params.existingRecord?.gitHubRepo?.commitSha;
+  if (!existingCommit) {
+    return { hasUpdate: false };
+  }
+
+  const commitDiffers = Boolean(
+    params.latestResolution.commitSha &&
+    params.latestResolution.commitSha !== existingCommit &&
+    params.latestResolution.commitSha.toLowerCase() !== existingCommit.toLowerCase()
+  );
+
+  const configChanged = Boolean(
+    params.latestConfigHash &&
+    params.existingConfigHash &&
+    params.latestConfigHash !== params.existingConfigHash
+  );
+
+  return {
+    hasUpdate: commitDiffers || configChanged,
+    currentCommitSha: existingCommit,
+    latestCommitSha: params.latestResolution.commitSha,
+    configChanged,
+  };
 }

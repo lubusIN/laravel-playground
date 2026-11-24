@@ -1,5 +1,6 @@
 import type { MemoryDiagnostic } from "../php/memoryDiagnostics";
 import type { ProjectPhpCompatibilityResult } from "../php/phpVersionCompatibility";
+import type { PlaygroundConfigV1, SetupStepConfig } from "./playgroundConfig";
 
 export type SetupStepStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 
@@ -12,6 +13,7 @@ export interface SetupStep {
   logs?: string[];
   startedAt?: number;
   finishedAt?: number;
+  configStep?: SetupStepConfig;
   // Database metadata
   databaseSnapshotCreated?: boolean;
   pendingMigrationsCount?: number;
@@ -34,6 +36,7 @@ export interface SetupStepDefinition {
   label: string;
   description?: string;
   required?: boolean;
+  configStep?: SetupStepConfig;
 }
 
 export interface ProjectFingerprint {
@@ -44,6 +47,8 @@ export interface ProjectFingerprint {
   manifestHash?: string;
   migrationsHash?: string;
   seedersHash?: string;
+  playgroundConfigHash?: string;
+  commitSha?: string;
 }
 
 export interface ProjectAnalysis {
@@ -86,6 +91,10 @@ export interface ProjectAnalysis {
   phpCompatibility?: ProjectPhpCompatibilityResult;
   targetPhpVersion?: "8.3" | "8.4";
 
+  playgroundConfig?: PlaygroundConfigV1 | null;
+  playgroundConfigSource?: string | null;
+  playgroundConfigError?: string | null;
+
   summary: string;
   detectedSetupSteps: SetupStepDefinition[];
   fingerprint: ProjectFingerprint;
@@ -106,6 +115,9 @@ export interface PersistedSetupState {
   completedStepIds: string[];
   isLaravel: boolean;
   isFilament: boolean;
+  playgroundConfigHash?: string;
+  configVersion?: number;
+  commitSha?: string;
   seederExecution?: SeederExecutionRecord;
   memoryRequirements?: Record<string, string>;
 }

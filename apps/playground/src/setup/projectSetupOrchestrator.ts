@@ -13,6 +13,11 @@ import {
   resolveSqliteRelativePath,
   parseMigrationStatus,
 } from "./projectAnalyzer";
+import {
+  executeRuntimePreflightCheck,
+  compileSafeEnvironment,
+} from "./runtimePreflightService";
+import type { PlaygroundConfigV1, SetupStepConfig } from "./playgroundConfig";
 import { savePersistedSetupState } from "./setupPersistence";
 import type { ProjectAnalysis, SetupStep, SetupStepStatus } from "./types";
 import {
@@ -78,6 +83,7 @@ export class ProjectSetupOrchestrator {
         description: d.description,
         status,
         logs: [],
+        configStep: d.configStep,
         seederClass: isSeedStep ? this.options.selectedSeeder || analysis.availableSeeders?.[0] || "DatabaseSeeder" : undefined,
       };
     });
@@ -221,39 +227,43 @@ export class ProjectSetupOrchestrator {
     this.notify();
 
     try {
-      switch (stepId) {
-        case "import_files":
-          await this.stepImportFiles(step);
-          break;
-        case "composer_install":
-          await this.stepComposerInstall(step);
-          break;
-        case "prepare_env":
-          await this.stepPrepareEnv(step);
-          break;
-        case "database_setup":
-          await this.stepDatabaseSetup(step);
-          break;
-        case "database_migrate":
-          await this.stepDatabaseMigrate(step);
-          break;
-        case "database_seed":
-          await this.stepDatabaseSeed(step);
-          break;
-        case "npm_install":
-          await this.stepNpmInstall(step);
-          break;
-        case "frontend_build":
-          await this.stepFrontendBuild(step);
-          break;
-        case "filament_assets":
-          await this.stepFilamentAssets(step);
-          break;
-        case "prepare_preview":
-          await this.stepPreparePreview(step);
-          break;
-        default:
-          throw new Error(`Unknown step id: ${stepId}`);
+      if (step.configStep) {
+        await this.executeConfiguredStep(step);
+      } else {
+        switch (stepId) {
+          case "import_files":
+            await this.stepImportFiles(step);
+            break;
+          case "composer_install":
+            await this.stepComposerInstall(step);
+            break;
+          case "prepare_env":
+            await this.stepPrepareEnv(step);
+            break;
+          case "database_setup":
+            await this.stepDatabaseSetup(step);
+            break;
+          case "database_migrate":
+            await this.stepDatabaseMigrate(step);
+            break;
+          case "database_seed":
+            await this.stepDatabaseSeed(step);
+            break;
+          case "npm_install":
+            await this.stepNpmInstall(step);
+            break;
+          case "frontend_build":
+            await this.stepFrontendBuild(step);
+            break;
+          case "filament_assets":
+            await this.stepFilamentAssets(step);
+            break;
+          case "prepare_preview":
+            await this.stepPreparePreview(step);
+            break;
+          default:
+            throw new Error(`Unknown step id: ${stepId}`);
+        }
       }
 
       if ((step.status as string) !== "skipped") {
@@ -272,6 +282,152 @@ export class ProjectSetupOrchestrator {
   }
 
   // --- Step Implementations ---
+
+  private async executeConfiguredStep(step: SetupStep): Promise<void> {
+    const type = step.configStep?.type;
+    switch (type) {
+      case "composer-install":
+        await this.stepComposerInstall(step);
+        break;
+      case "composer-script":
+        await this.stepComposerScript(step);
+        break;
+      case "artisan":
+        await this.stepArtisanCommand(step);
+        break;
+      case "npm-install":
+        await this.stepNpmInstall(step);
+        break;
+      case "npm-build":
+        await this.stepFrontendBuild(step);
+        break;
+      case "storage-link":
+        await this.stepStorageLink(step);
+        break;
+      default:
+        throw new Error(`Unsupported configured step type: ${type}`);
+    }
+  }
+
+  private async stepComposerScript(step: SetupStep): Promise<void> {
+    const { api } = this.options;
+    const script = step.configStep?.script;
+    if (!script) {
+      throw new Error("Composer script name is missing.");
+    }
+    const args = ["run-script", script, ...(step.configStep?.args || [])];
+    this.appendStepLog(step.id, `$ composer ${args.join(" ")}`);
+
+    const cleanup = onComposerOutput((evt) => {
+      if (evt && typeof evt.chunk === "string") {
+        this.appendStepLog(step.id, evt.chunk);
+      }
+    });
+
+    try {
+      const res = await api.runComposer(args);
+      if (res.stdout) {
+        this.appendStepLog(step.id, res.stdout);
+      }
+      if (res.stderr) {
+        this.appendStepLog(step.id, res.stderr);
+      }
+      if (res.exitCode !== 0) {
+        throw new Error(`Composer script '${script}' exited with code ${res.exitCode}`);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  private async stepArtisanCommand(step: SetupStep): Promise<void> {
+    const { api } = this.options;
+    const command = step.configStep?.command;
+    if (!command) {
+      throw new Error("Artisan command is missing.");
+    }
+
+    let effectiveLimit = this.memoryRequirements[step.id] || DEFAULT_PHP_MEMORY_LIMIT;
+    effectiveLimit = normalizeMemoryLimit(effectiveLimit) || DEFAULT_PHP_MEMORY_LIMIT;
+    step.effectiveMemoryLimit = effectiveLimit;
+
+    const baseArgs = [command, ...(step.configStep?.args || [])];
+    if (!baseArgs.includes("--no-interaction")) {
+      baseArgs.push("--no-interaction");
+    }
+
+    const runArgs = effectiveLimit !== DEFAULT_PHP_MEMORY_LIMIT
+      ? ["-d", `memory_limit=${effectiveLimit}`, ...baseArgs]
+      : baseArgs;
+
+    this.appendStepLog(
+      step.id,
+      effectiveLimit !== DEFAULT_PHP_MEMORY_LIMIT
+        ? `$ php -d memory_limit=${effectiveLimit} artisan ${baseArgs.join(" ")}`
+        : `$ php artisan ${baseArgs.join(" ")}`
+    );
+
+    let res = effectiveLimit !== DEFAULT_PHP_MEMORY_LIMIT
+      ? await api.runArtisan(runArgs, { iniSettings: { memory_limit: effectiveLimit } })
+      : await api.runArtisan(runArgs);
+
+    if (res.stdout) {
+      this.appendStepLog(step.id, res.stdout);
+    }
+
+    if (res.exitCode !== 0) {
+      const err = res.stderr || res.stdout || `Artisan command '${command}' exited with code ${res.exitCode}`;
+      const diagnostic = classifyMemoryError(err);
+      step.diagnostic = diagnostic;
+
+      const canAutoRetry =
+        this.options.autoRecoverMemory !== false &&
+        (step.memoryRetryCount || 0) < 1 &&
+        (diagnostic.type === "configuration_too_low" || diagnostic.type === "php_exhausted");
+
+      const nextLimit = canAutoRetry
+        ? (diagnostic.recommendedLimit && isMemoryIncreaseSupported(diagnostic.recommendedLimit)
+            ? diagnostic.recommendedLimit
+            : getNextMemoryLimit(effectiveLimit))
+        : null;
+
+      if (canAutoRetry && nextLimit && isMemoryIncreaseSupported(nextLimit)) {
+        this.appendStepLog(
+          step.id,
+          `[recovery] Detected ${diagnostic.userMessage}. Retrying artisan command with ${nextLimit}...`
+        );
+        step.memoryRetryCount = 1;
+        step.effectiveMemoryLimit = nextLimit;
+        effectiveLimit = nextLimit;
+        this.memoryRequirements[step.id] = nextLimit;
+
+        res = await api.runArtisan(["-d", `memory_limit=${nextLimit}`, ...baseArgs], {
+          iniSettings: { memory_limit: nextLimit },
+        });
+        if (res.stdout) {
+          this.appendStepLog(step.id, res.stdout);
+        }
+      }
+
+      if (res.exitCode !== 0) {
+        const finalErr = res.stderr || res.stdout || `php artisan ${command} failed with exit code ${res.exitCode}`;
+        this.appendStepLog(step.id, `[error] ${finalErr}`);
+        throw new Error(finalErr);
+      }
+    }
+  }
+
+  private async stepStorageLink(step: SetupStep): Promise<void> {
+    const { api } = this.options;
+    this.appendStepLog(step.id, "$ php artisan storage:link");
+    const res = await api.runArtisan(["storage:link"]);
+    if (res.stdout) {
+      this.appendStepLog(step.id, res.stdout);
+    }
+    if (res.stderr) {
+      this.appendStepLog(step.id, res.stderr);
+    }
+  }
 
   private async stepImportFiles(step: SetupStep): Promise<void> {
     const { api, fileBuffer, importMode, persistVendor, nodeRuntime } = this.options;
@@ -347,17 +503,16 @@ export class ProjectSetupOrchestrator {
     effectiveLimit = normalizeMemoryLimit(effectiveLimit) || DEFAULT_PHP_MEMORY_LIMIT;
     step.effectiveMemoryLimit = effectiveLimit;
 
-    // Switch runtime to target version if needed before running composer
-    const targetPhp = this.options.analysis?.targetPhpVersion;
-    if (targetPhp && typeof this.options.api.setPhpVersion === "function") {
-      try {
-        const switchRes = await this.options.api.setPhpVersion(targetPhp);
-        if (switchRes && !switchRes.ok) {
-          throw new Error(switchRes.error || `Failed to switch to PHP ${targetPhp}`);
-        }
-      } catch (err) {
-        this.appendStepLog(step.id, `[warn] Failed to switch PHP runtime to ${targetPhp}: ${String(err)}`);
-      }
+    // Runtime Preflight: Verify active runtime, extensions, and compatibility
+    const preflight = await executeRuntimePreflightCheck({
+      api: this.options.api,
+      targetPhpVersion: this.options.analysis?.targetPhpVersion,
+      requiredExtensions: this.options.analysis?.playgroundConfig?.runtime?.extensions,
+      config: this.options.analysis?.playgroundConfig,
+    });
+    if (!preflight.ready && preflight.error) {
+      this.appendStepLog(step.id, `[error] ${preflight.error}`);
+      throw new Error(preflight.error);
     }
 
     if (typeof this.options.api.getPhpPlatform === "function") {
@@ -475,35 +630,36 @@ export class ProjectSetupOrchestrator {
   }
 
   private async stepPrepareEnv(step: SetupStep): Promise<void> {
-    const { api } = this.options;
+    const { api, analysis } = this.options;
     this.appendStepLog(step.id, "Configuring Laravel environment...");
 
-    // 1. Ensure .env exists
+    // 1. Ensure .env exists or read base
     let envContent = await api.readText("/workspace/.env").catch(() => null);
     if (!envContent) {
       const exampleContent = await api.readText("/workspace/.env.example").catch(() => null);
       if (exampleContent) {
-        this.appendStepLog(step.id, "Copying .env.example to .env");
-        await api.writeText("/workspace/.env", exampleContent);
+        this.appendStepLog(step.id, "Using .env.example as base for .env");
         envContent = exampleContent;
       } else {
         this.appendStepLog(step.id, "Creating default .env configuration");
-        envContent = [
-          "APP_NAME=Laravel",
-          "APP_ENV=local",
-          "APP_KEY=",
-          "APP_DEBUG=true",
-          "APP_URL=http://localhost",
-          "DB_CONNECTION=sqlite",
-          "DB_DATABASE=/workspace/database/database.sqlite",
-          "SESSION_DRIVER=file",
-          "CACHE_STORE=file",
-        ].join("\n");
-        await api.writeText("/workspace/.env", envContent);
+        envContent = "";
       }
     }
 
-    // 2. Ensure APP_KEY exists
+    // 2. Compile safe environment incorporating playground.json config
+    const configEnv = analysis.playgroundConfig?.environment;
+    const compiled = compileSafeEnvironment(envContent, configEnv);
+    await api.writeText("/workspace/.env", compiled.envContent);
+    envContent = compiled.envContent;
+
+    if (compiled.appliedVars.length > 0) {
+      this.appendStepLog(
+        step.id,
+        `Applied custom environment variables from playground.json: [${compiled.appliedVars.join(", ")}]`
+      );
+    }
+
+    // 3. Ensure APP_KEY exists
     if (!hasValidAppKey(envContent)) {
       this.appendStepLog(step.id, "Generating application key ($ php artisan key:generate)...");
       const keyRes = await api.runArtisan(["key:generate", "--force"]);
@@ -512,47 +668,6 @@ export class ProjectSetupOrchestrator {
       } else {
         this.appendStepLog(step.id, "Application key generated.");
       }
-    }
-
-    // 3. Optional user-approved switch from remote database to SQLite
-    let envUpdated = false;
-    if (this.options.useSqliteForRemote && this.options.analysis.isRemoteDatabase) {
-      this.appendStepLog(
-        step.id,
-        `Switching DB_CONNECTION from '${this.options.analysis.dbConnection}' to 'sqlite' per user approval...`
-      );
-      envContent = envContent
-        .replace(/^DB_CONNECTION=.*$/m, "DB_CONNECTION=sqlite")
-        .replace(/^DB_DATABASE=.*$/m, "DB_DATABASE=/workspace/database/database.sqlite");
-      if (!envContent.includes("DB_CONNECTION=sqlite")) {
-        envContent += "\nDB_CONNECTION=sqlite\nDB_DATABASE=/workspace/database/database.sqlite\n";
-      }
-      envUpdated = true;
-    }
-
-    // Guarantee playground-compatible session, cache, and queue configurations so requests do not
-    // fail with "no such table: sessions" on fresh or unmigrated SQLite databases.
-    if (!envContent.includes("SESSION_DRIVER=file")) {
-      envContent = /^SESSION_DRIVER=.*$/m.test(envContent)
-        ? envContent.replace(/^SESSION_DRIVER=.*$/m, "SESSION_DRIVER=file")
-        : envContent + "\nSESSION_DRIVER=file";
-      envUpdated = true;
-    }
-    if (!envContent.includes("CACHE_STORE=file")) {
-      envContent = /^CACHE_STORE=.*$/m.test(envContent)
-        ? envContent.replace(/^CACHE_STORE=.*$/m, "CACHE_STORE=file")
-        : envContent + "\nCACHE_STORE=file";
-      envUpdated = true;
-    }
-    if (!envContent.includes("QUEUE_CONNECTION=sync")) {
-      envContent = /^QUEUE_CONNECTION=.*$/m.test(envContent)
-        ? envContent.replace(/^QUEUE_CONNECTION=.*$/m, "QUEUE_CONNECTION=sync")
-        : envContent + "\nQUEUE_CONNECTION=sync";
-      envUpdated = true;
-    }
-
-    if (envUpdated) {
-      await api.writeText("/workspace/.env", envContent);
     }
 
     // 4. Ensure required framework storage directories exist
@@ -1133,20 +1248,96 @@ export class ProjectSetupOrchestrator {
   }
 
   private async stepPreparePreview(step: SetupStep): Promise<void> {
-    const { api } = this.options;
+    const { api, analysis } = this.options;
     this.appendStepLog(step.id, "Verifying Laravel preview readiness...");
     const status = await api.getStatus();
     this.appendStepLog(step.id, `Laravel preview status: ${status.installedLaravel ? "Installed" : "Ready"}`);
 
+    // Auto-login session strategy execution if configured
+    const loginConfig = analysis.playgroundConfig?.login;
+    let authCookie: { name: string; value: string } | null = null;
+    if (loginConfig && loginConfig.enabled !== false && loginConfig.strategy === "session") {
+      const guard = loginConfig.guard || "web";
+      const email = loginConfig.user?.email || "";
+      this.appendStepLog(step.id, `Executing automated session login for guard '${guard}' (${email})...`);
+
+      const phpCode = `
+$guard = '${guard.replace(/'/g, "\\'")}';
+$email = '${email.replace(/'/g, "\\'")}';
+$userModel = config('auth.providers.users.model', \\App\\Models\\User::class);
+try {
+    $user = $userModel::where('email', $email)->first();
+    if (!$user) {
+        echo json_encode(['success' => false, 'error' => "User not found with email: {$email}"]);
+        exit(0);
+    }
+    $session = app('session.store');
+    $session->start();
+    \\Illuminate\\Support\\Facades\\Auth::guard($guard)->setUser($user);
+    $session->put(\\Illuminate\\Support\\Facades\\Auth::guard($guard)->getName(), $user->getAuthIdentifier());
+    $session->save();
+    $cookieName = config('session.cookie');
+    $sessionId = $session->getId();
+    echo json_encode([
+        'success' => true,
+        'cookieName' => $cookieName,
+        'sessionId' => $sessionId,
+        'userId' => $user->getAuthIdentifier(),
+        'email' => $email
+    ]);
+} catch (\\Throwable $e) {
+    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+}
+`;
+      try {
+        const loginRes = await api.runPhp(["-r", phpCode]);
+        const stdout = (loginRes.stdout || "").trim();
+        const jsonMatch = stdout.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const authData = JSON.parse(jsonMatch[0]);
+          if (authData.success && authData.cookieName && authData.sessionId) {
+            authCookie = { name: authData.cookieName, value: authData.sessionId };
+            this.appendStepLog(
+              step.id,
+              `[auto-login] Successfully authenticated user '${email}' (session: ${authData.sessionId.slice(0, 8)}...).`
+            );
+          } else {
+            this.appendStepLog(
+              step.id,
+              `[auto-login] Warning: ${authData.error || "Unable to find user for auto-login."}`
+            );
+          }
+        }
+      } catch (authErr) {
+        this.appendStepLog(step.id, `[auto-login] Warning: Authentication script failed: ${String(authErr)}`);
+      }
+    }
+
     if (typeof (api as any).request === "function") {
       this.appendStepLog(step.id, "Executing post-import HTTP smoke test...");
       const previewUrl = (await api.getPreviewUrl().catch(() => null)) || "http://localhost/";
+
+      // Resolve effective test URL according to precedence:
+      // 1) preview.path, 2) login.path (if route strategy), 3) root "/"
+      const relativeTarget =
+        analysis.playgroundConfig?.preview?.path ||
+        (analysis.playgroundConfig?.login?.strategy === "route" ? analysis.playgroundConfig.login.path : null) ||
+        "/";
+      const targetSmokeUrl = relativeTarget.startsWith("http")
+        ? relativeTarget
+        : new URL(relativeTarget.replace(/^\/+/, ""), previewUrl.endsWith("/") ? previewUrl : previewUrl + "/").toString();
+
+      const headers: Record<string, string> = {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+      };
+      if (authCookie) {
+        headers["cookie"] = `${authCookie.name}=${authCookie.value}`;
+      }
+
       const testReq = {
-        url: previewUrl,
+        url: targetSmokeUrl,
         method: "GET",
-        headers: {
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        }
+        headers
       };
 
       const res = (await (api as any).request(testReq)) as any;
@@ -1178,13 +1369,11 @@ export class ProjectSetupOrchestrator {
           this.appendStepLog(step.id, `Smoke test HTTP ${statusCode} redirected to ${locationHeader}, verifying target...`);
           const targetUrl = locationHeader.startsWith("http")
             ? locationHeader
-            : new URL(locationHeader, previewUrl).toString();
+            : new URL(locationHeader, targetSmokeUrl).toString();
           const targetRes = (await (api as any).request({
             url: targetUrl,
             method: "GET",
-            headers: {
-              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            }
+            headers
           })) as any;
 
           const targetStatus = typeof targetRes?.httpStatusCode === "number" ? targetRes.httpStatusCode : 200;
@@ -1367,6 +1556,9 @@ export class ProjectSetupOrchestrator {
         completedStepIds,
         isLaravel: analysis.isLaravel,
         isFilament: analysis.isFilament,
+        playgroundConfigHash: analysis.fingerprint?.playgroundConfigHash,
+        configVersion: analysis.playgroundConfig?.version,
+        commitSha: analysis.fingerprint?.commitSha,
         seederExecution,
         memoryRequirements: this.memoryRequirements,
       },

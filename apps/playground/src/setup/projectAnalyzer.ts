@@ -5,6 +5,12 @@ import {
   resolveTargetPhpVersion,
   type ProjectPhpCompatibilityResult
 } from "../php/phpVersionCompatibility";
+import {
+  discoverPlaygroundConfigFromZip,
+  discoverPlaygroundConfigFromWorkspace,
+  computePlaygroundConfigHash,
+  type PlaygroundConfigV1,
+} from "./playgroundConfig";
 import type { ProjectAnalysis, ProjectFingerprint, SetupStepDefinition } from "./types";
 
 /**
@@ -408,6 +414,7 @@ export function buildSetupStepDefinitions(analysis: {
   isLaravel: boolean;
   hasMigrations?: boolean;
   hasSeeders?: boolean;
+  playgroundConfig?: PlaygroundConfigV1 | null;
 }): SetupStepDefinition[] {
   const steps: SetupStepDefinition[] = [
     {
@@ -417,6 +424,108 @@ export function buildSetupStepDefinitions(analysis: {
       required: true,
     },
   ];
+
+  const configuredSteps = analysis.playgroundConfig?.setup?.steps;
+  if (configuredSteps && Array.isArray(configuredSteps) && configuredSteps.length > 0) {
+    let envInserted = false;
+    for (let i = 0; i < configuredSteps.length; i++) {
+      const step = configuredSteps[i];
+      if (step.type === "composer-install") {
+        steps.push({
+          id: "composer_install",
+          label: "Install Composer dependencies",
+          description: "Run composer install to restore packages",
+          required: true,
+          configStep: step,
+        });
+        if (analysis.isLaravel && !envInserted) {
+          steps.push({
+            id: "prepare_env",
+            label: "Configure environment",
+            description: "Ensure .env, safe drivers, and application key",
+            required: true,
+          });
+          envInserted = true;
+        }
+      } else if (step.type === "composer-script") {
+        if (analysis.isLaravel && !envInserted) {
+          steps.push({
+            id: "prepare_env",
+            label: "Configure environment",
+            description: "Ensure .env, safe drivers, and application key",
+            required: true,
+          });
+          envInserted = true;
+        }
+        steps.push({
+          id: `composer_script_${i}`,
+          label: `Run composer ${step.script || ""}`.trim(),
+          description: `Execute composer run-script ${step.script || ""}`.trim(),
+          required: true,
+          configStep: step,
+        });
+      } else if (step.type === "artisan") {
+        if (analysis.isLaravel && !envInserted) {
+          steps.push({
+            id: "prepare_env",
+            label: "Configure environment",
+            description: "Ensure .env, safe drivers, and application key",
+            required: true,
+          });
+          envInserted = true;
+        }
+        steps.push({
+          id: `artisan_${i}`,
+          label: `Run php artisan ${step.command || ""}`.trim(),
+          description: `Execute php artisan ${step.command || ""}`.trim(),
+          required: true,
+          configStep: step,
+        });
+      } else if (step.type === "npm-install") {
+        steps.push({
+          id: "npm_install",
+          label: "Install npm dependencies",
+          description: "Install Node.js packages with Vivari",
+          required: true,
+          configStep: step,
+        });
+      } else if (step.type === "npm-build") {
+        steps.push({
+          id: "frontend_build",
+          label: "Build frontend assets",
+          description: "Compile production assets with Vite",
+          required: true,
+          configStep: step,
+        });
+      } else if (step.type === "storage-link") {
+        steps.push({
+          id: `storage_link_${i}`,
+          label: "Create storage symlink",
+          description: "Execute php artisan storage:link",
+          required: false,
+          configStep: step,
+        });
+      }
+    }
+
+    if (analysis.isLaravel && !envInserted) {
+      steps.push({
+        id: "prepare_env",
+        label: "Configure environment",
+        description: "Ensure .env, safe drivers, and application key",
+        required: true,
+      });
+    }
+
+    steps.push({
+      id: "prepare_preview",
+      label: "Prepare Laravel preview",
+      description: "Verify application bootstrap and route availability",
+      required: true,
+    });
+
+    return steps;
+  }
 
   if (analysis.needsComposerInstall) {
     steps.push({
@@ -508,6 +617,12 @@ export async function analyzeZipArchive(
   const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
   const unzipped = unzipSync(bytes);
   const rawKeys = Object.keys(unzipped);
+
+  // 0. Discover repository configuration
+  const configDiscovery = discoverPlaygroundConfigFromZip(bytes);
+  const playgroundConfig = configDiscovery.config;
+  const playgroundConfigSource = configDiscovery.source;
+  const playgroundConfigError = configDiscovery.error;
 
   const prefix = isProbablyTopDirArchive(rawKeys);
 
@@ -639,7 +754,11 @@ export async function analyzeZipArchive(
   const platformCheckText = getText("vendor/composer/platform_check.php");
 
   const targetPhpResolution = resolveTargetPhpVersion(composerJson?.require?.["php"]);
-  const targetPhpVersion = targetPhpResolution.recommendedVersion;
+  const targetPhpVersion = (
+    options?.runtimePhpVersion ||
+    playgroundConfig?.runtime?.php ||
+    targetPhpResolution.recommendedVersion
+  ) as "8.3" | "8.4";
   const runtimeForCheck = options?.runtimePhpVersion || (targetPhpVersion === "8.4" ? "8.4.17" : "8.3.30");
 
   const phpCompatibility = inspectProjectPhpCompatibility({
@@ -671,6 +790,7 @@ export async function analyzeZipArchive(
 
   // 6. Fingerprints
   const sortedMigrations = [...migrationFiles].sort().join(",");
+  const playgroundConfigHash = computePlaygroundConfigHash(playgroundConfig);
   const fingerprint: ProjectFingerprint = {
     composerJsonHash: computeContentHash(files.get("composer.json")),
     composerLockHash: computeContentHash(files.get("composer.lock")),
@@ -681,6 +801,7 @@ export async function analyzeZipArchive(
     ),
     migrationsHash: computeContentHash(sortedMigrations),
     seedersHash,
+    playgroundConfigHash,
   };
 
   const summary = generateProjectSummary({
@@ -701,6 +822,7 @@ export async function analyzeZipArchive(
     isLaravel,
     hasMigrations,
     hasSeeders,
+    playgroundConfig,
   });
 
   return {
@@ -735,6 +857,9 @@ export async function analyzeZipArchive(
     needsFilamentAssets,
     phpCompatibility,
     targetPhpVersion,
+    playgroundConfig,
+    playgroundConfigSource,
+    playgroundConfigError,
     summary,
     detectedSetupSteps,
     fingerprint,
@@ -777,6 +902,12 @@ export async function analyzeWorkspace(
       }
     }
   };
+
+  // 0. Discover repository configuration from /workspace
+  const configDiscovery = await discoverPlaygroundConfigFromWorkspace(api);
+  const playgroundConfig = configDiscovery.config;
+  const playgroundConfigSource = configDiscovery.source;
+  const playgroundConfigError = configDiscovery.error;
 
   const allFiles = await api.allFiles().catch(() => []);
 
@@ -876,9 +1007,13 @@ export async function analyzeWorkspace(
   const installedJson = installedJsonText ? JSON.parse(installedJsonText) : null;
   const platformCheckText = await readTextSafe("/workspace/vendor/composer/platform_check.php");
 
-  let runtimeVersion = options?.runtimePhpVersion;
   const targetPhpResolution = resolveTargetPhpVersion(composerJson?.require?.["php"]);
-  const targetPhpVersion = targetPhpResolution.recommendedVersion;
+  const targetPhpVersion = (
+    options?.runtimePhpVersion ||
+    playgroundConfig?.runtime?.php ||
+    targetPhpResolution.recommendedVersion
+  ) as "8.3" | "8.4";
+  let runtimeVersion = options?.runtimePhpVersion;
 
   if (!runtimeVersion) {
     if (targetPhpVersion === "8.4") {
@@ -919,6 +1054,7 @@ export async function analyzeWorkspace(
   const needsBuild = hasPackageJson && (hasBuildScript || hasViteConfig) && !hasValidBuildManifest;
 
   const sortedMigrations = [...migrationFiles].sort().join(",");
+  const playgroundConfigHash = computePlaygroundConfigHash(playgroundConfig);
   const fingerprint: ProjectFingerprint = {
     composerJsonHash: computeContentHash(composerJsonText),
     composerLockHash: computeContentHash(composerLockText),
@@ -927,6 +1063,7 @@ export async function analyzeWorkspace(
     manifestHash: computeContentHash(manifestJsonText),
     migrationsHash: computeContentHash(sortedMigrations),
     seedersHash,
+    playgroundConfigHash,
   };
 
   const summary = generateProjectSummary({
@@ -947,6 +1084,7 @@ export async function analyzeWorkspace(
     isLaravel,
     hasMigrations,
     hasSeeders,
+    playgroundConfig,
   });
 
   return {
@@ -981,6 +1119,9 @@ export async function analyzeWorkspace(
     needsFilamentAssets,
     phpCompatibility,
     targetPhpVersion,
+    playgroundConfig,
+    playgroundConfigSource,
+    playgroundConfigError,
     summary,
     detectedSetupSteps,
     fingerprint,

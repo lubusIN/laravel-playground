@@ -2574,6 +2574,18 @@ export function App() {
       // 3. RETURNING VISIT CHECK:
       // Check if a compatible saved workspace already exists
       const existingRecords = loadProjectRecords();
+      const olderProject = existingRecords.find(
+        (r) =>
+          r.projectType === "github" &&
+          r.gitHubRepo?.owner.toLowerCase() === params.owner.toLowerCase() &&
+          r.gitHubRepo?.repo.toLowerCase() === params.repo.toLowerCase()
+      );
+      if (olderProject && olderProject.gitHubRepo?.commitSha && olderProject.gitHubRepo.commitSha !== resolution.commitSha) {
+        appendLauncherLog(
+          `Detected repository update: local snapshot is at commit ${olderProject.gitHubRepo.commitSha.slice(0, 7)}, remote is at ${resolution.commitSha.slice(0, 7)}. Preparing update...`
+        );
+      }
+
       const savedProject = findMatchingSavedGitHubProject(
         existingRecords,
         params.owner,
@@ -2866,7 +2878,12 @@ export function App() {
       }
 
       // 10. Register project record & workspace state
-      const effectivePath = params.path || config?.entryRoute || config?.defaultPath || "/";
+      const configuredPath =
+        analysis.playgroundConfig?.preview?.path ||
+        (analysis.playgroundConfig?.login?.strategy === "route" ? analysis.playgroundConfig.login.path : undefined) ||
+        config?.entryRoute ||
+        config?.defaultPath;
+      const effectivePath = params.path || configuredPath || "/";
       const newRecord: ProjectRecord = {
         id: newProjectId,
         name: `${params.owner}/${params.repo}`,
@@ -2913,6 +2930,10 @@ export function App() {
       setOpenFiles(nextOpenFiles);
       setSelectedPath(targetFile);
       setPreviewPath(effectivePath);
+      if (analysis.playgroundConfig?.preview?.view) {
+        const v = analysis.playgroundConfig.preview.view;
+        setView(v === "editor" ? "code" : v === "split" ? "split" : "preview");
+      }
 
       saveProjectWorkspaceState(newProjectId, {
         openFiles: nextOpenFiles,
