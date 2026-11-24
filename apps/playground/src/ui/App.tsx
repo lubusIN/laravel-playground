@@ -516,7 +516,12 @@ export function App() {
   const [iframeKey, setIframeKey] = useState<number>(0);
   const [explorerKey, setExplorerKey] = useState<number>(0);
   const [loadingFile, setLoadingFile] = useState(false);
-  const [view, setView] = useState<"preview" | "code" | "split">("preview");
+  const [view, setView] = useState<"preview" | "code" | "split">(() => {
+    if (initialLauncherParams?.view) {
+      return initialLauncherParams.view === "editor" ? "code" : initialLauncherParams.view === "split" ? "split" : "preview";
+    }
+    return "preview";
+  });
   const lastEditorViewRef = useRef<"code" | "split">("split");
 
   useEffect(() => {
@@ -2930,9 +2935,9 @@ export function App() {
       setOpenFiles(nextOpenFiles);
       setSelectedPath(targetFile);
       setPreviewPath(effectivePath);
-      if (analysis.playgroundConfig?.preview?.view) {
-        const v = analysis.playgroundConfig.preview.view;
-        setView(v === "editor" ? "code" : v === "split" ? "split" : "preview");
+      const targetView = params.view || analysis.playgroundConfig?.preview?.view;
+      if (targetView) {
+        setView(targetView === "editor" ? "code" : targetView === "split" ? "split" : "preview");
       }
 
       saveProjectWorkspaceState(newProjectId, {

@@ -15,6 +15,7 @@ export interface GitHubLauncherParams {
   repo: string;
   ref?: string;
   path?: string;
+  view?: "preview" | "editor" | "split";
 }
 
 export interface GitHubRepoResolution {
@@ -91,7 +92,13 @@ export function parseGitHubLauncherUrl(searchOrUrl: string): GitHubLauncherParam
       }
     }
 
-    return { owner, repo, ref, path };
+    const viewParam = params.get("view")?.trim().toLowerCase();
+    let view: "preview" | "editor" | "split" | undefined = undefined;
+    if (viewParam === "preview" || viewParam === "editor" || viewParam === "split") {
+      view = viewParam;
+    }
+
+    return { owner, repo, ref, path, view };
   } catch {
     return null;
   }

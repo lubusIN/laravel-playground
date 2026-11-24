@@ -568,6 +568,22 @@ export function WelcomeScreen({
                 </div>
               </button>
             ) : null}
+
+            {/* Card 4: Link & Badge Generator */}
+            <a
+              href="/link-generator"
+              className="group flex items-center gap-3 h-[74px] sm:h-[78px] rounded-xl border border-[#E5E5E5] bg-white px-4 text-left shadow-2xs hover:bg-[#F8F8F8] hover:border-[#C8C8C8] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0052FF]"
+            >
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F5F5F5] text-[#171717] group-hover:bg-[#EBEBEB] transition shrink-0">
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
+                </svg>
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-[#171717]">Link &amp; Badge Generator</div>
+                <div className="text-[13px] font-normal text-[#71717A] mt-0.5 truncate">Shareable links &amp; README badges</div>
+              </div>
+            </a>
           </div>
         </div>
 
