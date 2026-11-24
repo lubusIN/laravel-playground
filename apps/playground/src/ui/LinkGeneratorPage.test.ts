@@ -124,8 +124,8 @@ describe("LinkGeneratorPage and Route Resolution", () => {
       const content = fs.readFileSync(pageFile, "utf-8");
 
       // Verify minimal heading, description and container alignment
-      expect(content).toContain("Create a Playground link");
-      expect(content).toContain("Let anyone try your Laravel project in their browser.");
+      expect(content).toContain("Create a Playground badge");
+      expect(content).toContain("Add a live demo of your Laravel project to your README or website.");
       expect(content).toContain("max-w-[1040px]");
 
       // Verify removed SaaS wizard elements

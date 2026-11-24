@@ -223,10 +223,10 @@ export function LinkGeneratorPage() {
         {/* Header */}
         <div className="mb-8">
           <h1 className="text-2xl font-semibold tracking-tight text-[#09090B]">
-            Create a Playground link
+            Create a Playground badge
           </h1>
           <p className="mt-1 text-sm text-[#71717A]">
-            Let anyone try your Laravel project in their browser.
+            Add a live demo of your Laravel project to your README or website.
           </p>
         </div>
 
@@ -371,7 +371,7 @@ export function LinkGeneratorPage() {
               {/* Starting route */}
               <div>
                 <label htmlFor="route-input" className="block text-xs font-medium text-[#09090B] mb-1.5">
-                  Starting route
+                  Starting route <span className="text-[#71717A] font-normal">(optional)</span>
                 </label>
                 <input
                   id="route-input"
@@ -381,7 +381,7 @@ export function LinkGeneratorPage() {
                     setUserOverrodePath(true);
                     setPreviewPathInput(e.target.value);
                   }}
-                  placeholder={configDefaultPath || "/"}
+                  placeholder={configDefaultPath ? `default: ${configDefaultPath}` : "/"}
                   className="w-full rounded-md border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs text-[#09090B] placeholder-[#A1A1AA] focus:border-[#0052FF] focus:outline-none focus:ring-1 focus:ring-[#0052FF]"
                 />
               </div>
