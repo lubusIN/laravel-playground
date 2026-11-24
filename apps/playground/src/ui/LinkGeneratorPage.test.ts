@@ -139,7 +139,7 @@ describe("LinkGeneratorPage and Route Resolution", () => {
       expect(content).toContain("GitHub repository");
       expect(content).toContain("Branch, tag or commit");
       expect(content).toContain("Starting route");
-      expect(content).toContain("Workspace view");
+      expect(content).not.toContain("Workspace view");
       expect(content).toContain("playground.json detected");
 
       // Verify right column bordered container, heading, controls and outputs
@@ -225,6 +225,23 @@ describe("LinkGeneratorPage and Route Resolution", () => {
       expect(link).toBe(
         "https://playground.laravel.com/?repo=punitverma%2Fgymie&ref=v1.2.0&path=%2Fadmin%2Fmembers&view=editor"
       );
+    });
+
+    it("generates link without view parameter by default, respecting repository configured view", () => {
+      const link = generatePlaygroundLink({
+        baseUrl: "https://playground.laravel.com",
+        owner: "punitverma",
+        repo: "gymie",
+        ref: "v1.2.0",
+        defaultBranch: "main",
+        path: "/admin/members",
+        defaultPath: "/dashboard",
+      });
+
+      expect(link).toBe(
+        "https://playground.laravel.com/?repo=punitverma%2Fgymie&ref=v1.2.0&path=%2Fadmin%2Fmembers"
+      );
+      expect(link).not.toContain("view=");
     });
   });
 });

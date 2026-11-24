@@ -16,7 +16,6 @@ export function LinkGeneratorPage() {
   const [repoInput, setRepoInput] = useState("laravel/laravel");
   const [refInput, setRefInput] = useState("");
   const [previewPathInput, setPreviewPathInput] = useState("");
-  const [viewModeInput, setViewModeInput] = useState<"preview" | "editor" | "split">("preview");
   const [badgeStyle, setBadgeStyle] = useState<BadgeStyle>("brand");
   const [activeTab, setActiveTab] = useState<"markdown" | "html" | "url">("markdown");
 
@@ -26,7 +25,6 @@ export function LinkGeneratorPage() {
 
   // Track explicit user overrides vs repository defaults
   const [userOverrodePath, setUserOverrodePath] = useState(false);
-  const [userOverrodeView, setUserOverrodeView] = useState(false);
 
   const [copied, setCopied] = useState(false);
   const [copyFeedbackTimeout, setCopyFeedbackTimeout] = useState<any>(null);
@@ -48,18 +46,15 @@ export function LinkGeneratorPage() {
     return parseRepositoryInput(repoInput, refInput);
   }, [repoInput, refInput]);
 
-  // When verification succeeds and discovers playground.json, apply defaults unless user explicitly overridden
+  // When verification succeeds and discovers playground.json, apply default route unless user explicitly overridden
   useEffect(() => {
     if (verificationResult?.configDetection?.found && verificationResult.configDetection.config) {
       const cfg = verificationResult.configDetection.config;
       if (cfg.preview?.path && !userOverrodePath) {
         setPreviewPathInput(cfg.preview.path);
       }
-      if (cfg.preview?.view && !userOverrodeView) {
-        setViewModeInput(cfg.preview.view);
-      }
     }
-  }, [verificationResult, userOverrodePath, userOverrodeView]);
+  }, [verificationResult, userOverrodePath]);
 
   // Perform repository verification
   const handleVerify = useCallback(async () => {
@@ -117,9 +112,8 @@ export function LinkGeneratorPage() {
   const defaultBranch = verificationResult?.resolution?.defaultBranch;
   const discoveredConfig = verificationResult?.configDetection?.config;
   const configDefaultPath = discoveredConfig?.preview?.path;
-  const configDefaultView = discoveredConfig?.preview?.view;
 
-  // Generate the Playground launch URL with parameter minimization
+  // Generate the Playground launch URL with parameter minimization (view is determined by repo config or defaults to preview)
   const generatedLink = useMemo(() => {
     if (!parsedRepo.valid || !parsedRepo.owner || !parsedRepo.repo) {
       return "";
@@ -133,8 +127,6 @@ export function LinkGeneratorPage() {
       defaultBranch,
       path: previewPathInput.trim() || undefined,
       defaultPath: configDefaultPath,
-      view: viewModeInput,
-      defaultView: configDefaultView,
     });
   }, [
     baseUrl,
@@ -142,8 +134,6 @@ export function LinkGeneratorPage() {
     defaultBranch,
     previewPathInput,
     configDefaultPath,
-    viewModeInput,
-    configDefaultView,
   ]);
 
   const badgeUrl = useMemo(() => {
@@ -394,32 +384,6 @@ export function LinkGeneratorPage() {
                   placeholder={configDefaultPath || "/"}
                   className="w-full rounded-md border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs text-[#09090B] placeholder-[#A1A1AA] focus:border-[#0052FF] focus:outline-none focus:ring-1 focus:ring-[#0052FF]"
                 />
-              </div>
-
-              {/* Workspace view selection */}
-              <div>
-                <label className="block text-xs font-medium text-[#09090B] mb-1.5">
-                  Workspace view
-                </label>
-                <div className="inline-flex p-0.5 bg-[#F4F4F5] rounded-md border border-[#E4E4E7]/60">
-                  {(["preview", "editor", "split"] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => {
-                        setUserOverrodeView(true);
-                        setViewModeInput(mode);
-                      }}
-                      className={`px-3 py-1 text-xs font-medium rounded capitalize transition ${
-                        viewModeInput === mode
-                          ? "bg-white text-[#09090B] shadow-2xs font-semibold"
-                          : "text-[#71717A] hover:text-[#09090B]"
-                      }`}
-                    >
-                      {mode}
-                    </button>
-                  ))}
-                </div>
               </div>
 
               {/* Repository configuration summary & expandable details */}
