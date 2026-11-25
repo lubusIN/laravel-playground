@@ -22,6 +22,45 @@
       "maxLength": 500,
       "description": "A short summary of what this application does."
     },
+    "branding": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional repository and dedicated-deployment branding configuration.",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Optional custom display title shown in dedicated branding contexts (falls back to top-level name)."
+        },
+        "logo": {
+          "type": "string",
+          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within .playground/ for the primary (light-surface) logo."
+        },
+        "logoDark": {
+          "type": "string",
+          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within .playground/ for the dark-surface logo."
+        },
+        "favicon": {
+          "type": "string",
+          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within .playground/ for the browser favicon in dedicated deployments."
+        },
+        "primaryColor": {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$",
+          "description": "Hex primary accent color for dedicated deployments (e.g. '#157573')."
+        },
+        "website": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https?://",
+          "description": "External product website URL (strictly http or https)."
+        }
+      }
+    },
     "runtime": {
       "type": "object",
       "additionalProperties": false,

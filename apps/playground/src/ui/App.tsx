@@ -75,6 +75,20 @@ import {
   getDeploymentFeatures,
   isDedicatedDeployment,
 } from "../setup/deploymentConfig";
+import { discoverPlaygroundConfigFromWorkspace } from "../setup/playgroundConfig";
+import {
+  DEFAULT_PLAYGROUND_BRANDING,
+  cacheProjectBranding,
+  deleteCachedProjectBranding,
+  getCachedProjectBranding,
+  getDedicatedFastBootBranding,
+  readBuildTimeBrandingMetadata,
+  resolveBrandingFromWorkspace,
+  resolveBrandingFromZip,
+  resolveRemoteGitHubBranding,
+  type ResolvedBranding,
+} from "../setup/brandingService";
+import { BrandingProvider } from "./branding/BrandingContext";
 import {
   GitHubLauncherView,
   type GitHubLauncherStage,
@@ -184,6 +198,31 @@ export function App() {
   const deploymentConfig = deploymentValidation.config;
   const isDedicatedMode = isDedicatedDeployment(deploymentConfig);
   const features = useMemo(() => getDeploymentFeatures(deploymentConfig), [deploymentConfig]);
+
+  const initialDedicatedBranding = useMemo(() => {
+    if (!isDedicatedMode || !deploymentValidation.valid) return null;
+    return (
+      getDedicatedFastBootBranding(deploymentConfig) ||
+      readBuildTimeBrandingMetadata(deploymentConfig)
+    );
+  }, [isDedicatedMode, deploymentValidation.valid, deploymentConfig]);
+
+  const [activeBranding, setActiveBranding] = useState<ResolvedBranding>(() => {
+    if (initialDedicatedBranding) {
+      return initialDedicatedBranding;
+    }
+    if (isDedicatedMode && deploymentValidation.valid && deploymentConfig.repository) {
+      return {
+        ...DEFAULT_PLAYGROUND_BRANDING,
+        repoFullName: deploymentConfig.repository.fullName,
+        ref: deploymentConfig.ref,
+      };
+    }
+    return DEFAULT_PLAYGROUND_BRANDING;
+  });
+  const [isResolvingBranding, setIsResolvingBranding] = useState<boolean>(
+    () => Boolean(isDedicatedMode && deploymentValidation.valid && !initialDedicatedBranding)
+  );
 
   // Lightweight synchronous check on initial render
   const initialRecords = useMemo(() => loadProjectRecords(), []);
@@ -1192,11 +1231,12 @@ export function App() {
           previewPath: "/"
         });
 
-        await loadFile(a, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
-        setFilesIndex(null);
-        setSearchResults(null);
-        setExplorerKey((k) => k + 1);
-        setIframeKey((k) => k + 1);
+      await loadFile(a, "/workspace/routes/web.php", { discardCurrentBuffer: true, setAsOnlyTab: true });
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      setIframeKey((k) => k + 1);
+      setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
       } else if (action === "continue") {
         const proj = targetProject || lastProject;
         if (proj) {
@@ -1226,8 +1266,23 @@ export function App() {
             }
           }
 
-          // Automatically sync project metadata (e.g. Laravel framework version) without touching composer files
-          detectAndSyncProjectEnvironment(proj.id).catch(() => {});
+          await detectAndSyncProjectEnvironment(proj.id).catch(() => {});
+          const cachedProjBrand = await getCachedProjectBranding(proj.id).catch(() => null);
+          if (cachedProjBrand) {
+            setActiveBranding(cachedProjBrand);
+          } else {
+            resolveBrandingFromWorkspace({
+              api: a,
+              deploymentConfig,
+              projectId: proj.id,
+              repoFullName: proj.gitHubRepo ? `${proj.gitHubRepo.owner}/${proj.gitHubRepo.repo}` : undefined,
+              ref: proj.gitHubRepo?.ref,
+              commitSha: proj.gitHubRepo?.commitSha,
+              fallbackProjectName: proj.name,
+            })
+              .then(setActiveBranding)
+              .catch(() => setActiveBranding(DEFAULT_PLAYGROUND_BRANDING));
+          }
 
           // On refresh/startup, if dependencies are incomplete, attempt local restoration from snapshot
           try {
@@ -2173,6 +2228,7 @@ export function App() {
     updateExternalConflicts(() => ({}));
     await api.reset();
     nodeRuntime.cleanProject().catch(() => {});
+    setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
     await refreshProjectName(api);
     const s = await api.getStatus();
     setStatus(s);
@@ -2554,10 +2610,25 @@ export function App() {
         await api.endProjectTransition().catch(() => {});
       }
       detectAndSyncProjectEnvironment(newId).catch(() => {});
+      resolveBrandingFromWorkspace({
+        api,
+        deploymentConfig,
+        projectId: newId,
+        fallbackProjectName: finalName,
+      })
+        .then(setActiveBranding)
+        .catch(() => {});
     } catch (err) {
       console.warn("handleImportComplete error:", err);
     }
   }
+
+  useEffect(() => {
+    if (!isDedicatedMode && appScreen === "welcome") {
+      setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
+      setIsResolvingBranding(false);
+    }
+  }, [appScreen, isDedicatedMode]);
 
   async function launchGitHubProject(rawParams: GitHubLauncherParams) {
     const params: GitHubLauncherParams =
@@ -2598,7 +2669,6 @@ export function App() {
           if (s.id !== id) return s;
           let nextDetail = detail !== undefined ? (detail ?? undefined) : s.detail;
           if (status === "completed" && detail === undefined) {
-            // Clear transient in-progress strings like "Analyzing..." or anything ending in "..."
             if (nextDetail && (nextDetail.endsWith("...") || nextDetail === "Analyzing...")) {
               nextDetail = undefined;
             }
@@ -2612,29 +2682,25 @@ export function App() {
       setGitHubLauncherLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
     }
 
+    let resolvedBrandingSnapshot: ResolvedBranding | null = null;
+
     try {
       appendLauncherLog(`Target repository: ${params.owner}/${params.repo}${params.ref ? ` (ref: ${params.ref})` : ""}`);
 
-      // 1. Warm up Playground API
-      setGitHubLauncherStepMsg("Initializing runtime environment...");
-      const activeApi = await getPlaygroundApi();
-      setApi(() => activeApi);
-      (window as any).__lpApi = activeApi;
-      (window as any).__lpNodeRuntime = nodeRuntime;
-      (window as any).__lpProjectSyncService = ProjectSyncService;
-
-      // Ensure previewBase and previewUrl are initialized for preview routing
-      const p = await activeApi.getPreviewUrl();
-      setPreviewBase(p);
-      setPreviewUrl(p);
-      activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
-
-      // 2. Resolve Repository and Commit SHA from GitHub
-      setGitHubLauncherStepMsg("Resolving repository information...");
       const composerProxyBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_COMPOSER_PROXY_URL)
         ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
         : "/__composer_proxy__";
 
+      const existingRecords = loadProjectRecords();
+      const olderProject = existingRecords.find(
+        (r) =>
+          r.projectType === "github" &&
+          r.gitHubRepo?.owner.toLowerCase() === params.owner.toLowerCase() &&
+          r.gitHubRepo?.repo.toLowerCase() === params.repo.toLowerCase()
+      );
+
+      // 1. Resolve repository and commit BEFORE initializing PHP/Node runtimes
+      setGitHubLauncherStepMsg("Resolving repository information...");
       let resolution: GitHubRepoResolution | null = null;
       let resolutionError: unknown = null;
       try {
@@ -2651,15 +2717,6 @@ export function App() {
         resolutionError = resErr;
       }
 
-      // 3. RETURNING VISIT CHECK:
-      // Check if a compatible saved workspace already exists
-      const existingRecords = loadProjectRecords();
-      const olderProject = existingRecords.find(
-        (r) =>
-          r.projectType === "github" &&
-          r.gitHubRepo?.owner.toLowerCase() === params.owner.toLowerCase() &&
-          r.gitHubRepo?.repo.toLowerCase() === params.repo.toLowerCase()
-      );
       if (resolution && olderProject && olderProject.gitHubRepo?.commitSha && olderProject.gitHubRepo.commitSha !== resolution.commitSha) {
         appendLauncherLog(
           `Detected repository update: local snapshot is at commit ${olderProject.gitHubRepo.commitSha.slice(0, 7)}, remote is at ${resolution.commitSha.slice(0, 7)}. Preparing update...`
@@ -2681,6 +2738,58 @@ export function App() {
             undefined,
             params.ref
           );
+
+      if (savedProject) {
+        setIsReturningVisit(true);
+      }
+
+      // 2. Fetch Playground configuration & resolve/apply branding from the resolved commit
+      if (resolution?.commitSha) {
+        try {
+          setGitHubLauncherStepMsg("Loading application branding...");
+          resolvedBrandingSnapshot = await resolveRemoteGitHubBranding({
+            owner: params.owner,
+            repo: params.repo,
+            commitSha: resolution.commitSha,
+            ref: resolution.ref,
+            deploymentConfig,
+            proxyBase: composerProxyBase,
+            projectId: savedProject?.id,
+          });
+          setActiveBranding(resolvedBrandingSnapshot);
+          for (const warnMsg of resolvedBrandingSnapshot.warnings) {
+            appendLauncherLog(`[Branding] ${warnMsg}`);
+          }
+        } catch (brandErr) {
+          console.warn("Early branding resolution notice:", brandErr);
+        } finally {
+          setIsResolvingBranding(false);
+        }
+      } else {
+        // Offline / fallback returning check: apply cached project branding if available
+        if (savedProject?.id) {
+          const cachedOffline = await getCachedProjectBranding(savedProject.id).catch(() => null);
+          if (cachedOffline) {
+            resolvedBrandingSnapshot = cachedOffline;
+            setActiveBranding(cachedOffline);
+          }
+        }
+        setIsResolvingBranding(false);
+      }
+
+      // 3. Initialize Playground PHP/Node API runtime
+      setGitHubLauncherStepMsg("Initializing runtime environment...");
+      const activeApi = await getPlaygroundApi();
+      setApi(() => activeApi);
+      (window as any).__lpApi = activeApi;
+      (window as any).__lpNodeRuntime = nodeRuntime;
+      (window as any).__lpProjectSyncService = ProjectSyncService;
+
+      // Ensure previewBase and previewUrl are initialized for preview routing
+      const p = await activeApi.getPreviewUrl();
+      setPreviewBase(p);
+      setPreviewUrl(p);
+      activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
 
       if (!resolution) {
         if (savedProject && savedProject.snapshotName) {
@@ -2830,24 +2939,24 @@ export function App() {
           const finalStatus = await activeApi.getStatus();
           setStatus(finalStatus);
 
-          // If auto-login is configured and user hasn't explicitly logged out,
-          // ensure auto-login session is primed so returning visits always open authenticated.
-          let loginCfg: any = null;
-          let parsedPlaygroundCfg: any = null;
-          try {
-            const rawConfig = await activeApi.readText("/workspace/playground.json");
-            if (rawConfig) {
-              parsedPlaygroundCfg = JSON.parse(rawConfig);
-              loginCfg = parsedPlaygroundCfg?.login;
+          // Discover repository configuration with standard precedence (.playground/config.json -> playground.json -> legacy)
+          const wsConfigDiscovery = await discoverPlaygroundConfigFromWorkspace(activeApi).catch(() => null);
+          const parsedPlaygroundCfg = wsConfigDiscovery?.config ?? null;
+          const loginCfg = parsedPlaygroundCfg?.login ?? null;
+
+          if (!resolvedBrandingSnapshot || resolvedBrandingSnapshot.source === "default") {
+            const wsBranding = await resolveBrandingFromWorkspace({
+              api: activeApi,
+              deploymentConfig,
+              projectId: savedProject.id,
+              repoFullName: `${params.owner}/${params.repo}`,
+              ref: resolution.ref,
+              commitSha: resolution.commitSha,
+              fallbackProjectName: savedProject.name,
+            }).catch(() => null);
+            if (wsBranding) {
+              setActiveBranding(wsBranding);
             }
-          } catch {
-            try {
-              const legacyRaw = await activeApi.readText("/workspace/.laravel-playground.json");
-              if (legacyRaw) {
-                parsedPlaygroundCfg = JSON.parse(legacyRaw);
-                loginCfg = parsedPlaygroundCfg?.login;
-              }
-            } catch {}
           }
 
           if (!params.view && parsedPlaygroundCfg?.preview?.view) {
@@ -3062,6 +3171,23 @@ export function App() {
       setActiveProjectIdState(newProjectId);
       setProjectName(newRecord.name);
 
+      if (resolvedBrandingSnapshot) {
+        await cacheProjectBranding(newProjectId, resolvedBrandingSnapshot).catch(() => {});
+      } else {
+        const zipBranding = await resolveBrandingFromZip({
+          zipBuffer,
+          deploymentConfig,
+          projectId: newProjectId,
+          repoFullName: `${params.owner}/${params.repo}`,
+          ref: resolution.ref,
+          commitSha: resolution.commitSha,
+          fallbackProjectName: newRecord.name,
+        }).catch(() => null);
+        if (zipBranding) {
+          setActiveBranding(zipBranding);
+        }
+      }
+
       let targetFile = "/workspace/routes/web.php";
       try {
         await activeApi.readText(targetFile);
@@ -3129,6 +3255,7 @@ export function App() {
       schedulePreviewReload();
       refreshChanges().catch(() => {});
     } catch (err: any) {
+      setIsResolvingBranding(false);
       console.error("[GitHubLauncher] Setup failed:", err);
       const errMsg = err?.message || String(err);
       setGitHubLauncherError(errMsg);
@@ -4107,6 +4234,24 @@ export function App() {
       }
       await detectAndSyncProjectEnvironment(targetProject.id);
 
+      const cachedSwitchBrand = await getCachedProjectBranding(targetProject.id).catch(() => null);
+      if (cachedSwitchBrand) {
+        setActiveBranding(cachedSwitchBrand);
+      } else {
+        const resolvedSwitchBrand = await resolveBrandingFromWorkspace({
+          api,
+          deploymentConfig,
+          projectId: targetProject.id,
+          repoFullName: targetProject.gitHubRepo
+            ? `${targetProject.gitHubRepo.owner}/${targetProject.gitHubRepo.repo}`
+            : undefined,
+          ref: targetProject.gitHubRepo?.ref,
+          commitSha: targetProject.gitHubRepo?.commitSha,
+          fallbackProjectName: targetProject.name,
+        }).catch(() => DEFAULT_PLAYGROUND_BRANDING);
+        setActiveBranding(resolvedSwitchBrand);
+      }
+
       setSwitchStages((prev) =>
         prev?.map((s) =>
           s.id === "files"
@@ -4322,6 +4467,7 @@ export function App() {
       }
       fileChangeNotifier.clearProject(targetRecord.id);
       removeLocalFolderHandle(targetRecord.id).catch(() => {});
+      deleteCachedProjectBranding(targetRecord.id).catch(() => {});
       if (wasActive && localFolderSync.isLinked()) {
         localFolderSync.detach();
       }
@@ -4372,9 +4518,23 @@ export function App() {
             await loadFile(api, targetFile, { discardCurrentBuffer: true, setAsOnlyTab: true });
             refreshChanges().catch(() => {});
             schedulePreviewReload();
+            const cachedNextBrand = await getCachedProjectBranding(nextProject.id).catch(() => null);
+            if (cachedNextBrand) {
+              setActiveBranding(cachedNextBrand);
+            } else {
+              resolveBrandingFromWorkspace({
+                api,
+                deploymentConfig,
+                projectId: nextProject.id,
+                fallbackProjectName: nextProject.name,
+              })
+                .then(setActiveBranding)
+                .catch(() => setActiveBranding(DEFAULT_PLAYGROUND_BRANDING));
+            }
           }
         } else {
           // No remaining projects: clear active references and return to Welcome screen
+          setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
           setActiveProjectIdState(null);
           if (typeof window !== "undefined" && window.localStorage) {
             window.localStorage.removeItem(STORAGE_KEY_ACTIVE_PROJECT_ID);
@@ -4582,6 +4742,14 @@ export function App() {
 
       const s = await a.getStatus();
       setStatus(s);
+      resolveBrandingFromWorkspace({
+        api: a,
+        deploymentConfig,
+        projectId: newId,
+        fallbackProjectName: folderName,
+      })
+        .then(setActiveBranding)
+        .catch(() => setActiveBranding(DEFAULT_PLAYGROUND_BRANDING));
       setAppScreen("workspace");
     } catch (err: any) {
       console.error("Failed to start local folder project:", err);
@@ -5588,201 +5756,203 @@ export function App() {
     };
   }, []);
 
-  if (!deploymentValidation.valid) {
-    return (
-      <div
-        data-testid="deployment-config-error"
-        className="min-h-screen bg-white flex flex-col items-center justify-center p-4 text-zinc-900 font-sans"
-      >
-        <div className="w-full max-w-[520px] rounded-xl border border-red-200 bg-white p-6 shadow-xs text-left">
-          <h1 className="text-base font-semibold text-red-900">
-            Invalid Playground Deployment Configuration
-          </h1>
-          <p className="mt-1.5 text-xs text-zinc-600 leading-relaxed">
-            The environment configuration for this Playground deployment failed validation.
-          </p>
-          <ul className="mt-3 space-y-1.5 rounded-lg border border-red-100 bg-red-50/70 p-3 text-xs font-mono text-red-800 list-disc list-inside">
-            {deploymentValidation.errors.map((errMsg, idx) => (
-              <li key={idx}>{errMsg}</li>
-            ))}
-          </ul>
+  const renderActiveScreen = () => {
+    if (!deploymentValidation.valid) {
+      return (
+        <div
+          data-testid="deployment-config-error"
+          className="min-h-screen bg-white flex flex-col items-center justify-center p-4 text-zinc-900 font-sans"
+        >
+          <div className="w-full max-w-[520px] rounded-xl border border-red-200 bg-white p-6 shadow-xs text-left">
+            <h1 className="text-base font-semibold text-red-900">
+              Invalid Playground Deployment Configuration
+            </h1>
+            <p className="mt-1.5 text-xs text-zinc-600 leading-relaxed">
+              The environment configuration for this Playground deployment failed validation.
+            </p>
+            <ul className="mt-3 space-y-1.5 rounded-lg border border-red-100 bg-red-50/70 p-3 text-xs font-mono text-red-800 list-disc list-inside">
+              {deploymentValidation.errors.map((errMsg, idx) => (
+                <li key={idx}>{errMsg}</li>
+              ))}
+            </ul>
+          </div>
         </div>
-      </div>
-    );
-  }
+      );
+    }
 
-  if (appScreen === "github-launcher" && gitHubLauncherParams) {
-    return (
-      <GitHubLauncherView
-        owner={gitHubLauncherParams.owner}
-        repo={gitHubLauncherParams.repo}
-        projectName={gitHubLauncherParams.repo}
-        refName={gitHubLauncherParams.ref || gitHubLauncherResolution?.defaultBranch}
-        commitSha={gitHubLauncherResolution?.commitSha}
-        targetPath={gitHubLauncherParams.path || (gitHubLauncherResolution ? "/" : undefined)}
-        isReturningVisit={isReturningVisit}
-        dedicatedMode={isDedicatedMode}
-        stages={gitHubLauncherStages}
-        currentStepMessage={gitHubLauncherStepMsg}
-        progressPct={gitHubLauncherProgress}
-        error={gitHubLauncherError}
-        logs={gitHubLauncherLogs}
-        onRetry={() => {
-          if (gitHubLauncherParams) {
-            launchGitHubProject(gitHubLauncherParams);
-          }
-        }}
-        onBackToPlayground={() => {
-          if (isDedicatedMode && gitHubLauncherParams) {
-            launchGitHubProject(gitHubLauncherParams);
-            return;
-          }
-          setAppScreen("welcome");
-          setGitHubLauncherError(null);
-        }}
-      />
-    );
-  }
+    if (appScreen === "github-launcher" && gitHubLauncherParams) {
+      return (
+        <GitHubLauncherView
+          owner={gitHubLauncherParams.owner}
+          repo={gitHubLauncherParams.repo}
+          projectName={gitHubLauncherParams.repo}
+          refName={gitHubLauncherParams.ref || gitHubLauncherResolution?.defaultBranch}
+          commitSha={gitHubLauncherResolution?.commitSha}
+          targetPath={gitHubLauncherParams.path || (gitHubLauncherResolution ? "/" : undefined)}
+          isReturningVisit={isReturningVisit}
+          dedicatedMode={isDedicatedMode}
+          brandingResolving={isResolvingBranding}
+          stages={gitHubLauncherStages}
+          currentStepMessage={gitHubLauncherStepMsg}
+          progressPct={gitHubLauncherProgress}
+          error={gitHubLauncherError}
+          logs={gitHubLauncherLogs}
+          onRetry={() => {
+            if (gitHubLauncherParams) {
+              launchGitHubProject(gitHubLauncherParams);
+            }
+          }}
+          onBackToPlayground={() => {
+            if (isDedicatedMode && gitHubLauncherParams) {
+              launchGitHubProject(gitHubLauncherParams);
+              return;
+            }
+            setAppScreen("welcome");
+            setGitHubLauncherError(null);
+          }}
+        />
+      );
+    }
 
-  if (appScreen === "welcome" && !isDedicatedMode) {
+    if (appScreen === "welcome" && !isDedicatedMode) {
+      return (
+        <>
+          <WelcomeScreen
+            savedProjects={projectRecords}
+            recentProjects={recentProjects}
+            lastProject={lastProject}
+            onNewProject={(name, env) => {
+              return startInitialization("new", undefined, env, name);
+            }}
+            onImportZip={(opts, file) => {
+              startInitialization("import", undefined, opts, undefined, file);
+            }}
+            onOpenLocalFolder={handleOpenLocalFolder}
+            onOpenProject={(id) => {
+              const target = projectRecords.find((p) => p.id === id);
+              startInitialization("continue", target);
+            }}
+            onContinueLast={() => {
+              startInitialization("continue", lastProject);
+            }}
+            onRenameProject={(id, newName) => {
+              try {
+                const { updatedRecords } = renameProject(projectRecords, id, newName);
+                setProjectRecords(updatedRecords);
+                if (activeProjectId === id) {
+                  setProjectName(newName);
+                }
+              } catch (err) {
+                alert(err instanceof Error ? err.message : "Failed to rename project.");
+              }
+            }}
+            onDuplicateProject={(id) => {
+              const target = projectRecords.find((p) => p.id === id);
+              if (target) {
+                handleOpenDuplicateModal(target);
+              }
+            }}
+            onDeleteProject={async (id) => {
+              await handleDeleteProject(id);
+            }}
+          />
+
+          <ImportZipModal
+            open={importOpen}
+            initialFile={importInitialFile}
+            busy={importBusy}
+            error={importError}
+            api={api}
+            nodeRuntime={nodeRuntime}
+            onClose={() => {
+              if (importBusy) return;
+              handleImportModalClose();
+            }}
+            onPrepareImport={handlePrepareImport}
+            onImport={(file, options) => importZip(file, options).catch(() => {})}
+            onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
+            onSetupComplete={(file, projectId) => {
+              handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
+            }}
+          />
+
+          <DuplicateProjectModal
+            open={duplicateModalOpen}
+            sourceProjectName={duplicateSourceProject?.name || projectName}
+            existingNames={projectRecords.map((p) => p.name)}
+            isDuplicating={isDuplicatingProject}
+            error={duplicateError}
+            onClose={() => {
+              if (!isDuplicatingProject) {
+                setDuplicateModalOpen(false);
+                setDuplicateError(null);
+              }
+            }}
+            onDuplicate={handleConfirmDuplicate}
+          />
+
+          <DuplicateSuccessModal
+            open={Boolean(duplicateSuccessProject)}
+            projectName={duplicateSuccessProject?.name || ""}
+            projectId={duplicateSuccessProject?.id || ""}
+            onClose={() => setDuplicateSuccessProject(null)}
+            onOpenProject={(newProjectId) => {
+              setDuplicateSuccessProject(null);
+              const target = projectRecords.find((p) => p.id === newProjectId);
+              if (target) {
+                startInitialization("continue", target);
+              } else {
+                handleSwitchProject(newProjectId);
+              }
+            }}
+          />
+        </>
+      );
+    }
+
+    if (appScreen === "initializing") {
+      return (
+        <WorkspaceInitScreen
+          projectName={initProjectName}
+          actionType={initActionType}
+          bootStatus={status?.boot ?? (status?.ready ? { phase: "ready", message: "Ready", progress: 1 } : null)}
+          logs={initLogs}
+          error={initError || bootError}
+          customStages={switchStages || undefined}
+          customProgressState={switchProgress || undefined}
+          backButtonText={initActionType === "switch" && switchSourceProjectId ? "Return to previous project" : undefined}
+          onRetry={() => {
+            if (initActionType === "switch") {
+              const targetId = switchTargetProjectId || projectRecords.find((p) => p.name === initProjectName)?.id;
+              if (targetId) {
+                handleSwitchProject(targetId);
+              }
+            } else if (initActionType === "new") {
+              startInitialization("new", null, pendingProjectEnv || undefined, initProjectName);
+            } else {
+              startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
+            }
+          }}
+          onBackToWelcome={() => {
+            if (initActionType === "switch" && switchSourceProjectId) {
+              setInitError(null);
+              setSwitchStages(null);
+              setSwitchProgress(null);
+              handleSwitchProject(switchSourceProjectId);
+            } else {
+              setAppScreen("welcome");
+              setInitError(null);
+              setSwitchStages(null);
+              setSwitchProgress(null);
+            }
+          }}
+        />
+      );
+    }
+
     return (
       <>
-        <WelcomeScreen
-          savedProjects={projectRecords}
-          recentProjects={recentProjects}
-          lastProject={lastProject}
-          onNewProject={(name, env) => {
-            return startInitialization("new", undefined, env, name);
-          }}
-          onImportZip={(opts, file) => {
-            startInitialization("import", undefined, opts, undefined, file);
-          }}
-          onOpenLocalFolder={handleOpenLocalFolder}
-          onOpenProject={(id) => {
-            const target = projectRecords.find((p) => p.id === id);
-            startInitialization("continue", target);
-          }}
-          onContinueLast={() => {
-            startInitialization("continue", lastProject);
-          }}
-          onRenameProject={(id, newName) => {
-            try {
-              const { updatedRecords } = renameProject(projectRecords, id, newName);
-              setProjectRecords(updatedRecords);
-              if (activeProjectId === id) {
-                setProjectName(newName);
-              }
-            } catch (err) {
-              alert(err instanceof Error ? err.message : "Failed to rename project.");
-            }
-          }}
-          onDuplicateProject={(id) => {
-            const target = projectRecords.find((p) => p.id === id);
-            if (target) {
-              handleOpenDuplicateModal(target);
-            }
-          }}
-          onDeleteProject={async (id) => {
-            await handleDeleteProject(id);
-          }}
-        />
-
-        <ImportZipModal
-          open={importOpen}
-          initialFile={importInitialFile}
-          busy={importBusy}
-          error={importError}
-          api={api}
-          nodeRuntime={nodeRuntime}
-          onClose={() => {
-            if (importBusy) return;
-            handleImportModalClose();
-          }}
-          onPrepareImport={handlePrepareImport}
-          onImport={(file, options) => importZip(file, options).catch(() => {})}
-          onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-          onSetupComplete={(file, projectId) => {
-            handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-          }}
-        />
-
-        <DuplicateProjectModal
-          open={duplicateModalOpen}
-          sourceProjectName={duplicateSourceProject?.name || projectName}
-          existingNames={projectRecords.map((p) => p.name)}
-          isDuplicating={isDuplicatingProject}
-          error={duplicateError}
-          onClose={() => {
-            if (!isDuplicatingProject) {
-              setDuplicateModalOpen(false);
-              setDuplicateError(null);
-            }
-          }}
-          onDuplicate={handleConfirmDuplicate}
-        />
-
-        <DuplicateSuccessModal
-          open={Boolean(duplicateSuccessProject)}
-          projectName={duplicateSuccessProject?.name || ""}
-          projectId={duplicateSuccessProject?.id || ""}
-          onClose={() => setDuplicateSuccessProject(null)}
-          onOpenProject={(newProjectId) => {
-            setDuplicateSuccessProject(null);
-            const target = projectRecords.find((p) => p.id === newProjectId);
-            if (target) {
-              startInitialization("continue", target);
-            } else {
-              handleSwitchProject(newProjectId);
-            }
-          }}
-        />
-      </>
-    );
-  }
-
-  if (appScreen === "initializing") {
-    return (
-      <WorkspaceInitScreen
-        projectName={initProjectName}
-        actionType={initActionType}
-        bootStatus={status?.boot ?? (status?.ready ? { phase: "ready", message: "Ready", progress: 1 } : null)}
-        logs={initLogs}
-        error={initError || bootError}
-        customStages={switchStages || undefined}
-        customProgressState={switchProgress || undefined}
-        backButtonText={initActionType === "switch" && switchSourceProjectId ? "Return to previous project" : undefined}
-        onRetry={() => {
-          if (initActionType === "switch") {
-            const targetId = switchTargetProjectId || projectRecords.find((p) => p.name === initProjectName)?.id;
-            if (targetId) {
-              handleSwitchProject(targetId);
-            }
-          } else if (initActionType === "new") {
-            startInitialization("new", null, pendingProjectEnv || undefined, initProjectName);
-          } else {
-            startInitialization(initActionType, lastProject, pendingSetupOptions, initProjectName);
-          }
-        }}
-        onBackToWelcome={() => {
-          if (initActionType === "switch" && switchSourceProjectId) {
-            setInitError(null);
-            setSwitchStages(null);
-            setSwitchProgress(null);
-            handleSwitchProject(switchSourceProjectId);
-          } else {
-            setAppScreen("welcome");
-            setInitError(null);
-            setSwitchStages(null);
-            setSwitchProgress(null);
-          }
-        }}
-      />
-    );
-  }
-
-  return (
-    <>
-      <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans select-none">
+        <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans select-none">
       {/* Accessible heading for smoke test and screen readers */}
       <h1 className="sr-only">Playground for Laravel</h1>
 
@@ -6824,5 +6994,12 @@ export function App() {
     />
   ) : null}
 </>
+    );
+  };
+
+  return (
+    <BrandingProvider branding={activeBranding} resolving={isResolvingBranding}>
+      {renderActiveScreen()}
+    </BrandingProvider>
   );
 }

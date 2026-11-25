@@ -217,3 +217,127 @@ export function Logo({
  */
 export const PlaygroundBrand = Logo;
 export type PlaygroundBrandProps = LogoProps;
+
+/**
+ * Renders a repository/product brand mark strictly from a sanitized image URL
+ * (`<img>`, never injecting untrusted SVG markup into the DOM), with a clean
+ * monogram fallback when no custom logo image is provided or if loading fails.
+ */
+export function ProductLogo({
+  appName,
+  logoUrl,
+  logoDarkUrl,
+  primaryColor = "var(--brand-primary, #ef3028)",
+  primaryForeground = "var(--brand-primary-foreground, #ffffff)",
+  website,
+  surface = "light",
+  size = "default",
+  iconOnly = false,
+  className = "",
+}: {
+  appName: string;
+  logoUrl?: string;
+  logoDarkUrl?: string;
+  primaryColor?: string;
+  primaryForeground?: string;
+  website?: string;
+  surface?: "light" | "dark";
+  size?: "small" | "default" | "large";
+  iconOnly?: boolean;
+  className?: string;
+}) {
+  const [imgFailed, setImgFailed] = React.useState(false);
+
+  const selectedSrc = surface === "dark" ? logoDarkUrl || logoUrl : logoUrl || logoDarkUrl;
+
+  React.useEffect(() => {
+    setImgFailed(false);
+  }, [selectedSrc]);
+
+  const initial = (appName || "P").trim().charAt(0).toUpperCase() || "P";
+
+  const sizeClasses =
+    size === "small"
+      ? { box: "h-7 w-7 text-xs rounded-md", img: "h-7 max-w-[140px]", title: "text-sm" }
+      : size === "large"
+        ? { box: "h-11 w-11 text-base rounded-lg", img: "h-10 max-w-[200px]", title: "text-lg" }
+        : { box: "h-9 w-9 text-sm rounded-lg", img: "h-8 max-w-[168px]", title: "text-base" };
+
+  const textColor = surface === "dark" ? "text-white" : "text-zinc-900";
+
+  const visual =
+    selectedSrc && !imgFailed ? (
+      <span className="inline-flex items-center gap-2.5 select-none">
+        <img
+          src={selectedSrc}
+          alt={appName}
+          onError={() => setImgFailed(true)}
+          className={`${sizeClasses.img} w-auto object-contain shrink-0`}
+        />
+        {!iconOnly ? (
+          <span className={`font-semibold tracking-tight ${sizeClasses.title} ${textColor} truncate max-w-[220px]`}>
+            {appName}
+          </span>
+        ) : null}
+      </span>
+    ) : (
+      <span className="inline-flex items-center gap-2.5 select-none">
+        <span
+          className={`inline-flex items-center justify-center font-semibold shrink-0 ${sizeClasses.box}`}
+          style={{ backgroundColor: primaryColor, color: primaryForeground }}
+          aria-hidden="true"
+        >
+          {initial}
+        </span>
+        {!iconOnly ? (
+          <span className={`font-semibold tracking-tight ${sizeClasses.title} ${textColor} truncate max-w-[220px]`}>
+            {appName}
+          </span>
+        ) : null}
+      </span>
+    );
+
+  if (website) {
+    return (
+      <a
+        href={website}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={`Visit ${appName} website`}
+        className={`inline-flex items-center hover:opacity-85 transition-opacity ${className}`}
+      >
+        {visual}
+      </a>
+    );
+  }
+
+  return <div className={`inline-flex items-center ${className}`}>{visual}</div>;
+}
+
+/**
+ * Subtle attribution pill for dedicated branded deployments.
+ */
+export function PoweredByPlayground({
+  surface = "light",
+  className = "",
+}: {
+  surface?: "light" | "dark";
+  className?: string;
+}) {
+  const tone =
+    surface === "dark"
+      ? "text-slate-400 hover:text-slate-200"
+      : "text-zinc-400 hover:text-zinc-700";
+
+  return (
+    <a
+      href="https://github.com/lubusIN/laravel-playground"
+      target="_blank"
+      rel="noopener noreferrer"
+      data-testid="powered-by-playground"
+      className={`inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors ${tone} ${className}`}
+    >
+      <span>Powered by Playground</span>
+    </a>
+  );
+}

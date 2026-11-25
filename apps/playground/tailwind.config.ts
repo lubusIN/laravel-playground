@@ -10,7 +10,7 @@ export default {
         panel: "#ffffff",
         border: "rgba(17, 24, 39, 0.12)",
         muted: "#6b7280",
-        brand: "#ff2d20"
+        brand: "var(--brand-primary, #ff2d20)"
       },
       fontFamily: {
         sans: ["var(--font-ui)", ...defaultTheme.fontFamily.sans],

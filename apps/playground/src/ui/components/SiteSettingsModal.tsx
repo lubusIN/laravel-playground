@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import type { PlaygroundApi, PlaygroundStatus, PhpPlatform } from "../../php/client";
 import { ModalTitle } from "./ModalTitle";
+import { useBranding } from "../branding/BrandingContext";
+import { PoweredByPlayground, ProductLogo } from "./Brand";
 
 export function SiteSettingsModal({
   open,
@@ -27,6 +29,7 @@ export function SiteSettingsModal({
   onReset?: () => void;
   onClearData: () => void;
 }) {
+  const { branding } = useBranding();
   const [tab, setTab] = useState<"general" | "runtime">("general");
 
   if (!open) return null;
@@ -110,6 +113,49 @@ export function SiteSettingsModal({
                   <div className="text-[11px] text-slate-400">Connect local host tools & remote builds</div>
                 </button>
               </div>
+
+              {/* About / Project Branding */}
+              {branding.source !== "default" ? (
+                <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <ProductLogo
+                      appName={branding.appName}
+                      logoUrl={branding.assets.logo}
+                      logoDarkUrl={branding.assets.logoDark}
+                      primaryColor={branding.primaryColor}
+                      primaryForeground={branding.primaryForeground}
+                      website={branding.website}
+                      surface="dark"
+                      size="small"
+                    />
+                    {branding.sourceFile ? (
+                      <span className="rounded bg-white/10 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                        {branding.sourceFile}
+                      </span>
+                    ) : null}
+                  </div>
+                  {branding.description ? (
+                    <p className="text-slate-400 leading-relaxed">{branding.description}</p>
+                  ) : null}
+                  {(branding.website || branding.showPoweredBy) ? (
+                    <div className="flex items-center justify-between pt-1 text-[11px]">
+                      {branding.website ? (
+                        <a
+                          href={branding.website}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-slate-300 hover:text-white underline underline-offset-2"
+                        >
+                          {branding.website}
+                        </a>
+                      ) : (
+                        <span />
+                      )}
+                      {branding.showPoweredBy ? <PoweredByPlayground surface="dark" /> : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* Status summary */}
               <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-2.5">

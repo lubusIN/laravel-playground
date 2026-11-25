@@ -58,6 +58,11 @@
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-code: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
   --button-radius: 8px;
+  --brand-primary: #ef3028;
+  --brand-primary-hover: #dc2626;
+  --brand-primary-foreground: #ffffff;
+  --brand-primary-tint: rgba(239, 48, 40, 0.1);
+  --brand-primary-ring: rgba(239, 48, 40, 0.25);
 }
 
 @tailwind base;

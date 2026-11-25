@@ -388,12 +388,29 @@ export function LinkGeneratorPage() {
 
               {/* Repository configuration summary & expandable details */}
               <div className="pt-1">
-                {verificationResult?.configDetection?.found && verificationResult.configDetection.config ? (
+                {verificationResult?.configDetection?.found &&
+                verificationResult.configDetection.valid === false ? (
+                  <div className="rounded-md border border-red-200 bg-red-50/70 px-3 py-2 text-xs text-red-800 space-y-1">
+                    <div className="font-medium flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-red-600" />
+                      <span>
+                        Invalid {verificationResult.configDetection.sourceFile || "configuration"}
+                      </span>
+                    </div>
+                    {verificationResult.configDetection.errors?.[0] ? (
+                      <p className="text-[11px] font-mono break-words text-red-700">
+                        {verificationResult.configDetection.errors[0]}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : verificationResult?.configDetection?.found && verificationResult.configDetection.config ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="flex items-center gap-1.5 font-medium text-[#09090B]">
                         <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A]" />
-                        <span>playground.json detected</span>
+                        <span>
+                          {verificationResult.configDetection.sourceFile || "playground.json"} detected
+                        </span>
                         <span className="text-[#71717A] font-normal">
                           (PHP {verificationResult.configDetection.config.runtime?.php || "8.4"}, SQLite)
                         </span>

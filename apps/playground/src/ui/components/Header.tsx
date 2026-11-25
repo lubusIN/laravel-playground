@@ -6,6 +6,8 @@ import {
   STANDARD_DEPLOYMENT_FEATURES,
   type DeploymentFeatures,
 } from "../../setup/deploymentConfig";
+import { useBranding } from "../branding/BrandingContext";
+import { PoweredByPlayground, ProductLogo } from "./Brand";
 
 export type HeaderProps = {
   projectName: string;
@@ -174,6 +176,7 @@ export function Header({
   }, [overflowMenuOpen]);
 
   const isMac = typeof navigator !== "undefined" && /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+  const { branding } = useBranding();
 
   return (
     <header className="relative z-30 flex h-[60px] w-full shrink-0 select-none items-center justify-between border-b border-[#E5E7EB] bg-white px-4 text-[#171717]">
@@ -196,7 +199,7 @@ export function Header({
           </svg>
         </button>
 
-        {/* Project Name Dropdown (hidden when project management is restricted; replaced by static title) */}
+        {/* Project Name Dropdown (hidden when project management is restricted; replaced by product identity) */}
         {features.switchProject ||
         features.createProject ||
         features.deleteProject ||
@@ -228,11 +231,26 @@ export function Header({
         ) : (
           <div
             data-testid="dedicated-project-title"
-            className="flex h-9 items-center px-2 text-sm font-semibold text-[#171717] tracking-tight"
+            className="flex h-9 items-center gap-2.5 px-2 text-sm font-semibold text-[#171717] tracking-tight"
           >
-            <span className="truncate max-w-[180px] sm:max-w-[260px]">
-              {projectName || "Project"}
-            </span>
+            {branding.isCustomShellBranded || branding.assets.logo ? (
+              <ProductLogo
+                appName={branding.appName || projectName || "Project"}
+                logoUrl={branding.assets.logo}
+                logoDarkUrl={branding.assets.logoDark}
+                primaryColor={branding.primaryColor}
+                primaryForeground={branding.primaryForeground}
+                website={branding.website}
+                size="small"
+              />
+            ) : (
+              <span className="truncate max-w-[180px] sm:max-w-[260px]">
+                {projectName || "Project"}
+              </span>
+            )}
+            {branding.showPoweredBy ? (
+              <PoweredByPlayground className="hidden lg:inline-flex border-l border-[#E5E7EB] pl-2.5" />
+            ) : null}
           </div>
         )}
 
@@ -312,7 +330,7 @@ export function Header({
         <button
           type="button"
           onClick={() => onOpenSearch("files")}
-          className="pointer-events-auto group flex h-9 w-full items-center justify-between rounded-lg border border-[#E5E7EB] bg-[#FAFAFA] px-3 text-xs text-[#171717] shadow-2xs transition hover:border-slate-300 hover:bg-[#F4F4F5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F52B26]/20 focus-visible:border-[#F52B26]"
+          className="pointer-events-auto group flex h-9 w-full items-center justify-between rounded-lg border border-[#E5E7EB] bg-[#FAFAFA] px-3 text-xs text-[#171717] shadow-2xs transition hover:border-slate-300 hover:bg-[#F4F4F5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary-ring)] focus-visible:border-[var(--brand-primary)]"
           title="Search files across project (⌘K or ⌘P)"
         >
           <div className="flex items-center gap-2 truncate">

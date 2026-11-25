@@ -3,9 +3,11 @@ import {
   type GitHubRepoResolution,
 } from "./githubLauncherService";
 import {
-  validatePlaygroundConfig,
+  CONFIG_SEARCH_ORDER,
+  LEGACY_CONFIG_FILE,
+  convertLegacyPlaygroundConfig,
+  parseAndValidatePlaygroundConfigText,
   type PlaygroundConfigV1,
-  type ValidationResult,
 } from "./playgroundConfig";
 
 export type BadgeStyle = "brand" | "dark" | "light";
@@ -21,10 +23,12 @@ export interface ParsedRepoInput {
 export interface RemoteConfigDetection {
   found: boolean;
   sourceFile?: string;
+  configDir?: string;
   valid?: boolean;
   config?: PlaygroundConfigV1;
   errors?: string[];
   error?: string;
+  isLegacy?: boolean;
 }
 
 export interface VerificationResult {
@@ -229,8 +233,53 @@ async function fetchRawGitHubFile(
 }
 
 /**
- * Discovers and validates playground.json (or fallback .laravel-playground.json)
- * at the specified commit SHA without executing any repository code.
+ * Fetches raw binary bytes or text from GitHub with automatic proxy fallback.
+ */
+export async function fetchRawGitHubAssetBytes(
+  owner: string,
+  repo: string,
+  refOrCommit: string,
+  filePath: string,
+  proxyBase = "/__composer_proxy__"
+): Promise<{ ok: boolean; status: number; bytes?: Uint8Array }> {
+  const cleanPath = filePath.replace(/^\/+/, "");
+  const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(
+    repo
+  )}/${encodeURIComponent(refOrCommit)}/${cleanPath}`;
+
+  try {
+    const directRes = await fetch(rawUrl);
+    if (directRes.status === 200) {
+      const buf = await directRes.arrayBuffer();
+      return { ok: true, status: 200, bytes: new Uint8Array(buf) };
+    }
+    if (directRes.status === 404) {
+      return { ok: false, status: 404 };
+    }
+  } catch {
+    // Direct raw fetch failed, fall through to proxy
+  }
+
+  try {
+    const proxiedUrl = `${proxyBase}?url=${encodeURIComponent(rawUrl)}`;
+    const proxiedRes = await fetch(proxiedUrl);
+    if (proxiedRes.status === 200) {
+      const buf = await proxiedRes.arrayBuffer();
+      return { ok: true, status: 200, bytes: new Uint8Array(buf) };
+    }
+    return { ok: false, status: proxiedRes.status };
+  } catch {
+    return { ok: false, status: 500 };
+  }
+}
+
+/**
+ * Discovers and validates Playground configuration at the specified commit SHA
+ * without executing any repository code.
+ * Precedence (no merging, no silent fallback on invalid preferred file):
+ * 1. `.playground/config.json`
+ * 2. `playground.json`
+ * 3. Legacy `.laravel-playground.json`
  */
 export async function fetchRemotePlaygroundConfig(
   owner: string,
@@ -239,51 +288,72 @@ export async function fetchRemotePlaygroundConfig(
   proxyBase = "/__composer_proxy__"
 ): Promise<RemoteConfigDetection> {
   try {
-    // 1. Try playground.json
-    let res = await fetchRawGitHubFile(owner, repo, commitSha, "playground.json", proxyBase);
-    let sourceFile = "playground.json";
-
-    // 2. Fallback to .laravel-playground.json
-    if (!res.ok && res.status === 404) {
-      res = await fetchRawGitHubFile(owner, repo, commitSha, ".laravel-playground.json", proxyBase);
-      sourceFile = ".laravel-playground.json";
+    for (const candidate of CONFIG_SEARCH_ORDER) {
+      const res = await fetchRawGitHubFile(owner, repo, commitSha, candidate.file, proxyBase);
+      if (res.ok) {
+        if (!res.text || !res.text.trim()) {
+          return {
+            found: true,
+            sourceFile: candidate.file,
+            configDir: candidate.configDir,
+            valid: false,
+            errors: [`Empty JSON in "${candidate.file}".`],
+            error: `Empty JSON in "${candidate.file}".`,
+          };
+        }
+        const parsed = parseAndValidatePlaygroundConfigText(res.text, candidate.file, candidate.configDir);
+        return {
+          found: true,
+          sourceFile: candidate.file,
+          configDir: candidate.configDir,
+          valid: Boolean(parsed.config),
+          config: parsed.config || undefined,
+          errors: parsed.error ? [parsed.error] : undefined,
+          error: parsed.error,
+        };
+      }
+      if (res.status !== 404) {
+        return {
+          found: false,
+          error: `Could not retrieve configuration "${candidate.file}" (HTTP ${res.status}).`,
+        };
+      }
     }
 
-    if (!res.ok) {
-      if (res.status === 404) {
-        return { found: false };
+    // Legacy fallback
+    const legacyRes = await fetchRawGitHubFile(owner, repo, commitSha, LEGACY_CONFIG_FILE, proxyBase);
+    if (legacyRes.ok && legacyRes.text) {
+      try {
+        const parsedLegacy = JSON.parse(legacyRes.text);
+        return {
+          found: true,
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
+          valid: true,
+          config: convertLegacyPlaygroundConfig(parsedLegacy),
+          isLegacy: true,
+        };
+      } catch (jsonErr: any) {
+        return {
+          found: true,
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
+          valid: false,
+          errors: [`Malformed JSON: ${jsonErr?.message || jsonErr}`],
+          error: `Malformed JSON in "${LEGACY_CONFIG_FILE}".`,
+          isLegacy: true,
+        };
       }
+    }
+
+    if (!legacyRes.ok && legacyRes.status !== 404) {
       return {
         found: false,
-        error: `Could not retrieve configuration (HTTP ${res.status}).`,
+        error: `Could not retrieve configuration (HTTP ${legacyRes.status}).`,
       };
     }
 
-    if (!res.text) {
-      return { found: false };
-    }
-
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(res.text);
-    } catch (jsonErr: any) {
-      return {
-        found: true,
-        sourceFile,
-        valid: false,
-        errors: [`Malformed JSON: ${jsonErr?.message || jsonErr}`],
-      };
-    }
-
-    const validation: ValidationResult = validatePlaygroundConfig(parsedJson);
-
-    return {
-      found: true,
-      sourceFile,
-      valid: validation.valid,
-      config: validation.config,
-      errors: validation.errors,
-    };
+    return { found: false };
   } catch (err: any) {
     return {
       found: false,

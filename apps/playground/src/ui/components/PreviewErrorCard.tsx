@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 import { parseLaravelError, type LaravelErrorDetail } from "../errorInspector/errorParser";
+import { useBranding } from "../branding/BrandingContext";
+import { PoweredByPlayground } from "./Brand";
 
 export interface PreviewErrorCardProps {
   errorText: string;
@@ -24,6 +26,7 @@ export function PreviewErrorCard({
   onDismiss,
   onViewLogs
 }: PreviewErrorCardProps) {
+  const { branding } = useBranding();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
@@ -269,6 +272,11 @@ export function PreviewErrorCard({
           ) : null}
         </div>
       </div>
+      {branding.showPoweredBy ? (
+        <div className="mt-4 pt-3 border-t border-[#F4F4F5] flex justify-end">
+          <PoweredByPlayground />
+        </div>
+      ) : null}
     </div>
   );
 }

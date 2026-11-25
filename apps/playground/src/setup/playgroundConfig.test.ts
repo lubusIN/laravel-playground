@@ -300,4 +300,85 @@ describe("Playground Configuration V1 (playground.json) Schema & Validation", ()
     const cfgC: PlaygroundConfigV1 = { ...cfgA, name: "Different App" };
     expect(computePlaygroundConfigHash(cfgC)).not.toBe(hashA);
   });
+
+  it("prioritizes .playground/config.json over playground.json in ZIP archives without merging", () => {
+    const archive = zipSync({
+      "repo-main/.playground/config.json": new TextEncoder().encode(
+        JSON.stringify({
+          version: 1,
+          name: "From Dot Playground",
+          branding: { title: "Try Custom", logo: "assets/logo.svg", primaryColor: "#157573" },
+        })
+      ),
+      "repo-main/playground.json": new TextEncoder().encode(
+        JSON.stringify({
+          version: 1,
+          name: "From Root Playground",
+          preview: { path: "/legacy-route" },
+        })
+      ),
+    });
+
+    const res = discoverPlaygroundConfigFromZip(archive);
+    expect(res.sourceFile).toBe(".playground/config.json");
+    expect(res.configDir).toBe(".playground");
+    expect(res.config?.name).toBe("From Dot Playground");
+    expect(res.config?.branding?.logo).toBe(".playground/assets/logo.svg");
+    // Must NOT merge preview.path from root playground.json
+    expect(res.config?.preview?.path).toBeUndefined();
+  });
+
+  it("reports validation error on invalid .playground/config.json rather than falling back to playground.json", () => {
+    const archive = zipSync({
+      "repo-main/.playground/config.json": new TextEncoder().encode("{ invalid json "),
+      "repo-main/playground.json": new TextEncoder().encode(
+        JSON.stringify({ version: 1, name: "Valid Root Fallback" })
+      ),
+    });
+
+    const res = discoverPlaygroundConfigFromZip(archive);
+    expect(res.config).toBeNull();
+    expect(res.sourceFile).toBe(".playground/config.json");
+    expect(res.error).toContain('Malformed JSON in ".playground/config.json"');
+  });
+
+  it("prioritizes .playground/config.json in workspace filesystem without falling back when invalid", async () => {
+    const mockValidApi: any = {
+      readText: vi.fn(async (p: string) => {
+        if (p === "/workspace/.playground/config.json") {
+          return JSON.stringify({
+            version: 1,
+            name: "Preferred Workspace App",
+            branding: { logo: "assets/logo.svg" },
+          });
+        }
+        if (p === "/workspace/playground.json") {
+          return JSON.stringify({ version: 1, name: "Root App" });
+        }
+        throw new Error("ENOENT");
+      }),
+    };
+
+    const validRes = await discoverPlaygroundConfigFromWorkspace(mockValidApi);
+    expect(validRes.sourceFile).toBe(".playground/config.json");
+    expect(validRes.config?.name).toBe("Preferred Workspace App");
+    expect(validRes.config?.branding?.logo).toBe(".playground/assets/logo.svg");
+
+    const mockInvalidPreferredApi: any = {
+      readText: vi.fn(async (p: string) => {
+        if (p === "/workspace/.playground/config.json") {
+          return JSON.stringify({ version: 99, name: "Bad Version" });
+        }
+        if (p === "/workspace/playground.json") {
+          return JSON.stringify({ version: 1, name: "Valid Root App" });
+        }
+        throw new Error("ENOENT");
+      }),
+    };
+
+    const invalidRes = await discoverPlaygroundConfigFromWorkspace(mockInvalidPreferredApi);
+    expect(invalidRes.config).toBeNull();
+    expect(invalidRes.sourceFile).toBe(".playground/config.json");
+    expect(invalidRes.error).toContain('Unsupported configuration version "99"');
+  });
 });

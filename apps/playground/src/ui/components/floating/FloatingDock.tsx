@@ -303,7 +303,7 @@ export function FloatingDock({
         </button>
 
         {/* Address Pill */}
-        <div className="flex flex-1 min-w-0 items-center rounded-lg border border-white/10 bg-[#2e333d] px-3.5 py-1.5 focus-within:border-red-500/60 focus-within:ring-1 focus-within:ring-red-500/30 transition shadow-inner">
+        <div className="flex flex-1 min-w-0 items-center rounded-lg border border-white/10 bg-[#2e333d] px-3.5 py-1.5 focus-within:border-[var(--brand-primary)] focus-within:ring-1 focus-within:ring-[var(--brand-primary-ring)] transition shadow-inner">
           <input
             className="w-full min-w-0 bg-transparent text-[13px] text-slate-100 placeholder-slate-400 outline-none"
             value={previewPath}
@@ -325,7 +325,9 @@ export function FloatingDock({
           {features.splitView || features.codeEditor ? (
             <button
               className={`flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 transition ${
-                view === "split" ? "bg-[#ff2d20] text-white" : "bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white"
+                view === "split"
+                  ? "bg-[var(--brand-primary)] text-[var(--brand-primary-foreground)]"
+                  : "bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white"
               }`}
               title={
                 view === "preview"

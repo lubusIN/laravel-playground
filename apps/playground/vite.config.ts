@@ -7,6 +7,10 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import tailwindConfig from "./tailwind.config";
 import { validateDeploymentConfig } from "./src/setup/deploymentConfig";
+import {
+  injectBuildTimeBrandingHtml,
+  resolveBuildTimeDedicatedBranding,
+} from "./src/setup/buildTimeBranding";
 // @ts-expect-error JS Cloudflare Function helper
 import { evaluateProxyTargetPolicy, isHostAllowed } from "../../functions/__composer_proxy__.js";
 
@@ -625,13 +629,35 @@ function restrictedComposerProxyPlugin(deploymentConfig: { mode: string; reposit
   };
 }
 
-function deploymentMetadataPlugin(deploymentConfig: {
-  mode: string;
-  repository?: { owner: string; repo: string; fullName: string };
-  ref?: string;
-}) {
+function deploymentMetadataPlugin(
+  deploymentConfig: {
+    mode: string;
+    repository?: { owner: string; repo: string; fullName: string };
+    ref?: string;
+  },
+  isBuild: boolean,
+  disableBuildBranding: boolean
+) {
+  let cachedBuildBranding: Awaited<ReturnType<typeof resolveBuildTimeDedicatedBranding>> = null;
+  let brandingLookupAttempted = false;
+
   return {
     name: "playground-deployment-metadata",
+    async transformIndexHtml(html: string) {
+      if (!isBuild || disableBuildBranding || deploymentConfig.mode !== "dedicated") {
+        return html;
+      }
+      if (!brandingLookupAttempted) {
+        brandingLookupAttempted = true;
+        cachedBuildBranding = await resolveBuildTimeDedicatedBranding(deploymentConfig as any).catch(
+          () => null
+        );
+      }
+      if (!cachedBuildBranding) {
+        return html;
+      }
+      return injectBuildTimeBrandingHtml(html, cachedBuildBranding);
+    },
     generateBundle(this: any) {
       this.emitFile({
         type: "asset",
@@ -677,7 +703,11 @@ export default defineConfig(({ command, mode }) => {
       tailwindMonacoIntellisenseData(),
       devScopeFallback(),
       restrictedComposerProxyPlugin(deploymentConfig),
-      deploymentMetadataPlugin(deploymentConfig),
+      deploymentMetadataPlugin(
+        deploymentConfig,
+        isBuild,
+        mergedEnv.VITE_DISABLE_BUILD_BRANDING === "true"
+      ),
       react(),
       VitePWA({
         strategies: "injectManifest",

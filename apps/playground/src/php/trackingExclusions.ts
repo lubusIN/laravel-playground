@@ -89,8 +89,8 @@ export function isExcludedFromTracking(
   // 9. SQLite database runtime files
   if (first === "database" && segments[1]?.startsWith("database.sqlite")) return true;
 
-  // 10. Playground internal markers
-  if (first.startsWith(".playground")) return true;
+  // 10. Playground internal runtime markers (.playground_bootstrapped, etc.), preserving .playground/ repo dir
+  if (first.startsWith(".playground_")) return true;
 
   // 11. Generic runtime cache directories and package manager caches
   if (first === ".cache" || segments.includes(".cache")) return true;

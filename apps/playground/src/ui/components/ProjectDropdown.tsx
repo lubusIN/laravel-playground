@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 import { PlaygroundLogo } from "./Brand";
+import { useBranding } from "../branding/BrandingContext";
 
 export type RecentProjectItem = {
   id: string;
@@ -103,6 +104,8 @@ export function ProjectDropdown({
     }
   }
 
+  const { branding } = useBranding();
+  const projectLogoUrl = branding.source === "project" ? branding.assets.logo : undefined;
   const displayName = projectName || "Untitled Project";
   const hasMultipleProjects = recentProjects.length > 0;
 
@@ -116,8 +119,15 @@ export function ProjectDropdown({
         aria-expanded={open}
         aria-haspopup="menu"
         title="Project options & recent projects"
-        className="flex h-9 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-[#171717] hover:bg-[#F4F4F5] transition tracking-tight focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F52B26]/20 focus-visible:border-[#F52B26]"
+        className="flex h-9 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-[#171717] hover:bg-[#F4F4F5] transition tracking-tight focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary-ring)] focus-visible:border-[var(--brand-primary)]"
       >
+        {projectLogoUrl ? (
+          <img
+            src={projectLogoUrl}
+            alt=""
+            className="h-4 w-4 rounded-sm object-contain shrink-0"
+          />
+        ) : null}
         <span className="truncate max-w-[180px] sm:max-w-[260px]">{displayName}</span>
         <svg
           className={`h-4 w-4 text-[#71717A] transition-transform duration-150 ${

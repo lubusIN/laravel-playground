@@ -140,7 +140,8 @@ describe("LinkGeneratorPage and Route Resolution", () => {
       expect(content).toContain("Branch, tag or commit");
       expect(content).toContain("Starting route");
       expect(content).not.toContain("Workspace view");
-      expect(content).toContain("playground.json detected");
+      expect(content).toContain('sourceFile || "playground.json"');
+      expect(content).toContain("detected");
 
       // Verify right column bordered container, heading, controls and outputs
       expect(content).toContain("Your badge");

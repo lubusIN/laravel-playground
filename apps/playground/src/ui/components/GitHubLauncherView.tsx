@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { PlaygroundBrand, Logo } from "./Brand";
+import { PlaygroundBrand, Logo, ProductLogo, PoweredByPlayground } from "./Brand";
+import { useBranding } from "../branding/BrandingContext";
 
 export interface GitHubLauncherStage {
   id: string;
@@ -17,6 +18,7 @@ export interface GitHubLauncherViewProps {
   targetPath?: string;
   isReturningVisit?: boolean;
   dedicatedMode?: boolean;
+  brandingResolving?: boolean;
   stages: GitHubLauncherStage[];
   currentStepMessage?: string;
   progressPct?: number | null;
@@ -73,6 +75,7 @@ export function GitHubLauncherView({
   targetPath,
   isReturningVisit = false,
   dedicatedMode = false,
+  brandingResolving = false,
   stages,
   currentStepMessage,
   progressPct = null,
@@ -81,6 +84,8 @@ export function GitHubLauncherView({
   onRetry,
   onBackToPlayground,
 }: GitHubLauncherViewProps) {
+  const { branding, resolving: contextResolving } = useBranding();
+  const isResolvingBranding = brandingResolving || contextResolving;
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
@@ -104,7 +109,14 @@ export function GitHubLauncherView({
   const activeStage = stages.find((s) => s.status === "running") || stages.find((s) => s.status === "failed");
   const failedStage = stages.find((s) => s.status === "failed");
 
-  const displayProjectName = formatReadableProjectName(projectName, repo);
+  const displayProjectName = branding.isCustomShellBranded
+    ? branding.appName
+    : formatReadableProjectName(
+        projectName || (branding.source === "project" ? branding.appName : undefined),
+        repo
+      );
+  const projectBadgeLogo =
+    !branding.isCustomShellBranded && branding.source === "project" ? branding.assets.logo : undefined;
   const hasMeasurableProgress =
     typeof progressPct === "number" && !Number.isNaN(progressPct) && progressPct >= 0 && progressPct <= 100;
   const elapsedText = formatElapsedTimer(elapsedSeconds);
@@ -115,6 +127,39 @@ export function GitHubLauncherView({
     ? `Opening ${displayProjectName}. Restoring your saved project. ${elapsedText}.`
     : `${currentStepMessage || activeStage?.label || "Preparing workspace"}. ${elapsedText}.`;
 
+  // Neutral initial loading screen while dedicated deployment resolves branding (avoids flashing Playground logo)
+  if (dedicatedMode && isResolvingBranding && !error) {
+    return (
+      <div
+        data-testid="github-launcher-view"
+        data-screen="github-launcher"
+        data-branding-state="resolving"
+        className="min-h-screen bg-white flex flex-col items-center justify-center p-4 text-zinc-900"
+      >
+        <div role="status" aria-live="polite" className="sr-only">
+          Preparing application
+        </div>
+        <div className="w-full max-w-[460px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center">
+          <div className="flex justify-center mb-6">
+            <div className="h-10 w-10 rounded-lg bg-zinc-100 animate-pulse" aria-hidden="true" />
+          </div>
+          <h1 className="text-base font-semibold tracking-tight text-zinc-900">
+            Preparing {formatReadableProjectName(projectName, repo)}
+          </h1>
+          <p className="mt-1.5 text-xs text-zinc-500">
+            {currentStepMessage || "Resolving application configuration..."}
+          </p>
+          <div className="mt-5 h-1 w-full overflow-hidden rounded-full bg-zinc-100">
+            <div className="h-full w-1/3 bg-zinc-400 rounded-full animate-pulse" />
+          </div>
+        </div>
+        <div className="mt-4">
+          <PoweredByPlayground />
+        </div>
+      </div>
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // LAYOUT 1: CACHED PROJECT RESTORATION (Separate compact layout)
   // ---------------------------------------------------------------------------
@@ -123,7 +168,7 @@ export function GitHubLauncherView({
       <div
         data-testid="github-launcher-view"
         data-screen="github-launcher"
-        className="min-h-screen bg-white flex flex-col items-center justify-center p-4 selection:bg-[#EF3028] selection:text-white text-zinc-900"
+        className="min-h-screen bg-white flex flex-col items-center justify-center p-4 selection:bg-[var(--brand-primary)] selection:text-[var(--brand-primary-foreground)] text-zinc-900"
       >
         {/* Accessible live status announcement */}
         <div role="status" aria-live="polite" className="sr-only">
@@ -132,14 +177,28 @@ export function GitHubLauncherView({
 
         {/* Compact Card (smaller than installation screen: ~460px wide) */}
         <div className="w-full max-w-[460px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center transition-all">
-          {/* Centered Playground for Laravel Branding: Large on desktop, Default on mobile */}
+          {/* Centered Branding: Dedicated Product Logo or Default Playground Logo */}
           <div className="flex justify-center mb-10">
-            <div className="sm:hidden">
-              <Logo size="default" />
-            </div>
-            <div className="hidden sm:inline-flex">
-              <Logo size="large" />
-            </div>
+            {branding.isCustomShellBranded ? (
+              <ProductLogo
+                appName={branding.appName}
+                logoUrl={branding.assets.logo}
+                logoDarkUrl={branding.assets.logoDark}
+                primaryColor={branding.primaryColor}
+                primaryForeground={branding.primaryForeground}
+                website={branding.website}
+                size="large"
+              />
+            ) : (
+              <>
+                <div className="sm:hidden">
+                  <Logo size="default" />
+                </div>
+                <div className="hidden sm:inline-flex">
+                  <Logo size="large" />
+                </div>
+              </>
+            )}
           </div>
 
           {/* Heading: "Opening {ProjectName}" */}
@@ -149,6 +208,13 @@ export function GitHubLauncherView({
 
           {/* Repository and branch below */}
           <div className="mt-1 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
+            {projectBadgeLogo ? (
+              <img
+                src={projectBadgeLogo}
+                alt={displayProjectName}
+                className="h-4 w-4 rounded-sm object-contain shrink-0"
+              />
+            ) : null}
             <span className="font-medium text-zinc-700">{owner}/{repo}</span>
             {refName ? (
               <>
@@ -180,7 +246,7 @@ export function GitHubLauncherView({
                     <button
                       type="button"
                       onClick={onRetry}
-                      className="rounded-md bg-[#EF3028] px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-[#DC2626] transition cursor-pointer"
+                      className="rounded-md bg-[var(--brand-primary)] px-3 py-1.5 text-xs font-medium text-[var(--brand-primary-foreground)] shadow-xs hover:opacity-90 transition cursor-pointer"
                     >
                       Retry
                     </button>
@@ -213,13 +279,13 @@ export function GitHubLauncherView({
               {hasMeasurableProgress ? (
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
                   <div
-                    className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                    className="h-full bg-[var(--brand-primary)] transition-all duration-200 rounded-full"
                     style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
                   />
                 </div>
               ) : (
                 <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100">
-                  <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
+                  <div className="h-full w-2/5 bg-[var(--brand-primary)] rounded-full animate-pulse" />
                 </div>
               )}
             </div>
@@ -293,6 +359,12 @@ export function GitHubLauncherView({
             )}
           </div>
         </div>
+
+        {branding.showPoweredBy ? (
+          <div className="mt-4">
+            <PoweredByPlayground />
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -304,7 +376,7 @@ export function GitHubLauncherView({
     <div
       data-testid="github-launcher-view"
       data-screen="github-launcher"
-      className="min-h-screen bg-white flex flex-col items-center justify-center p-4 selection:bg-[#EF3028] selection:text-white text-zinc-900"
+      className="min-h-screen bg-white flex flex-col items-center justify-center p-4 selection:bg-[var(--brand-primary)] selection:text-[var(--brand-primary-foreground)] text-zinc-900"
     >
       {/* Accessible live status announcement */}
       <div role="status" aria-live="polite" className="sr-only">
@@ -314,8 +386,20 @@ export function GitHubLauncherView({
       {/* Main Card (approximately 580–620px wide, compact padding) */}
       <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-left transition-all">
         {/* Left-aligned Header: Branding */}
-        <div className="flex items-center">
-          <Logo size="default" />
+        <div className="flex items-center justify-between gap-3">
+          {branding.isCustomShellBranded ? (
+            <ProductLogo
+              appName={branding.appName}
+              logoUrl={branding.assets.logo}
+              logoDarkUrl={branding.assets.logoDark}
+              primaryColor={branding.primaryColor}
+              primaryForeground={branding.primaryForeground}
+              website={branding.website}
+              size="default"
+            />
+          ) : (
+            <Logo size="default" />
+          )}
         </div>
 
         {/* Heading: "Getting {displayProjectName} ready" */}
@@ -325,6 +409,13 @@ export function GitHubLauncherView({
 
         {/* Repository name and branch */}
         <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
+          {projectBadgeLogo ? (
+            <img
+              src={projectBadgeLogo}
+              alt={displayProjectName}
+              className="h-4 w-4 rounded-sm object-contain shrink-0"
+            />
+          ) : null}
           <span className="font-medium text-zinc-700">{owner}/{repo}</span>
           {refName ? (
             <>
@@ -366,7 +457,7 @@ export function GitHubLauncherView({
                   <button
                     type="button"
                     onClick={onRetry}
-                    className="rounded-md bg-[#EF3028] px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-[#DC2626] transition cursor-pointer"
+                    className="rounded-md bg-[var(--brand-primary)] px-3 py-1.5 text-xs font-medium text-[var(--brand-primary-foreground)] shadow-xs hover:opacity-90 transition cursor-pointer"
                   >
                     Retry Setup
                   </button>
@@ -412,7 +503,7 @@ export function GitHubLauncherView({
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
                         <span className="shrink-0 flex items-center justify-center w-4 h-4">
-                          <svg className="h-3.5 w-3.5 animate-spin text-[#EF3028]" viewBox="0 0 24 24" fill="none">
+                          <svg className="h-3.5 w-3.5 animate-spin text-[var(--brand-primary)]" viewBox="0 0 24 24" fill="none">
                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
                             <path
                               className="opacity-90"
@@ -448,13 +539,13 @@ export function GitHubLauncherView({
                       {hasMeasurableProgress ? (
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
                           <div
-                            className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                            className="h-full bg-[var(--brand-primary)] transition-all duration-200 rounded-full"
                             style={{ width: `${Math.min(Math.max(progressPct!, 0), 100)}%` }}
                           />
                         </div>
                       ) : (
                         <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200/80">
-                          <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
+                          <div className="h-full w-2/5 bg-[var(--brand-primary)] rounded-full animate-pulse" />
                         </div>
                       )}
                     </div>
@@ -598,6 +689,11 @@ export function GitHubLauncherView({
           )}
         </div>
       </div>
+      {branding.showPoweredBy ? (
+        <div className="mt-4">
+          <PoweredByPlayground />
+        </div>
+      ) : null}
     </div>
   );
 }

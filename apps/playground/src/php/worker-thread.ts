@@ -4751,8 +4751,8 @@ async function exportZip(options?: { includeVendor?: boolean; includeSensitive?:
       if (dir === "/workspace" && name === "vendor" && !php.isDir("/workspace/vendor")) continue;
       if (dir === "/workspace" && name === "node_modules") continue;
 
-      // Always exclude runtime caches, OS metadata, and temporary files
-      if (dir === "/workspace" && (name === ".composer" || name === ".cache" || name === ".npm" || name === ".git" || name === ".playground" || name.startsWith(".playground_"))) continue;
+      // Always exclude runtime caches, OS metadata, and temporary internal markers (preserving .playground/)
+      if (dir === "/workspace" && (name === ".composer" || name === ".cache" || name === ".npm" || name === ".git" || name.startsWith(".playground_"))) continue;
       if (dir === "/workspace/public" && (name === "__tools__" || name === "hot")) continue;
       if (name === ".DS_Store" || name === "Thumbs.db" || name === "__MACOSX") continue;
       if (dir === "/workspace/database" && (name.endsWith("-wal") || name.endsWith("-shm"))) continue;

@@ -89,6 +89,15 @@ export interface PreviewConfig {
   view?: SupportedPreviewView;
 }
 
+export interface BrandingConfig {
+  title?: string;
+  logo?: string;
+  logoDark?: string;
+  favicon?: string;
+  primaryColor?: string;
+  website?: string;
+}
+
 export interface RuntimeConfig {
   php?: SupportedPhpVersion;
   extensions?: string[];
@@ -98,6 +107,7 @@ export interface PlaygroundConfigV1 {
   version: 1;
   name?: string;
   description?: string;
+  branding?: BrandingConfig;
   runtime?: RuntimeConfig;
   environment?: Record<string, string>;
   setup?: {
@@ -123,11 +133,216 @@ export interface ValidationResult {
   errors: string[];
 }
 
+export const ALLOWED_BRANDING_ASSET_EXTENSIONS = [
+  ".svg",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".ico",
+] as const;
+
+export const CONFIG_SEARCH_ORDER = [
+  { file: ".playground/config.json", configDir: ".playground" },
+  { file: "playground.json", configDir: "" },
+] as const;
+
+export const LEGACY_CONFIG_FILE = ".laravel-playground.json";
+
+export interface ValidatePlaygroundConfigOptions {
+  /** Directory of the config file relative to repo root (e.g. ".playground" or ""). */
+  configDir?: string;
+}
+
+/**
+ * Validates and resolves a branding asset path relative to configDir,
+ * ensuring it strictly stays inside the repository's `.playground/` directory
+ * without directory traversal or external URL schemes.
+ */
+export function validateBrandingAssetPath(
+  rawPath: string,
+  configDir = ""
+): { valid: boolean; resolvedPath?: string; error?: string } {
+  if (typeof rawPath !== "string") {
+    return { valid: false, error: "Asset path must be a non-empty string." };
+  }
+
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return { valid: false, error: "Asset path cannot be empty." };
+  }
+  if (trimmed.length > 260) {
+    return { valid: false, error: "Asset path cannot exceed 260 characters." };
+  }
+  if (trimmed.includes("\0") || trimmed.includes("\\")) {
+    return { valid: false, error: `Asset path "${trimmed}" contains invalid characters.` };
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) {
+    return {
+      valid: false,
+      error: `External URLs or schemes are not allowed in branding assets ("${trimmed}").`,
+    };
+  }
+  if (trimmed.startsWith("/")) {
+    return {
+      valid: false,
+      error: `Absolute asset paths are not allowed ("${trimmed}"). Use a path relative to ".playground/".`,
+    };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return { valid: false, error: `Query strings and fragments are not allowed in asset path "${trimmed}".` };
+  }
+
+  const baseSegments = configDir
+    .replace(/\\/g, "/")
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .filter(Boolean);
+  const relSegments = trimmed.split("/");
+
+  for (let i = 0; i < relSegments.length; i++) {
+    const seg = relSegments[i];
+    if (!seg || seg === "." || seg === "..") {
+      if (seg === "..") {
+        return { valid: false, error: `Directory traversal is not allowed in asset path "${trimmed}".` };
+      }
+      // Allow single leading "./" (index === 0), reject empty or inner dot segments
+      if (seg === "" || i !== 0) {
+        return { valid: false, error: `Invalid path segment in branding asset "${trimmed}".` };
+      }
+    }
+  }
+
+  const cleanRelSegments = relSegments.filter((seg) => seg !== ".");
+  if (cleanRelSegments.length === 0) {
+    return { valid: false, error: "Asset path must point to a file inside .playground/." };
+  }
+
+  const resolvedPath = [...baseSegments, ...cleanRelSegments].join("/");
+  if (!resolvedPath.startsWith(".playground/")) {
+    return {
+      valid: false,
+      error: `Branding asset path "${trimmed}" must resolve inside the ".playground/" directory (resolved "${resolvedPath}").`,
+    };
+  }
+
+  const lower = resolvedPath.toLowerCase();
+  const hasAllowedExt = ALLOWED_BRANDING_ASSET_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  if (!hasAllowedExt) {
+    return {
+      valid: false,
+      error: `Unsupported asset file type for "${trimmed}". Allowed extensions: ${ALLOWED_BRANDING_ASSET_EXTENSIONS.join(", ")}.`,
+    };
+  }
+
+  return { valid: true, resolvedPath };
+}
+
+/**
+ * Normalizes a 3-digit or 6-digit hex color string to lowercase `#rrggbb`.
+ * Returns null if the color is invalid.
+ */
+export function normalizeHexColor(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+  if (!match) return null;
+  const digits = match[1];
+  if (digits.length === 3) {
+    return (
+      "#" +
+      digits
+        .split("")
+        .map((ch) => ch + ch)
+        .join("")
+        .toLowerCase()
+    );
+  }
+  return `#${digits.toLowerCase()}`;
+}
+
+function linearizeChannel(channel255: number): number {
+  const srgb = channel255 / 255;
+  return srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * Computes relative luminance per WCAG 2.1 for a normalized `#rrggbb` color.
+ */
+export function getRelativeLuminance(hex: string): number {
+  const clean = normalizeHexColor(hex);
+  if (!clean) return 0;
+  const r = parseInt(clean.slice(1, 3), 16);
+  const g = parseInt(clean.slice(3, 5), 16);
+  const b = parseInt(clean.slice(5, 7), 16);
+  return (
+    0.2126 * linearizeChannel(r) +
+    0.7152 * linearizeChannel(g) +
+    0.0722 * linearizeChannel(b)
+  );
+}
+
+/**
+ * Computes WCAG 2.1 contrast ratio between two hex colors (1 to 21).
+ */
+export function getContrastRatio(hexA: string, hexB: string): number {
+  const lumA = getRelativeLuminance(hexA);
+  const lumB = getRelativeLuminance(hexB);
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Minimum contrast against white light surfaces (#FFFFFF) so accent links, spinners,
+ * focus outlines, and borders remain accessible and legible.
+ */
+export const MIN_PRIMARY_WHITE_CONTRAST = 3.0;
+
+/**
+ * Validates and normalizes a branding website URL, permitting strictly http/https.
+ */
+export function validateWebsiteUrl(
+  rawUrl: unknown
+): { valid: boolean; normalizedUrl?: string; error?: string } {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { valid: false, error: 'Field "branding.website" must be a non-empty string.' };
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length > 500) {
+    return { valid: false, error: 'Field "branding.website" cannot exceed 500 characters.' };
+  }
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      return {
+        valid: false,
+        error: `Website URL "${trimmed}" must use http or https protocol.`,
+      };
+    }
+    if (url.username || url.password) {
+      return {
+        valid: false,
+        error: 'Field "branding.website" cannot contain embedded credentials.',
+      };
+    }
+    if (!url.hostname) {
+      return { valid: false, error: `Invalid website URL "${trimmed}".` };
+    }
+    return { valid: true, normalizedUrl: url.toString() };
+  } catch {
+    return { valid: false, error: `Invalid website URL "${trimmed}".` };
+  }
+}
+
 /**
  * Validates untrusted parsed JSON input against the Playground Configuration V1 schema.
  * Rejects unsupported versions, unknown operations, dangerous scripts, and malformed inputs.
  */
-export function validatePlaygroundConfig(raw: unknown): ValidationResult {
+export function validatePlaygroundConfig(
+  raw: unknown,
+  options?: ValidatePlaygroundConfigOptions
+): ValidationResult {
   const errors: string[] = [];
 
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -401,6 +616,65 @@ export function validatePlaygroundConfig(raw: unknown): ValidationResult {
     }
   }
 
+  // 8. Branding validation
+  let validatedBranding: BrandingConfig | undefined = undefined;
+  if ("branding" in obj && obj.branding !== undefined) {
+    if (!obj.branding || typeof obj.branding !== "object" || Array.isArray(obj.branding)) {
+      errors.push('Field "branding" must be an object.');
+    } else {
+      const b = obj.branding as Record<string, unknown>;
+      const configDir = options?.configDir ?? "";
+      validatedBranding = {};
+
+      if ("title" in b && b.title !== undefined) {
+        if (typeof b.title !== "string" || !b.title.trim()) {
+          errors.push('Field "branding.title" must be a non-empty string.');
+        } else if (b.title.trim().length > 100) {
+          errors.push('Field "branding.title" cannot exceed 100 characters.');
+        } else {
+          validatedBranding.title = b.title.trim();
+        }
+      }
+
+      for (const assetField of ["logo", "logoDark", "favicon"] as const) {
+        if (assetField in b && b[assetField] !== undefined) {
+          const check = validateBrandingAssetPath(b[assetField] as string, configDir);
+          if (!check.valid || !check.resolvedPath) {
+            errors.push(
+              `Invalid "branding.${assetField}": ${check.error || "Invalid asset path."}`
+            );
+          } else {
+            validatedBranding[assetField] = check.resolvedPath;
+          }
+        }
+      }
+
+      if ("primaryColor" in b && b.primaryColor !== undefined) {
+        const normalized = normalizeHexColor(b.primaryColor);
+        if (!normalized) {
+          errors.push(
+            `Invalid "branding.primaryColor" ("${String(b.primaryColor)}"). Must be a valid hex color such as "#157573".`
+          );
+        } else if (getContrastRatio(normalized, "#ffffff") < MIN_PRIMARY_WHITE_CONTRAST) {
+          errors.push(
+            `Primary color "${normalized}" has insufficient contrast against light surfaces (minimum ${MIN_PRIMARY_WHITE_CONTRAST}:1 required).`
+          );
+        } else {
+          validatedBranding.primaryColor = normalized;
+        }
+      }
+
+      if ("website" in b && b.website !== undefined) {
+        const websiteCheck = validateWebsiteUrl(b.website);
+        if (!websiteCheck.valid || !websiteCheck.normalizedUrl) {
+          errors.push(websiteCheck.error || 'Invalid "branding.website" URL.');
+        } else {
+          validatedBranding.website = websiteCheck.normalizedUrl;
+        }
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return {
       valid: false,
@@ -412,6 +686,7 @@ export function validatePlaygroundConfig(raw: unknown): ValidationResult {
     version: 1,
     name: obj.name ? String(obj.name).trim() : undefined,
     description: obj.description ? String(obj.description).trim() : undefined,
+    branding: validatedBranding,
     runtime: validatedRuntime,
     environment: validatedEnv,
     setup: validatedSteps ? { steps: validatedSteps } : undefined,
@@ -426,63 +701,109 @@ export function validatePlaygroundConfig(raw: unknown): ValidationResult {
   };
 }
 
+export interface PlaygroundConfigDiscoveryResult {
+  config: PlaygroundConfigV1 | null;
+  sourceFile: string | null;
+  configDir?: string;
+  error?: string;
+  isLegacy?: boolean;
+}
+
 /**
- * Discovers and validates `playground.json` from an extracted repository ZIP buffer.
- * Also supports graceful backwards-compatible conversion of legacy `.laravel-playground.json`.
+ * Shared parser + validator for a discovered configuration file text.
+ */
+export function parseAndValidatePlaygroundConfigText(
+  rawText: string,
+  sourceFile: string,
+  configDir = ""
+): PlaygroundConfigDiscoveryResult {
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch (jsonErr: any) {
+    return {
+      config: null,
+      sourceFile,
+      configDir,
+      error: `Malformed JSON in "${sourceFile}": ${jsonErr?.message || jsonErr}`,
+    };
+  }
+
+  const validation = validatePlaygroundConfig(parsedJson, { configDir });
+  if (!validation.valid || !validation.config) {
+    return {
+      config: null,
+      sourceFile,
+      configDir,
+      error: `Invalid "${sourceFile}":\n- ${validation.errors.join("\n- ")}`,
+    };
+  }
+
+  return {
+    config: validation.config,
+    sourceFile,
+    configDir,
+  };
+}
+
+function getZipTopDirPrefix(keys: string[]): string | null {
+  const firstSegments = new Set<string>();
+  for (const key of keys) {
+    const norm = key.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!norm || norm.startsWith("__MACOSX/")) continue;
+    const slashIdx = norm.indexOf("/");
+    if (slashIdx === -1) return null;
+    firstSegments.add(norm.slice(0, slashIdx));
+    if (firstSegments.size > 1) return null;
+  }
+  if (firstSegments.size === 1) {
+    return Array.from(firstSegments)[0];
+  }
+  return null;
+}
+
+function findZipConfigKey(keys: string[], relativePath: string, topPrefix: string | null): string | undefined {
+  const exact = keys.find((k) => k.replace(/\\/g, "/").replace(/^\/+/, "") === relativePath);
+  if (exact) return exact;
+  if (topPrefix) {
+    const prefixed = `${topPrefix}/${relativePath}`;
+    return keys.find((k) => k.replace(/\\/g, "/").replace(/^\/+/, "") === prefixed);
+  }
+  return keys.find((k) => {
+    const norm = k.replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = norm.split("/");
+    const relParts = relativePath.split("/");
+    return parts.length === relParts.length + 1 && norm.endsWith(`/${relativePath}`);
+  });
+}
+
+/**
+ * Discovers and validates Playground configuration from a repository ZIP buffer.
+ * Precedence (strict, no merging, no silent fallback on invalid preferred config):
+ * 1. `.playground/config.json`
+ * 2. `playground.json`
+ * 3. Legacy `.laravel-playground.json`
  */
 export function discoverPlaygroundConfigFromZip(
   zipBuffer: ArrayBuffer | Uint8Array
-): {
-  config: PlaygroundConfigV1 | null;
-  sourceFile: string | null;
-  error?: string;
-  isLegacy?: boolean;
-} {
+): PlaygroundConfigDiscoveryResult {
   try {
     const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
     const unzipped = unzipSync(bytes);
     const keys = Object.keys(unzipped);
+    const topPrefix = getZipTopDirPrefix(keys);
 
-    // 1. Look for standard playground.json at root or top-level project directory
-    const configKey = keys.find((k) => {
-      const norm = k.replace(/\\/g, "/");
-      return norm === "playground.json" || norm.endsWith("/playground.json");
-    });
-
-    if (configKey) {
-      const rawText = new TextDecoder("utf-8").decode(unzipped[configKey]);
-      let parsedJson: any;
-      try {
-        parsedJson = JSON.parse(rawText);
-      } catch (jsonErr: any) {
-        return {
-          config: null,
-          sourceFile: "playground.json",
-          error: `Malformed JSON in "playground.json": ${jsonErr?.message || jsonErr}`,
-        };
+    // 1. Check ordered configuration files (.playground/config.json -> playground.json)
+    for (const candidate of CONFIG_SEARCH_ORDER) {
+      const matchedKey = findZipConfigKey(keys, candidate.file, topPrefix);
+      if (matchedKey) {
+        const rawText = new TextDecoder("utf-8").decode(unzipped[matchedKey]);
+        return parseAndValidatePlaygroundConfigText(rawText, candidate.file, candidate.configDir);
       }
-
-      const validation = validatePlaygroundConfig(parsedJson);
-      if (!validation.valid || !validation.config) {
-        return {
-          config: null,
-          sourceFile: "playground.json",
-          error: `Invalid "playground.json":\n- ${validation.errors.join("\n- ")}`,
-        };
-      }
-
-      return {
-        config: validation.config,
-        sourceFile: "playground.json",
-      };
     }
 
-    // 2. Fallback: check legacy .laravel-playground.json
-    const legacyKey = keys.find((k) => {
-      const norm = k.replace(/\\/g, "/");
-      return norm === ".laravel-playground.json" || norm.endsWith("/.laravel-playground.json");
-    });
-
+    // 2. Fallback: legacy .laravel-playground.json
+    const legacyKey = findZipConfigKey(keys, LEGACY_CONFIG_FILE, topPrefix);
     if (legacyKey) {
       const rawText = new TextDecoder("utf-8").decode(unzipped[legacyKey]);
       try {
@@ -490,14 +811,16 @@ export function discoverPlaygroundConfigFromZip(
         const converted = convertLegacyPlaygroundConfig(legacyParsed);
         return {
           config: converted,
-          sourceFile: ".laravel-playground.json",
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
           isLegacy: true,
         };
       } catch (legacyErr: any) {
         return {
           config: null,
-          sourceFile: ".laravel-playground.json",
-          error: `Malformed legacy configuration in ".laravel-playground.json": ${legacyErr?.message || legacyErr}`,
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
+          error: `Malformed legacy configuration in "${LEGACY_CONFIG_FILE}": ${legacyErr?.message || legacyErr}`,
         };
       }
     }
@@ -510,66 +833,52 @@ export function discoverPlaygroundConfigFromZip(
     return {
       config: null,
       sourceFile: null,
-      error: `Failed to inspect repository archive for playground.json: ${err?.message || err}`,
+      error: `Failed to inspect repository archive for Playground configuration: ${err?.message || err}`,
     };
   }
 }
 
 /**
- * Discovers and validates `playground.json` from the active /workspace filesystem.
+ * Discovers and validates Playground configuration from the active /workspace filesystem.
+ * Precedence: `.playground/config.json` -> `playground.json` -> `.laravel-playground.json`.
  */
 export async function discoverPlaygroundConfigFromWorkspace(
   api: PlaygroundApi
-): Promise<{
-  config: PlaygroundConfigV1 | null;
-  sourceFile: string | null;
-  error?: string;
-  isLegacy?: boolean;
-}> {
+): Promise<PlaygroundConfigDiscoveryResult> {
   try {
-    const rawText = await api.readText("/workspace/playground.json").catch(() => null);
-    if (rawText !== null && rawText.trim()) {
-      let parsed: any;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch (err: any) {
-        return {
-          config: null,
-          sourceFile: "playground.json",
-          error: `Malformed JSON in "/workspace/playground.json": ${err?.message || err}`,
-        };
+    for (const candidate of CONFIG_SEARCH_ORDER) {
+      const absPath = `/workspace/${candidate.file}`;
+      const rawText = await api.readText(absPath).catch(() => null);
+      if (rawText !== null) {
+        if (!rawText.trim()) {
+          return {
+            config: null,
+            sourceFile: candidate.file,
+            configDir: candidate.configDir,
+            error: `Empty JSON in "${candidate.file}".`,
+          };
+        }
+        return parseAndValidatePlaygroundConfigText(rawText, candidate.file, candidate.configDir);
       }
-
-      const validation = validatePlaygroundConfig(parsed);
-      if (!validation.valid || !validation.config) {
-        return {
-          config: null,
-          sourceFile: "playground.json",
-          error: `Invalid "/workspace/playground.json":\n- ${validation.errors.join("\n- ")}`,
-        };
-      }
-
-      return {
-        config: validation.config,
-        sourceFile: "playground.json",
-      };
     }
 
     // Legacy fallback in workspace
-    const legacyText = await api.readText("/workspace/.laravel-playground.json").catch(() => null);
+    const legacyText = await api.readText(`/workspace/${LEGACY_CONFIG_FILE}`).catch(() => null);
     if (legacyText !== null && legacyText.trim()) {
       try {
         const legacyParsed = JSON.parse(legacyText);
         return {
           config: convertLegacyPlaygroundConfig(legacyParsed),
-          sourceFile: ".laravel-playground.json",
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
           isLegacy: true,
         };
       } catch (err: any) {
         return {
           config: null,
-          sourceFile: ".laravel-playground.json",
-          error: `Malformed JSON in "/workspace/.laravel-playground.json": ${err?.message || err}`,
+          sourceFile: LEGACY_CONFIG_FILE,
+          configDir: "",
+          error: `Malformed JSON in "/workspace/${LEGACY_CONFIG_FILE}": ${err?.message || err}`,
         };
       }
     }

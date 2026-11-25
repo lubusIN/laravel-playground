@@ -121,7 +121,7 @@ describe("FloatingSiteSettingsCard (Config Modal)", () => {
     );
 
     expect(html).toContain("Apply to this Playground");
-    expect(html).toContain("bg-[#ff2d20]");
+    expect(html).toContain("bg-[var(--brand-primary)]");
     expect(html).not.toContain("Save Changes");
     expect(html).not.toContain("Apply &amp; Reload");
     expect(html).not.toContain("Composer Packages ↗");

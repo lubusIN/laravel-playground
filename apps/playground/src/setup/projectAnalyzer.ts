@@ -621,7 +621,7 @@ export async function analyzeZipArchive(
   // 0. Discover repository configuration
   const configDiscovery = discoverPlaygroundConfigFromZip(bytes);
   const playgroundConfig = configDiscovery.config;
-  const playgroundConfigSource = configDiscovery.source;
+  const playgroundConfigSource = configDiscovery.sourceFile;
   const playgroundConfigError = configDiscovery.error;
 
   const prefix = isProbablyTopDirArchive(rawKeys);
@@ -790,7 +790,7 @@ export async function analyzeZipArchive(
 
   // 6. Fingerprints
   const sortedMigrations = [...migrationFiles].sort().join(",");
-  const playgroundConfigHash = computePlaygroundConfigHash(playgroundConfig);
+  const playgroundConfigHash = playgroundConfig ? computePlaygroundConfigHash(playgroundConfig) : undefined;
   const fingerprint: ProjectFingerprint = {
     composerJsonHash: computeContentHash(files.get("composer.json")),
     composerLockHash: computeContentHash(files.get("composer.lock")),
@@ -906,7 +906,7 @@ export async function analyzeWorkspace(
   // 0. Discover repository configuration from /workspace
   const configDiscovery = await discoverPlaygroundConfigFromWorkspace(api);
   const playgroundConfig = configDiscovery.config;
-  const playgroundConfigSource = configDiscovery.source;
+  const playgroundConfigSource = configDiscovery.sourceFile;
   const playgroundConfigError = configDiscovery.error;
 
   const allFiles = await api.allFiles().catch(() => []);
@@ -1054,7 +1054,7 @@ export async function analyzeWorkspace(
   const needsBuild = hasPackageJson && (hasBuildScript || hasViteConfig) && !hasValidBuildManifest;
 
   const sortedMigrations = [...migrationFiles].sort().join(",");
-  const playgroundConfigHash = computePlaygroundConfigHash(playgroundConfig);
+  const playgroundConfigHash = playgroundConfig ? computePlaygroundConfigHash(playgroundConfig) : undefined;
   const fingerprint: ProjectFingerprint = {
     composerJsonHash: computeContentHash(composerJsonText),
     composerLockHash: computeContentHash(composerLockText),

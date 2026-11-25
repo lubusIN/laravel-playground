@@ -212,8 +212,8 @@ describe("WorkspaceInitScreen component & helpers", () => {
       expect(content).toContain("View setup details");
       expect(content).toContain("Back to Welcome Screen");
 
-      // Verify red accent
-      expect(content).toContain("#EF3028");
+      // Verify brand accent token
+      expect(content).toContain("var(--brand-primary)");
 
       // Verify monospace for logs
       expect(content).toContain("font-mono");

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { PlaygroundBrand } from "./Brand";
+import { PlaygroundBrand, ProductLogo, PoweredByPlayground } from "./Brand";
+import { useBranding } from "../branding/BrandingContext";
 
 export interface LogEntryItem {
   ts: string;
@@ -325,15 +326,29 @@ export function WorkspaceInitScreen({
     [customStages, actionType, phase, error]
   );
 
+  const { branding } = useBranding();
   const failedStage = stages.find((s) => s.status === "failed");
 
   return (
     <div className="min-h-screen w-full bg-[#FAFAFA] text-[#171717] flex flex-col justify-center items-center py-12 px-6 select-none font-sans">
       <div className="w-full max-w-[460px] flex flex-col items-start text-left">
-        {/* Playground for Laravel branding: left-aligned */}
-        <PlaygroundBrand
-          className="w-fit mb-6"
-        />
+        {/* Branding: Dedicated Product Logo or Default Playground for Laravel */}
+        {branding.isCustomShellBranded ? (
+          <ProductLogo
+            appName={branding.appName}
+            logoUrl={branding.assets.logo}
+            logoDarkUrl={branding.assets.logoDark}
+            primaryColor={branding.primaryColor}
+            primaryForeground={branding.primaryForeground}
+            website={branding.website}
+            size="default"
+            className="mb-6"
+          />
+        ) : (
+          <PlaygroundBrand
+            className="w-fit mb-6"
+          />
+        )}
 
         {/* Heading: left-aligned, 24-26px, weight 600 */}
         <h1 className="text-[25px] font-semibold tracking-tight text-[#171717] leading-tight">
@@ -363,7 +378,7 @@ export function WorkspaceInitScreen({
               <button
                 type="button"
                 onClick={onRetry}
-                className="rounded-lg bg-[#EF3028] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-[#DC2626] transition cursor-pointer"
+                className="rounded-lg bg-[var(--brand-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--brand-primary-foreground)] shadow-xs hover:opacity-90 transition cursor-pointer"
               >
                 Retry
               </button>
@@ -395,11 +410,11 @@ export function WorkspaceInitScreen({
             <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E5E5]">
               {progressState.pct !== null ? (
                 <div
-                  className="h-full bg-[#EF3028] transition-all duration-200 rounded-full"
+                  className="h-full bg-[var(--brand-primary)] transition-all duration-200 rounded-full"
                   style={{ width: `${progressState.pct}%` }}
                 />
               ) : (
-                <div className="h-full w-2/5 bg-[#EF3028] rounded-full animate-pulse" />
+                <div className="h-full w-2/5 bg-[var(--brand-primary)] rounded-full animate-pulse" />
               )}
             </div>
 
@@ -432,7 +447,7 @@ export function WorkspaceInitScreen({
                 )}
                 {stage.status === "running" && (
                   <svg
-                    className="h-3.5 w-3.5 animate-spin text-[#EF3028]"
+                    className="h-3.5 w-3.5 animate-spin text-[var(--brand-primary)]"
                     viewBox="0 0 24 24"
                     fill="none"
                   >
@@ -525,6 +540,11 @@ export function WorkspaceInitScreen({
             </div>
           ) : null}
         </div>
+        {branding.showPoweredBy ? (
+          <div className="w-full flex justify-center mt-6">
+            <PoweredByPlayground />
+          </div>
+        ) : null}
       </div>
     </div>
   );

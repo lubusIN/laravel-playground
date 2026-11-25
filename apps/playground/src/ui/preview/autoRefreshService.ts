@@ -86,7 +86,7 @@ export function classifyFileChange(rawPath: string): FileChangeCategory {
     path.startsWith("storage/framework/views/") ||
     path.startsWith("storage/framework/testing/") ||
     path.startsWith("bootstrap/cache/") ||
-    path.startsWith(".playground") ||
+    path.startsWith(".playground_") ||
     path.startsWith(".idea/") ||
     path.startsWith(".vscode/") ||
     path.endsWith(".swp") ||
