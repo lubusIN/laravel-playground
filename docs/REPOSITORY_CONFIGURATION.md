@@ -68,7 +68,7 @@ Top-level `name` and `description` remain the single source of truth for project
   - Shows the repository name and optional project logo in project-specific UI areas (project switcher, launcher project header, settings/about info).
   - Preserves Playground identity, browser tab title, favicon, and primary Playground accent color. Imported repositories cannot rebrand the entire Playground interface.
 - **Dedicated Mode (`VITE_PLAYGROUND_MODE=dedicated`)**:
-  - Only the explicitly configured `VITE_PLAYGROUND_REPOSITORY` can apply full deployment branding (`logo`, `title`, `favicon`, CSS design-token `primaryColor`, `website`), while retaining a subtle **Playground for Laravel** attribution.
+  - Only the explicitly configured `VITE_PLAYGROUND_REPOSITORY` can apply full deployment branding (`logo`, `title`, `favicon`, CSS design-token `primaryColor`, `website`), while retaining a subtle **Powered by Playground for Laravel** attribution.
   - Repository configuration never overrides deployment mode, feature restrictions, or composer/GitHub proxy security policies.
   - During initialization, repository resolution, configuration lookup, and branding resolution occur commit-pinned **before** initializing the PHP-WASM and Node runtimes, displaying a neutral loading placeholder until cached or resolved branding is ready.
 

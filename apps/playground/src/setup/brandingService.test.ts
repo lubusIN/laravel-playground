@@ -366,7 +366,7 @@ describe("Playground Project Directory & Custom Branding", () => {
 
       expect(html).toContain('data-branding-state="resolving"');
       expect(html).not.toContain(">Playground</span>");
-      expect(html).toContain("Playground for Laravel");
+      expect(html).toContain("Powered by Playground for Laravel");
     });
 
     it("renders dedicated product branding via isolated <img> tags without injecting raw SVG DOM", () => {
@@ -406,7 +406,7 @@ describe("Playground Project Directory & Custom Branding", () => {
       expect(launcherHtml).not.toContain("<circle");
       expect(launcherHtml).toContain("Try Gymie");
       expect(launcherHtml).toContain('href="https://gymie.in/"');
-      expect(launcherHtml).toContain("Playground for Laravel");
+      expect(launcherHtml).toContain("Powered by Playground for Laravel");
 
       const headerHtml = renderToStaticMarkup(
         React.createElement(BrandingProvider, {
@@ -455,7 +455,7 @@ describe("Playground Project Directory & Custom Branding", () => {
       );
       expect(headerHtml).toContain('data-testid="dedicated-project-title"');
       expect(headerHtml).toContain("Try Gymie");
-      expect(headerHtml).toContain("Playground for Laravel");
+      expect(headerHtml).toContain("Powered by Playground for Laravel");
 
       const settingsHtml = renderToStaticMarkup(
         React.createElement(BrandingProvider, {
@@ -476,7 +476,7 @@ describe("Playground Project Directory & Custom Branding", () => {
       );
       expect(settingsHtml).toContain("_playground/config.json");
       expect(settingsHtml).toContain("Open-source fitness management");
-      expect(settingsHtml).toContain("Playground for Laravel");
+      expect(settingsHtml).toContain("Powered by Playground for Laravel");
 
       const errHtml = renderToStaticMarkup(
         React.createElement(BrandingProvider, {
@@ -484,7 +484,7 @@ describe("Playground Project Directory & Custom Branding", () => {
           children: React.createElement(PreviewErrorCard, { errorText: "Example Error" }),
         })
       );
-      expect(errHtml).toContain("Playground for Laravel");
+      expect(errHtml).toContain("Powered by Playground for Laravel");
     });
 
     it("displays project logo in standard mode ProjectDropdown without hiding Playground identity", () => {

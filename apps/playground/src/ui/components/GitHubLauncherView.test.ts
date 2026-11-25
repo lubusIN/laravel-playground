@@ -426,7 +426,7 @@ describe("GitHubLauncherView Refinements", () => {
       expect(html).toContain('aria-expanded="false"');
 
       // Subtle attribution outside card
-      expect(html).toContain("Playground for Laravel");
+      expect(html).toContain("Powered by Playground for Laravel");
     });
 
     it("renders approachable returning-visitor restoration card in dedicated mode", () => {
@@ -467,7 +467,7 @@ describe("GitHubLauncherView Refinements", () => {
       expect(html).not.toContain("Restoring saved project...");
       expect(html).not.toContain("Snapshot");
       expect(html).not.toContain("1 log");
-      expect(html).toContain("Playground for Laravel");
+      expect(html).toContain("Powered by Playground for Laravel");
     });
 
     it("maps dedicated stage labels and non-technical sub-status messages cleanly", () => {
