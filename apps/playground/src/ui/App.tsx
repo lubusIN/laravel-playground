@@ -60,6 +60,7 @@ import {
 } from "./projects/projectService";
 import {
   parseGitHubLauncherUrl,
+  resolveEffectiveLauncherParams,
   resolveGitHubRepoAndCommit,
   downloadGitHubArchive,
   parseLaravelPlaygroundConfig,
@@ -68,6 +69,12 @@ import {
   type GitHubLauncherParams,
   type GitHubRepoResolution,
 } from "../setup/githubLauncherService";
+import {
+  assertRepositoryAllowedInDeployment,
+  getDeploymentConfigValidation,
+  getDeploymentFeatures,
+  isDedicatedDeployment,
+} from "../setup/deploymentConfig";
 import {
   GitHubLauncherView,
   type GitHubLauncherStage,
@@ -173,21 +180,30 @@ import { nodeRuntime, ProjectSyncService } from "../node";
 initMonacoEnvironment();
 
 export function App() {
+  const deploymentValidation = useMemo(() => getDeploymentConfigValidation(), []);
+  const deploymentConfig = deploymentValidation.config;
+  const isDedicatedMode = isDedicatedDeployment(deploymentConfig);
+  const features = useMemo(() => getDeploymentFeatures(deploymentConfig), [deploymentConfig]);
+
   // Lightweight synchronous check on initial render
   const initialRecords = useMemo(() => loadProjectRecords(), []);
   const initialActiveId = useMemo(() => getActiveProjectId(), []);
   const initialLauncherParams = useMemo(() => {
-    return typeof window !== "undefined" ? parseGitHubLauncherUrl(window.location.search) : null;
-  }, []);
+    if (!deploymentValidation.valid) return null;
+    if (typeof window === "undefined") {
+      return isDedicatedMode ? resolveEffectiveLauncherParams("", deploymentConfig) : null;
+    }
+    return resolveEffectiveLauncherParams(window.location.search, deploymentConfig);
+  }, [deploymentValidation.valid, isDedicatedMode, deploymentConfig]);
   const initialTargetProject = useMemo(() => {
-    if (initialLauncherParams) return null;
+    if (isDedicatedMode || initialLauncherParams) return null;
     return (
       (initialActiveId ? initialRecords.find((p) => p.id === initialActiveId) : null) ||
       (initialRecords.length > 0
         ? [...initialRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0]
         : null)
     );
-  }, [initialRecords, initialActiveId, initialLauncherParams]);
+  }, [initialRecords, initialActiveId, initialLauncherParams, isDedicatedMode]);
   const initialWsState = useMemo(() => {
     return initialTargetProject ? getProjectWorkspaceState(initialTargetProject.id) : null;
   }, [initialTargetProject]);
@@ -386,8 +402,37 @@ export function App() {
     if (startupAutoRestoreRef.current) return;
     startupAutoRestoreRef.current = true;
 
+    if (!deploymentValidation.valid) {
+      return;
+    }
+
+    if (isDedicatedMode && typeof window !== "undefined") {
+      try {
+        const currentUrl = new URL(window.location.href);
+        const normalizedPath = currentUrl.pathname.replace(/\/+$/, "");
+        if (
+          normalizedPath === "/link-generator" ||
+          currentUrl.searchParams.has("repo") ||
+          currentUrl.searchParams.has("ref") ||
+          currentUrl.searchParams.get("page") === "link-generator"
+        ) {
+          if (normalizedPath === "/link-generator") currentUrl.pathname = "/";
+          currentUrl.searchParams.delete("repo");
+          currentUrl.searchParams.delete("ref");
+          if (currentUrl.searchParams.get("page") === "link-generator") {
+            currentUrl.searchParams.delete("page");
+          }
+          window.history.replaceState({}, "", currentUrl.pathname + currentUrl.search);
+        }
+      } catch {}
+    }
+
     if (initialLauncherParams) {
       launchGitHubProject(initialLauncherParams);
+      return;
+    }
+
+    if (isDedicatedMode) {
       return;
     }
 
@@ -885,6 +930,10 @@ export function App() {
     customName?: string,
     zipFile?: File
   ) {
+    if (isDedicatedMode) {
+      console.warn("[DedicatedMode] Standard project initialization and imports are disabled.");
+      return;
+    }
     if (action === "new") {
       if (isCreatingProjectRef.current) {
         console.warn("Project creation is already in progress.");
@@ -2110,6 +2159,7 @@ export function App() {
   }
 
   async function reset() {
+    if (isDedicatedMode) return;
     if (!api) return;
     const installing = !!status && !status.installedLaravel && status.rootfsZipAvailable;
     const msg = installing
@@ -2270,6 +2320,7 @@ export function App() {
   const importCompletedRef = useRef(false);
 
   async function handlePrepareImport(): Promise<{ projectId: string; snapshotName: string } | null> {
+    if (isDedicatedMode) return null;
     if (!api) return null;
     try {
       // 1. Cancel pending autosave and flush in-flight operations
@@ -2508,7 +2559,19 @@ export function App() {
     }
   }
 
-  async function launchGitHubProject(params: GitHubLauncherParams) {
+  async function launchGitHubProject(rawParams: GitHubLauncherParams) {
+    const params: GitHubLauncherParams =
+      isDedicatedMode && deploymentConfig.repository
+        ? {
+            owner: deploymentConfig.repository.owner,
+            repo: deploymentConfig.repository.repo,
+            ref: deploymentConfig.ref,
+            path: rawParams.path,
+            view: rawParams.view,
+          }
+        : rawParams;
+    assertRepositoryAllowedInDeployment(params.owner, params.repo, deploymentConfig);
+
     setGitHubLauncherParams(params);
     setGitHubLauncherError(null);
     setGitHubLauncherLogs([]);
@@ -2572,9 +2635,21 @@ export function App() {
         ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
         : "/__composer_proxy__";
 
-      const resolution = await resolveGitHubRepoAndCommit(params.owner, params.repo, params.ref, composerProxyBase);
-      setGitHubLauncherResolution(resolution);
-      appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
+      let resolution: GitHubRepoResolution | null = null;
+      let resolutionError: unknown = null;
+      try {
+        resolution = await resolveGitHubRepoAndCommit(
+          params.owner,
+          params.repo,
+          params.ref,
+          composerProxyBase,
+          deploymentConfig
+        );
+        setGitHubLauncherResolution(resolution);
+        appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
+      } catch (resErr) {
+        resolutionError = resErr;
+      }
 
       // 3. RETURNING VISIT CHECK:
       // Check if a compatible saved workspace already exists
@@ -2585,19 +2660,48 @@ export function App() {
           r.gitHubRepo?.owner.toLowerCase() === params.owner.toLowerCase() &&
           r.gitHubRepo?.repo.toLowerCase() === params.repo.toLowerCase()
       );
-      if (olderProject && olderProject.gitHubRepo?.commitSha && olderProject.gitHubRepo.commitSha !== resolution.commitSha) {
+      if (resolution && olderProject && olderProject.gitHubRepo?.commitSha && olderProject.gitHubRepo.commitSha !== resolution.commitSha) {
         appendLauncherLog(
           `Detected repository update: local snapshot is at commit ${olderProject.gitHubRepo.commitSha.slice(0, 7)}, remote is at ${resolution.commitSha.slice(0, 7)}. Preparing update...`
         );
       }
 
-      const savedProject = findMatchingSavedGitHubProject(
-        existingRecords,
-        params.owner,
-        params.repo,
-        resolution.commitSha,
-        resolution.ref
-      );
+      const savedProject = resolution
+        ? findMatchingSavedGitHubProject(
+            existingRecords,
+            params.owner,
+            params.repo,
+            resolution.commitSha,
+            resolution.ref
+          )
+        : findMatchingSavedGitHubProject(
+            existingRecords,
+            params.owner,
+            params.repo,
+            undefined,
+            params.ref
+          );
+
+      if (!resolution) {
+        if (savedProject && savedProject.snapshotName) {
+          const hasValidSnap = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
+          if (hasValidSnap) {
+            appendLauncherLog("GitHub repository check temporarily unavailable; restoring compatible saved workspace...");
+            resolution = {
+              owner: params.owner,
+              repo: params.repo,
+              ref: savedProject.gitHubRepo?.ref || params.ref || "main",
+              commitSha: savedProject.gitHubRepo?.commitSha || savedProject.gitHubRepo?.ref || "cached",
+              defaultBranch: savedProject.gitHubRepo?.ref || "main",
+            };
+            setGitHubLauncherResolution(resolution);
+          } else {
+            throw resolutionError instanceof Error ? resolutionError : new Error(String(resolutionError));
+          }
+        } else {
+          throw resolutionError instanceof Error ? resolutionError : new Error(String(resolutionError));
+        }
+      }
 
       if (savedProject && savedProject.snapshotName) {
         const hasValidSnap = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
@@ -2729,20 +2833,26 @@ export function App() {
           // If auto-login is configured and user hasn't explicitly logged out,
           // ensure auto-login session is primed so returning visits always open authenticated.
           let loginCfg: any = null;
+          let parsedPlaygroundCfg: any = null;
           try {
             const rawConfig = await activeApi.readText("/workspace/playground.json");
             if (rawConfig) {
-              const parsed = JSON.parse(rawConfig);
-              loginCfg = parsed?.login;
+              parsedPlaygroundCfg = JSON.parse(rawConfig);
+              loginCfg = parsedPlaygroundCfg?.login;
             }
           } catch {
             try {
               const legacyRaw = await activeApi.readText("/workspace/.laravel-playground.json");
               if (legacyRaw) {
-                const legacyParsed = JSON.parse(legacyRaw);
-                loginCfg = legacyParsed?.login;
+                parsedPlaygroundCfg = JSON.parse(legacyRaw);
+                loginCfg = parsedPlaygroundCfg?.login;
               }
             } catch {}
+          }
+
+          if (!params.view && parsedPlaygroundCfg?.preview?.view) {
+            const pv = parsedPlaygroundCfg.preview.view;
+            setView(pv === "editor" ? "code" : pv === "split" ? "split" : "preview");
           }
 
           if (loginCfg && loginCfg.enabled !== false && loginCfg.strategy === "session") {
@@ -2781,7 +2891,8 @@ export function App() {
           const mb = (bytes / (1024 * 1024)).toFixed(1);
           setGitHubLauncherStepMsg(`Downloading repository archive... (${mb} MB)`);
           updateStage("download", "running", `${mb} MB`);
-        }
+        },
+        deploymentConfig
       );
       updateStage("download", "completed", `${(zipBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB`);
       appendLauncherLog(`Downloaded ${(zipBuffer.byteLength / 1024).toFixed(1)} KB archive successfully.`);
@@ -2923,7 +3034,7 @@ export function App() {
       const effectivePath = params.path || configuredPath || "/";
       const newRecord: ProjectRecord = {
         id: newProjectId,
-        name: `${params.owner}/${params.repo}`,
+        name: analysis.playgroundConfig?.name?.trim() || `${params.owner}/${params.repo}`,
         snapshotName,
         lastOpenedAt: Date.now(),
         createdAt: Date.now(),
@@ -3029,6 +3140,7 @@ export function App() {
   }
 
   async function importZip(file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) {
+    if (isDedicatedMode) return;
     if (!api) return;
     setImportError(null);
     setImportBusy(true);
@@ -3712,6 +3824,7 @@ export function App() {
   }
 
   function handleOpenDuplicateModal(targetProject?: ProjectRecord) {
+    if (isDedicatedMode) return;
     const currentActiveId = activeProjectId || getActiveProjectId();
     const source = targetProject || projectRecords.find((p) => p.id === currentActiveId) || {
       id: currentActiveId || `proj-${Date.now()}`,
@@ -3726,6 +3839,7 @@ export function App() {
   }
 
   async function handleConfirmDuplicate(newName: string): Promise<{ id: string; name: string }> {
+    if (isDedicatedMode) throw new Error("Project duplication is disabled in dedicated deployment mode.");
     if (!api) throw new Error("Runtime is not initialized.");
 
     const source = duplicateSourceProject || projectRecords.find((p) => p.id === activeProjectId);
@@ -3793,6 +3907,7 @@ export function App() {
   }
 
   async function handleSwitchProject(targetId: string) {
+    if (isDedicatedMode) return;
     if (isSwitchingProjectRef.current) return;
     if (!api) return;
     if (targetId === activeProjectId && appScreen === "workspace") return;
@@ -4125,6 +4240,7 @@ export function App() {
   }
 
   function handleRenameProject(newName: string) {
+    if (isDedicatedMode) return;
     if (!activeProjectId) return;
     try {
       const { updatedRecords, updatedProject } = renameProject(projectRecords, activeProjectId, newName);
@@ -4141,6 +4257,7 @@ export function App() {
   }
 
   function handleOpenDeleteModal(targetProject?: ProjectRecord) {
+    if (isDedicatedMode) return;
     const currentActiveId = activeProjectId || getActiveProjectId();
     const source = targetProject || projectRecords.find((p) => p.id === currentActiveId) || null;
     setProjectToDelete(source);
@@ -4149,6 +4266,7 @@ export function App() {
   }
 
   async function handleDeleteProject(targetId: string): Promise<void> {
+    if (isDedicatedMode) return;
     if (isDeletingProjectRef.current) return;
     if (isSwitchingProjectRef.current) return;
 
@@ -4472,6 +4590,7 @@ export function App() {
   }
 
   async function handleOpenLocalFolder() {
+    if (isDedicatedMode) return;
     if (!isFileSystemAccessSupported()) {
       alert(
         "Local Folder Sync requires the File System Access API, which is supported in Chromium-based browsers (Google Chrome, Microsoft Edge, Brave, Arc, Opera)."
@@ -5469,6 +5588,29 @@ export function App() {
     };
   }, []);
 
+  if (!deploymentValidation.valid) {
+    return (
+      <div
+        data-testid="deployment-config-error"
+        className="min-h-screen bg-white flex flex-col items-center justify-center p-4 text-zinc-900 font-sans"
+      >
+        <div className="w-full max-w-[520px] rounded-xl border border-red-200 bg-white p-6 shadow-xs text-left">
+          <h1 className="text-base font-semibold text-red-900">
+            Invalid Playground Deployment Configuration
+          </h1>
+          <p className="mt-1.5 text-xs text-zinc-600 leading-relaxed">
+            The environment configuration for this Playground deployment failed validation.
+          </p>
+          <ul className="mt-3 space-y-1.5 rounded-lg border border-red-100 bg-red-50/70 p-3 text-xs font-mono text-red-800 list-disc list-inside">
+            {deploymentValidation.errors.map((errMsg, idx) => (
+              <li key={idx}>{errMsg}</li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    );
+  }
+
   if (appScreen === "github-launcher" && gitHubLauncherParams) {
     return (
       <GitHubLauncherView
@@ -5479,6 +5621,7 @@ export function App() {
         commitSha={gitHubLauncherResolution?.commitSha}
         targetPath={gitHubLauncherParams.path || (gitHubLauncherResolution ? "/" : undefined)}
         isReturningVisit={isReturningVisit}
+        dedicatedMode={isDedicatedMode}
         stages={gitHubLauncherStages}
         currentStepMessage={gitHubLauncherStepMsg}
         progressPct={gitHubLauncherProgress}
@@ -5490,6 +5633,10 @@ export function App() {
           }
         }}
         onBackToPlayground={() => {
+          if (isDedicatedMode && gitHubLauncherParams) {
+            launchGitHubProject(gitHubLauncherParams);
+            return;
+          }
           setAppScreen("welcome");
           setGitHubLauncherError(null);
         }}
@@ -5497,7 +5644,7 @@ export function App() {
     );
   }
 
-  if (appScreen === "welcome") {
+  if (appScreen === "welcome" && !isDedicatedMode) {
     return (
       <>
         <WelcomeScreen
@@ -5660,25 +5807,33 @@ export function App() {
       {view !== "preview" ? (
         <Header
           projectName={projectName}
+          features={features}
           filesOpen={filesOpen}
           onToggleSidebar={() => setFilesOpen((open) => !open)}
           onOpenSearch={(mode = "files") => {
             setQuickSearchMode(mode);
             setQuickSearchOpen(true);
           }}
-          recentProjects={recentProjects}
+          recentProjects={features.switchProject ? recentProjects : []}
           isDuplicating={isDuplicatingProject}
-          onSwitchProject={(id) => handleSwitchProject(id).catch(() => {})}
+          onSwitchProject={features.switchProject ? (id) => handleSwitchProject(id).catch(() => {}) : undefined}
           onOpenSnapshots={() => {
+            if (!features.snapshots) return;
             setSnapshotsOpen(true);
             refreshSnapshots().catch(() => {});
           }}
-          onRenameProject={() => setRenameModalOpen(true)}
-          onDuplicateProject={() => handleDuplicateProject().catch(() => {})}
-          onDeleteProject={() => handleOpenDeleteModal()}
-          onOpenWelcome={() => setAppScreen("welcome")}
-          onNewProject={() => setCreateNewProjectModalOpen(true)}
-          onOpenLocalFolder={handleOpenLocalFolder}
+          onRenameProject={() => {
+            if (features.renameProject) setRenameModalOpen(true);
+          }}
+          onDuplicateProject={() => {
+            if (features.duplicateProject) handleDuplicateProject().catch(() => {});
+          }}
+          onDeleteProject={() => {
+            if (features.deleteProject) handleOpenDeleteModal();
+          }}
+          onOpenWelcome={features.createProject ? () => setAppScreen("welcome") : undefined}
+          onNewProject={features.createProject ? () => setCreateNewProjectModalOpen(true) : undefined}
+          onOpenLocalFolder={features.localFolderSync ? handleOpenLocalFolder : undefined}
           isLocalFolder={Boolean(
             localFolderSync.isLinkedForProject(activeProjectId) ||
             projectRecords.find((p) => p.id === activeProjectId)?.projectType === "local-folder"
@@ -5700,13 +5855,17 @@ export function App() {
           onRequestPermission={() => {
             if (api) localFolderSync.requestPermission(api).catch(() => {});
           }}
-          onReset={() => reset().catch(() => {})}
-          onOpenImport={() => {
-            setImportError(null);
-            setImportOpen(true);
-          }}
-          onOpenExport={() => setExportOpen(true)}
-          onOpenSettings={() => setSiteSettingsOpen(true)}
+          onReset={features.createProject ? () => reset().catch(() => {}) : undefined}
+          onOpenImport={
+            features.importProject
+              ? () => {
+                  setImportError(null);
+                  setImportOpen(true);
+                }
+              : undefined
+          }
+          onOpenExport={features.exportProject ? () => setExportOpen(true) : undefined}
+          onOpenSettings={features.configSettings ? () => setSiteSettingsOpen(true) : undefined}
           saveStatus={autoSaveStatus === "saving" ? "saving" : dirty ? "unsaved" : "saved"}
           dirty={dirty}
           onSave={() => {
@@ -5718,6 +5877,7 @@ export function App() {
               : 0
           }
           onOpenChanges={() => {
+            if (!features.changesAndDiff) return;
             setChangesOpen(true);
             refreshChanges().catch(() => {});
           }}
@@ -5730,14 +5890,18 @@ export function App() {
           onToggleAutoRefresh={() => handleToggleAutoRefresh(!autoRefreshEnabled)}
           onToggleAutoBuild={() => handleToggleAutoBuild(!autoBuildEnabled)}
           onOpenKeyboardShortcuts={() => setKeyboardShortcutsOpen(true)}
-          onOpenPackages={() => {
-            setComposerPackagesOpen(true);
-            setActiveFloatingPanel("packages");
-            setComposerPackagesError(null);
-            setComposerPackagesNotice(null);
-            setComposerPreflight(null);
-            refreshComposerPackages().catch(() => {});
-          }}
+          onOpenPackages={
+            features.packages
+              ? () => {
+                  setComposerPackagesOpen(true);
+                  setActiveFloatingPanel("packages");
+                  setComposerPackagesError(null);
+                  setComposerPackagesNotice(null);
+                  setComposerPreflight(null);
+                  refreshComposerPackages().catch(() => {});
+                }
+              : undefined
+          }
           activeComposerOp={activeComposerOp}
           composerDialogOpen={composerPackagesOpen || activeFloatingPanel === "packages"}
           onOpenTerminal={() => {
@@ -6194,13 +6358,17 @@ export function App() {
         />
       ) : null}
 
-      {activeFloatingPanel === "config" || activeFloatingPanel === "site-settings" ? (
+      {features.configSettings && (activeFloatingPanel === "config" || activeFloatingPanel === "site-settings") ? (
         <FloatingSiteSettingsCard
           projectName={projectName}
-          onRenameProject={() => {
-            setActiveFloatingPanel(null);
-            setRenameModalOpen(true);
-          }}
+          onRenameProject={
+            features.renameProject
+              ? () => {
+                  setActiveFloatingPanel(null);
+                  setRenameModalOpen(true);
+                }
+              : undefined
+          }
           currentLaravelVersion={projectRecords.find((p) => p.id === activeProjectId)?.environment?.laravelVersion ?? "12.x"}
           currentPhpVersion={projectRecords.find((p) => p.id === activeProjectId)?.environment?.phpVersion ?? "8.3"}
           onUpgradeFramework={handleUpgradeFramework}
@@ -6220,16 +6388,20 @@ export function App() {
             }
             schedulePreviewReload();
           }}
-          onReset={() => reset().catch(() => {})}
+          onReset={features.createProject ? () => reset().catch(() => {}) : undefined}
           onClearData={() => clearPlaygroundData().catch(() => {})}
-          onOpenComposer={() => {
-            setActiveFloatingPanel(null);
-            setComposerPackagesError(null);
-            setComposerPackagesNotice(null);
-            setComposerPreflight(null);
-            setComposerPackagesOpen(true);
-            refreshComposerPackages().catch(() => {});
-          }}
+          onOpenComposer={
+            features.packages
+              ? () => {
+                  setActiveFloatingPanel(null);
+                  setComposerPackagesError(null);
+                  setComposerPackagesNotice(null);
+                  setComposerPreflight(null);
+                  setComposerPackagesOpen(true);
+                  refreshComposerPackages().catch(() => {});
+                }
+              : undefined
+          }
           onOpenCompanion={() => {
             setActiveFloatingPanel(null);
             setRemoteToolingError(null);
@@ -6256,6 +6428,7 @@ export function App() {
 
       {/* Floating Dock at bottom center */}
       <FloatingDock
+        features={features}
         previewPath={previewPath}
         activeComposerOp={activeComposerOp}
         setPreviewPath={setPreviewPath}
@@ -6279,10 +6452,14 @@ export function App() {
         }}
         view={view}
         onToggleLayout={() => {
+          if (!features.codeEditor && !features.splitView) return;
           setView((curr) => {
             if (curr === "preview") {
               setFilesOpen(true);
-              return lastEditorViewRef.current || "split";
+              return (features.splitView ? lastEditorViewRef.current || "split" : "code");
+            }
+            if (!features.splitView) {
+              return "code";
             }
             // If editor is already opened (split or code), toggle the preview pane:
             // split <-> code. Does NOT kick the user out of the editor back to preview!
@@ -6297,14 +6474,23 @@ export function App() {
           setFilesOpen(false);
         }}
         onSetEditor={() => {
+          if (!features.codeEditor) return;
           // Restores the previous editor workspace layout (split or code) with files open
-          setView(lastEditorViewRef.current || "split");
+          setView(features.splitView ? (lastEditorViewRef.current || "split") : "code");
           setFilesOpen(true);
         }}
         activePanel={activeFloatingPanel}
         setActivePanel={(panelOrUpdater) => {
           setActiveFloatingPanel((prev) => {
             const nextPanel = typeof panelOrUpdater === "function" ? panelOrUpdater(prev) : panelOrUpdater;
+            if (nextPanel === "playgrounds" && !features.snapshots) return prev;
+            if ((nextPanel === "config" || nextPanel === "site-settings") && !features.configSettings) return prev;
+            if (nextPanel === "packages" && !features.packages) return prev;
+            if (nextPanel === "api-tester" && !features.apiTester) return prev;
+            if (nextPanel === "export" && !features.exportProject) return prev;
+            if (nextPanel === "terminal" && !features.terminal) return prev;
+            if (nextPanel === "database" && !features.database) return prev;
+            if (nextPanel === "logs" && !features.logs) return prev;
             if (nextPanel === "packages") {
               setComposerPackagesError(null);
               setComposerPackagesNotice(null);
@@ -6314,11 +6500,16 @@ export function App() {
             return nextPanel;
           });
         }}
-        onNewProject={() => setCreateNewProjectModalOpen(true)}
-        onOpenLocalFolder={handleOpenLocalFolder}
-        onReset={() => reset().catch(() => {})}
-        onDuplicate={() => duplicateCurrent().catch(() => {})}
+        onNewProject={features.createProject ? () => setCreateNewProjectModalOpen(true) : undefined}
+        onOpenLocalFolder={features.localFolderSync ? handleOpenLocalFolder : undefined}
+        onReset={() => {
+          if (features.createProject) reset().catch(() => {});
+        }}
+        onDuplicate={() => {
+          if (features.duplicateProject) duplicateCurrent().catch(() => {});
+        }}
         onOpenImport={() => {
+          if (!features.importProject) return;
           setImportError(null);
           setImportOpen(true);
         }}
@@ -6345,69 +6536,79 @@ export function App() {
         }}
       />
 
-      <SnapshotsModal
-        open={activeFloatingPanel === "playgrounds" || snapshotsOpen}
-        snapshots={snapshots}
-        loading={snapshotsLoading}
-        onClose={() => {
-          setActiveFloatingPanel(null);
-          setSnapshotsOpen(false);
-        }}
-        onRefresh={() => refreshSnapshots().catch(() => {})}
-        onSave={(name) => saveSnapshot(name)}
-        onRestore={(name, backupCurrent) => restoreSnapshot(name, backupCurrent)}
-        onDelete={(name) => deleteSnapshot(name)}
-        onRename={(oldName, newName) => renameSnapshot(oldName, newName)}
-        onDownload={(name) => downloadSnapshot(name)}
-      />
+      {features.snapshots ? (
+        <SnapshotsModal
+          open={activeFloatingPanel === "playgrounds" || snapshotsOpen}
+          snapshots={snapshots}
+          loading={snapshotsLoading}
+          onClose={() => {
+            setActiveFloatingPanel(null);
+            setSnapshotsOpen(false);
+          }}
+          onRefresh={() => refreshSnapshots().catch(() => {})}
+          onSave={(name) => saveSnapshot(name)}
+          onRestore={(name, backupCurrent) => restoreSnapshot(name, backupCurrent)}
+          onDelete={(name) => deleteSnapshot(name)}
+          onRename={(oldName, newName) => renameSnapshot(oldName, newName)}
+          onDownload={(name) => downloadSnapshot(name)}
+        />
+      ) : null}
 
-      <RenameProjectModal
-        open={renameModalOpen}
-        currentName={projectName}
-        onClose={() => setRenameModalOpen(false)}
-        onRename={handleRenameProject}
-      />
+      {features.renameProject ? (
+        <RenameProjectModal
+          open={renameModalOpen}
+          currentName={projectName}
+          onClose={() => setRenameModalOpen(false)}
+          onRename={handleRenameProject}
+        />
+      ) : null}
 
-      <DeleteProjectModal
-        open={deleteModalOpen}
-        projectName={projectToDelete?.name || projectName}
-        isDeleting={isDeletingProject}
-        error={deleteError}
-        onClose={() => {
-          if (!isDeletingProject) {
-            setDeleteModalOpen(false);
-            setDeleteError(null);
-            setProjectToDelete(null);
-          }
-        }}
-        onConfirmDelete={handleConfirmDeleteProject}
-      />
+      {features.deleteProject ? (
+        <DeleteProjectModal
+          open={deleteModalOpen}
+          projectName={projectToDelete?.name || projectName}
+          isDeleting={isDeletingProject}
+          error={deleteError}
+          onClose={() => {
+            if (!isDeletingProject) {
+              setDeleteModalOpen(false);
+              setDeleteError(null);
+              setProjectToDelete(null);
+            }
+          }}
+          onConfirmDelete={handleConfirmDeleteProject}
+        />
+      ) : null}
 
-      <DuplicateProjectModal
-        open={duplicateModalOpen}
-        sourceProjectName={duplicateSourceProject?.name || projectName}
-        existingNames={projectRecords.map((p) => p.name)}
-        isDuplicating={isDuplicatingProject}
-        error={duplicateError}
-        onClose={() => {
-          if (!isDuplicatingProject) {
-            setDuplicateModalOpen(false);
-            setDuplicateError(null);
-          }
-        }}
-        onDuplicate={handleConfirmDuplicate}
-      />
+      {features.duplicateProject ? (
+        <DuplicateProjectModal
+          open={duplicateModalOpen}
+          sourceProjectName={duplicateSourceProject?.name || projectName}
+          existingNames={projectRecords.map((p) => p.name)}
+          isDuplicating={isDuplicatingProject}
+          error={duplicateError}
+          onClose={() => {
+            if (!isDuplicatingProject) {
+              setDuplicateModalOpen(false);
+              setDuplicateError(null);
+            }
+          }}
+          onDuplicate={handleConfirmDuplicate}
+        />
+      ) : null}
 
-      <DuplicateSuccessModal
-        open={Boolean(duplicateSuccessProject)}
-        projectName={duplicateSuccessProject?.name || ""}
-        projectId={duplicateSuccessProject?.id || ""}
-        onClose={() => setDuplicateSuccessProject(null)}
-        onOpenProject={(newProjectId) => {
-          setDuplicateSuccessProject(null);
-          handleSwitchProject(newProjectId);
-        }}
-      />
+      {features.duplicateProject ? (
+        <DuplicateSuccessModal
+          open={Boolean(duplicateSuccessProject)}
+          projectName={duplicateSuccessProject?.name || ""}
+          projectId={duplicateSuccessProject?.id || ""}
+          onClose={() => setDuplicateSuccessProject(null)}
+          onOpenProject={(newProjectId) => {
+            setDuplicateSuccessProject(null);
+            handleSwitchProject(newProjectId);
+          }}
+        />
+      ) : null}
 
       <RemoteToolingModal
         open={remoteToolingOpen}
@@ -6524,7 +6725,7 @@ export function App() {
       />
 
       <SiteSettingsModal
-        open={siteSettingsOpen}
+        open={features.configSettings && siteSettingsOpen}
         status={status}
         phpPlatform={phpPlatform}
         swControlled={swControlled}
@@ -6532,6 +6733,7 @@ export function App() {
         swActiveByPing={swActiveByPing}
         onClose={() => setSiteSettingsOpen(false)}
         onOpenComposer={() => {
+          if (!features.packages) return;
           setComposerPackagesError(null);
           setComposerPackagesNotice(null);
           setComposerPreflight(null);
@@ -6542,12 +6744,12 @@ export function App() {
           setRemoteToolingError(null);
           setRemoteToolingOpen(true);
         }}
-        onReset={() => reset().catch(() => {})}
+        onReset={features.createProject ? () => reset().catch(() => {}) : undefined}
         onClearData={() => clearPlaygroundData().catch(() => {})}
       />
 
       <ExportModal
-        open={activeFloatingPanel === "export" || exportOpen}
+        open={features.exportProject && (activeFloatingPanel === "export" || exportOpen)}
         busy={changesBusy}
         onClose={() => {
           setActiveFloatingPanel(null);
@@ -6558,7 +6760,7 @@ export function App() {
       />
 
       <ApiTesterModal
-        open={activeFloatingPanel === "api-tester" || apiTesterOpen}
+        open={features.apiTester && (activeFloatingPanel === "api-tester" || apiTesterOpen)}
         api={api}
         projectId={activeProjectId || undefined}
         onClose={() => {
@@ -6572,14 +6774,16 @@ export function App() {
         onClose={() => setKeyboardShortcutsOpen(false)}
       />
 
-      <CreateNewProjectModal
-        open={createNewProjectModalOpen}
-        onClose={() => setCreateNewProjectModalOpen(false)}
-        onCreate={async (name, env) => {
-          setCreateNewProjectModalOpen(false);
-          await startInitialization("new", undefined, env, name);
-        }}
-      />
+      {features.createProject ? (
+        <CreateNewProjectModal
+          open={createNewProjectModalOpen}
+          onClose={() => setCreateNewProjectModalOpen(false)}
+          onCreate={async (name, env) => {
+            setCreateNewProjectModalOpen(false);
+            await startInitialization("new", undefined, env, name);
+          }}
+        />
+      ) : null}
 
       <ConflictResolutionModal
         conflict={activeSyncConflict}
@@ -6599,24 +6803,26 @@ export function App() {
     </div>
 
   {/* Render ImportZipModal once at top level so it never unmounts across status changes */}
-  <ImportZipModal
-    open={importOpen}
-    initialFile={importInitialFile}
-    busy={importBusy}
-    error={importError}
-    api={api}
-    nodeRuntime={nodeRuntime}
-    onClose={() => {
-      if (importBusy) return;
-      handleImportModalClose();
-    }}
-    onPrepareImport={handlePrepareImport}
-    onImport={(file, options) => importZip(file, options).catch(() => {})}
-    onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-    onSetupComplete={(file, projectId) => {
-      handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-    }}
-  />
+  {features.importProject ? (
+    <ImportZipModal
+      open={importOpen}
+      initialFile={importInitialFile}
+      busy={importBusy}
+      error={importError}
+      api={api}
+      nodeRuntime={nodeRuntime}
+      onClose={() => {
+        if (importBusy) return;
+        handleImportModalClose();
+      }}
+      onPrepareImport={handlePrepareImport}
+      onImport={(file, options) => importZip(file, options).catch(() => {})}
+      onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
+      onSetupComplete={(file, projectId) => {
+        handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
+      }}
+    />
+  ) : null}
 </>
   );
 }

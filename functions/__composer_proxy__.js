@@ -4,6 +4,7 @@
  * Automatically deployed by Cloudflare Pages to handle:
  * - Packagist search and package metadata queries
  * - GitHub release archives and zipball downloads
+ * - Dedicated deployment repository enforcement
  * - Cross-Origin Resource Sharing (CORS) with CORP headers for cross-origin isolation
  */
 
@@ -38,7 +39,9 @@ const BLOCKED_HOST_PATTERNS = [
   /^fe80:/i,
 ];
 
-function isHostAllowed(hostname) {
+let cachedAssetDeploymentConfig = undefined;
+
+export function isHostAllowed(hostname) {
   const host = hostname.toLowerCase();
   for (const pattern of BLOCKED_HOST_PATTERNS) {
     if (pattern.test(host)) return false;
@@ -48,6 +51,172 @@ function isHostAllowed(hostname) {
     if (host.endsWith(suffix)) return true;
   }
   return false;
+}
+
+function normalizeRepoSlug(rawRepo) {
+  if (typeof rawRepo !== "string") return "";
+  return rawRepo.trim().replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+}
+
+/**
+ * Resolves dedicated/standard deployment config from Cloudflare env bindings or build metadata asset.
+ */
+export async function resolveProxyDeploymentConfig(env, requestUrl) {
+  const envMode = typeof env?.VITE_PLAYGROUND_MODE === "string" ? env.VITE_PLAYGROUND_MODE.trim().toLowerCase() : "";
+  const envRepo = normalizeRepoSlug(env?.VITE_PLAYGROUND_REPOSITORY);
+
+  if (envMode === "dedicated" || envMode === "standard") {
+    return {
+      mode: envMode,
+      repository: envRepo,
+    };
+  }
+
+  if (cachedAssetDeploymentConfig !== undefined) {
+    return cachedAssetDeploymentConfig;
+  }
+
+  if (env?.ASSETS && typeof env.ASSETS.fetch === "function" && requestUrl) {
+    try {
+      const configUrl = new URL("/__playground_deployment.json", requestUrl).toString();
+      const res = await env.ASSETS.fetch(configUrl);
+      if (res.ok) {
+        const data = await res.json();
+        const mode = typeof data?.mode === "string" ? data.mode.trim().toLowerCase() : "standard";
+        const repository = normalizeRepoSlug(data?.repository?.fullName || data?.repository || "");
+        cachedAssetDeploymentConfig = {
+          mode: mode === "dedicated" ? "dedicated" : "standard",
+          repository,
+        };
+        return cachedAssetDeploymentConfig;
+      }
+    } catch {
+      // Fallback to standard mode if metadata asset is absent
+    }
+  }
+
+  cachedAssetDeploymentConfig = { mode: "standard", repository: "" };
+  return cachedAssetDeploymentConfig;
+}
+
+/**
+ * Evaluates whether a target URL is permitted under the active deployment policy.
+ * In dedicated mode:
+ * - Packagist metadata queries are allowed (for Composer installs).
+ * - GitHub API/raw/archive requests for the dedicated repository are allowed.
+ * - Composer package dist zipballs pinned to a 40-char commit SHA are allowed.
+ * - Unrelated repository metadata, commits, branches, raw files, and non-SHA archives are blocked (403).
+ */
+export function evaluateProxyTargetPolicy(parsedTarget, deploymentConfig) {
+  const mode = String(deploymentConfig?.mode || "standard").toLowerCase();
+  if (mode !== "dedicated") {
+    return { allowed: true };
+  }
+
+  const dedicatedRepo = normalizeRepoSlug(deploymentConfig?.repository);
+  if (!dedicatedRepo || !dedicatedRepo.includes("/")) {
+    return {
+      allowed: false,
+      reason: "Dedicated deployment configuration is missing a valid target repository.",
+    };
+  }
+
+  const host = parsedTarget.hostname.toLowerCase();
+  const pathname = parsedTarget.pathname || "/";
+
+  // 1. Always permit Packagist APIs for Composer dependency resolution
+  if (host === "packagist.org" || host === "repo.packagist.org" || host.endsWith(".packagist.org")) {
+    return { allowed: true };
+  }
+
+  // 2. Permit GitHub CDN object storage (signed release/archive redirects)
+  if (host === "objects.githubusercontent.com" || host === "release-assets.githubusercontent.com") {
+    return { allowed: true };
+  }
+
+  // 3. Enforce dedicated repository rules on GitHub API
+  if (host === "api.github.com") {
+    const repoMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/i);
+    if (!repoMatch) {
+      return {
+        allowed: false,
+        reason: `GitHub API path '${pathname}' is not permitted in dedicated mode.`,
+      };
+    }
+    const targetSlug = `${repoMatch[1]}/${repoMatch[2]}`.toLowerCase();
+    const subPath = repoMatch[3] || "";
+    if (targetSlug === dedicatedRepo) {
+      return { allowed: true };
+    }
+    // Only allow immutable 40-char commit SHA zipballs for Composer package dependencies
+    if (/^\/zipball\/[0-9a-f]{40}$/i.test(subPath)) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: `Repository '${repoMatch[1]}/${repoMatch[2]}' is not permitted in dedicated mode for '${dedicatedRepo}'.`,
+    };
+  }
+
+  // 4. Enforce dedicated repository rules on raw.githubusercontent.com
+  if (host === "raw.githubusercontent.com") {
+    const rawMatch = pathname.match(/^\/([^/]+)\/([^/]+)\/.+$/i);
+    if (rawMatch && `${rawMatch[1]}/${rawMatch[2]}`.toLowerCase() === dedicatedRepo) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: `Raw GitHub access is restricted to '${dedicatedRepo}' in dedicated mode.`,
+    };
+  }
+
+  // 5. Enforce dedicated repository rules on codeload.github.com
+  if (host === "codeload.github.com") {
+    const codeMatch = pathname.match(/^\/([^/]+)\/([^/]+)(\/.*)?$/i);
+    if (codeMatch) {
+      const targetSlug = `${codeMatch[1]}/${codeMatch[2]}`.toLowerCase();
+      const subPath = codeMatch[3] || "";
+      if (targetSlug === dedicatedRepo) {
+        return { allowed: true };
+      }
+      if (/^\/(?:legacy\.zip|zip)\/[0-9a-f]{40}$/i.test(subPath)) {
+        return { allowed: true };
+      }
+    }
+    return {
+      allowed: false,
+      reason: `Archive downloads for '${pathname}' are restricted to '${dedicatedRepo}' in dedicated mode.`,
+    };
+  }
+
+  // 6. Enforce dedicated repository rules on github.com
+  if (host === "github.com" || host.endsWith(".github.com")) {
+    const ghMatch = pathname.match(/^\/([^/]+)\/([^/]+)(\/.*)?$/i);
+    if (ghMatch) {
+      const targetSlug = `${ghMatch[1]}/${ghMatch[2]}`.toLowerCase();
+      const subPath = ghMatch[3] || "";
+      if (targetSlug === dedicatedRepo) {
+        return { allowed: true };
+      }
+      if (/^\/archive\/[0-9a-f]{40}\.zip$/i.test(subPath)) {
+        return { allowed: true };
+      }
+    }
+    return {
+      allowed: false,
+      reason: `GitHub access is restricted to '${dedicatedRepo}' in dedicated mode.`,
+    };
+  }
+
+  // 7. Disallow unrelated GitLab / Bitbucket repo browsing in dedicated mode
+  if (/\.zip$/i.test(pathname)) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reason: `Host '${host}' target '${pathname}' is not permitted in dedicated mode.`,
+  };
 }
 
 function corsHeaders(req) {
@@ -62,7 +231,7 @@ function corsHeaders(req) {
   };
 }
 
-async function handleProxyRequest(request) {
+export async function handleProxyRequest(request, env = {}) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -79,12 +248,17 @@ async function handleProxyRequest(request) {
 
   const reqUrl = new URL(request.url);
   const targetParam = reqUrl.searchParams.get("url");
+  const deploymentConfig = await resolveProxyDeploymentConfig(env, request.url);
 
   if (!targetParam) {
     return new Response(
       JSON.stringify({
         service: "laravel-playground-composer-proxy",
         status: "healthy",
+        mode: deploymentConfig.mode,
+        ...(deploymentConfig.mode === "dedicated" && deploymentConfig.repository
+          ? { repository: deploymentConfig.repository }
+          : {}),
         usage: "GET /__composer_proxy__?url=https://repo.packagist.org/p2/psr/log.json",
       }),
       {
@@ -115,6 +289,19 @@ async function handleProxyRequest(request) {
     return new Response(
       JSON.stringify({
         error: `Host '${parsedTarget.hostname}' is not permitted by proxy security policy.`,
+      }),
+      {
+        status: 403,
+        headers: { "Content-Type": "application/json", ...corsHeaders(request) },
+      }
+    );
+  }
+
+  const policy = evaluateProxyTargetPolicy(parsedTarget, deploymentConfig);
+  if (!policy.allowed) {
+    return new Response(
+      JSON.stringify({
+        error: policy.reason || "Target URL is not permitted in dedicated deployment mode.",
       }),
       {
         status: 403,
@@ -185,12 +372,12 @@ async function handleProxyRequest(request) {
 
 // Cloudflare Pages Function entry point
 export async function onRequest(context) {
-  return handleProxyRequest(context.request);
+  return handleProxyRequest(context.request, context.env);
 }
 
 // Standard Worker format fallback
 export default {
-  async fetch(request) {
-    return handleProxyRequest(request);
+  async fetch(request, env) {
+    return handleProxyRequest(request, env);
   },
 };

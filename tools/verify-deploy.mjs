@@ -154,6 +154,18 @@ if (hasIcuSplit1 && hasIcuSplit2) {
   console.log("  ℹ️ Same-origin ICU split parts omitted; CDN / R2 delivery active");
 }
 
+// 4b. Verify production Service Worker path in main app bundle (must not reference /sw-dev.js)
+const appBundle = files.find((f) => /^assets\/app-[^/]+\.js$/.test(f.relPath));
+if (appBundle) {
+  const bundleContent = fs.readFileSync(appBundle.fullPath, "utf-8");
+  if (bundleContent.includes('"/sw-dev.js"')) {
+    console.error("  ❌ Production app bundle references '/sw-dev.js' (built with DEV=true / NODE_ENV=development).");
+    hasErrors = true;
+  } else {
+    console.log("  ✅ Production app bundle configured for production Service Worker (/sw.js)");
+  }
+}
+
 // 5. Check Cloudflare Pages 25 MiB File Limit
 console.log("\n--- Cloudflare Pages Static Asset Limit Audit (Max 25 MiB / file) ---");
 const exceeding = files.filter((f) => f.size > CLOUDFLARE_PAGES_MAX_FILE_BYTES);

@@ -24,7 +24,7 @@ export function SiteSettingsModal({
   onClose: () => void;
   onOpenComposer: () => void;
   onOpenCompanion: () => void;
-  onReset: () => void;
+  onReset?: () => void;
   onClearData: () => void;
 }) {
   const [tab, setTab] = useState<"general" | "runtime">("general");
@@ -137,22 +137,24 @@ export function SiteSettingsModal({
               {/* Danger Zone */}
               <div className="rounded-lg border border-red-500/20 bg-red-500/5 p-4 text-xs space-y-3">
                 <div className="font-semibold text-red-400">Danger Zone</div>
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-slate-200 font-medium">Reset Playground</div>
-                    <div className="text-slate-400 text-[11px]">Reverts filesystem and database to initial state.</div>
+                {onReset ? (
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-slate-200 font-medium">Reset Playground</div>
+                      <div className="text-slate-400 text-[11px]">Reverts filesystem and database to initial state.</div>
+                    </div>
+                    <button
+                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition"
+                      onClick={() => {
+                        onClose();
+                        onReset();
+                      }}
+                    >
+                      Reset
+                    </button>
                   </div>
-                  <button
-                    className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition"
-                    onClick={() => {
-                      onClose();
-                      onReset();
-                    }}
-                  >
-                    Reset
-                  </button>
-                </div>
-                <div className="flex items-center justify-between border-t border-red-500/10 pt-3">
+                ) : null}
+                <div className={`flex items-center justify-between ${onReset ? "border-t border-red-500/10 pt-3" : ""}`}>
                   <div>
                     <div className="text-slate-200 font-medium">Clear All Stored Data</div>
                     <div className="text-slate-400 text-[11px]">Deletes IndexedDB persistence and unregisters Service Worker.</div>

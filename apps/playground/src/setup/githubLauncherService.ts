@@ -8,6 +8,12 @@ import {
   type ProjectRecord,
 } from "../ui/projects/projectService";
 import { discoverPlaygroundConfigFromZip } from "./playgroundConfig";
+import {
+  assertRepositoryAllowedInDeployment,
+  getDeploymentConfig,
+  resolveDeploymentLauncherParams,
+  type DeploymentConfig,
+} from "./deploymentConfig";
 import type { ProjectAnalysis } from "./types";
 
 export interface GitHubLauncherParams {
@@ -105,6 +111,17 @@ export function parseGitHubLauncherUrl(searchOrUrl: string): GitHubLauncherParam
 }
 
 /**
+ * Resolves effective GitHub launcher parameters while enforcing deployment restrictions.
+ * In dedicated mode, URL parameters cannot override the configured repository or ref.
+ */
+export function resolveEffectiveLauncherParams(
+  searchOrUrl: string,
+  deploymentConfig: DeploymentConfig = getDeploymentConfig()
+): GitHubLauncherParams | null {
+  return resolveDeploymentLauncherParams(searchOrUrl, parseGitHubLauncherUrl, deploymentConfig);
+}
+
+/**
  * Resolves repository metadata and commits from the public GitHub API.
  * Uses direct fetch with automatic fallback to Playground's restricted proxy.
  */
@@ -112,8 +129,10 @@ export async function resolveGitHubRepoAndCommit(
   owner: string,
   repo: string,
   requestedRef?: string,
-  proxyBase = "/__composer_proxy__"
+  proxyBase = "/__composer_proxy__",
+  deploymentConfig: DeploymentConfig = getDeploymentConfig()
 ): Promise<GitHubRepoResolution> {
+  assertRepositoryAllowedInDeployment(owner, repo, deploymentConfig);
   const repoApiUrl = `https://api.github.com/repos/${owner}/${repo}`;
 
   async function fetchWithProxyFallback(url: string, headers: Record<string, string> = {}): Promise<Response> {
@@ -203,8 +222,10 @@ export async function downloadGitHubArchive(
   repo: string,
   refOrSha: string,
   proxyBase = "/__composer_proxy__",
-  onProgress?: (receivedBytes: number) => void
+  onProgress?: (receivedBytes: number) => void,
+  deploymentConfig: DeploymentConfig = getDeploymentConfig()
 ): Promise<ArrayBuffer> {
+  assertRepositoryAllowedInDeployment(owner, repo, deploymentConfig);
   const targetUrl = `https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(refOrSha)}`;
   const proxiedUrl = `${proxyBase}?url=${encodeURIComponent(targetUrl)}`;
 

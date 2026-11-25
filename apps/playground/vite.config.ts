@@ -1,11 +1,14 @@
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import tailwindConfig from "./tailwind.config";
+import { validateDeploymentConfig } from "./src/setup/deploymentConfig";
+// @ts-expect-error JS Cloudflare Function helper
+import { evaluateProxyTargetPolicy, isHostAllowed } from "../../functions/__composer_proxy__.js";
 
 const browserRuntimeOrigins = process.env.VITE_BROWSER_RUNTIME_URL
   ? [new URL(process.env.VITE_BROWSER_RUNTIME_URL).origin]
@@ -514,27 +517,7 @@ function devScopeFallback() {
   };
 }
 
-const ALLOWED_COMPOSER_HOSTS = new Set([
-  "packagist.org",
-  "repo.packagist.org",
-  "api.github.com",
-  "codeload.github.com",
-  "github.com",
-  "raw.githubusercontent.com",
-  "objects.githubusercontent.com",
-  "gitlab.com",
-  "bitbucket.org"
-]);
-
-function isAllowedComposerHost(host: string): boolean {
-  if (ALLOWED_COMPOSER_HOSTS.has(host)) return true;
-  for (const allowed of ALLOWED_COMPOSER_HOSTS) {
-    if (host.endsWith("." + allowed)) return true;
-  }
-  return false;
-}
-
-function restrictedComposerProxyPlugin() {
+function restrictedComposerProxyPlugin(deploymentConfig: { mode: string; repository?: { fullName: string } }) {
   const handler = async (req: any, res: any, next: () => void) => {
     if (!req.url?.startsWith("/__composer_proxy__")) {
       return next();
@@ -543,9 +526,18 @@ function restrictedComposerProxyPlugin() {
       const parsedReq = new URL(req.url, "http://localhost");
       const target = parsedReq.searchParams.get("url");
       if (!target) {
-        res.statusCode = 400;
+        res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Missing url parameter" }));
+        res.end(
+          JSON.stringify({
+            service: "laravel-playground-composer-proxy",
+            status: "healthy",
+            mode: deploymentConfig.mode,
+            ...(deploymentConfig.mode === "dedicated" && deploymentConfig.repository?.fullName
+              ? { repository: deploymentConfig.repository.fullName.toLowerCase() }
+              : {}),
+          })
+        );
         return;
       }
       let targetUrl: URL;
@@ -563,10 +555,20 @@ function restrictedComposerProxyPlugin() {
         res.end(JSON.stringify({ error: "Only http and https protocols allowed" }));
         return;
       }
-      if (!isAllowedComposerHost(targetUrl.hostname)) {
+      if (!isHostAllowed(targetUrl.hostname)) {
         res.statusCode = 403;
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ error: `Host "${targetUrl.hostname}" not permitted by restricted proxy.` }));
+        return;
+      }
+      const policy = evaluateProxyTargetPolicy(targetUrl, {
+        mode: deploymentConfig.mode,
+        repository: deploymentConfig.repository?.fullName || "",
+      });
+      if (!policy.allowed) {
+        res.statusCode = 403;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: policy.reason || "Target URL is not permitted in dedicated mode." }));
         return;
       }
 
@@ -623,9 +625,49 @@ function restrictedComposerProxyPlugin() {
   };
 }
 
-export default defineConfig(({ command }) => {
+function deploymentMetadataPlugin(deploymentConfig: {
+  mode: string;
+  repository?: { owner: string; repo: string; fullName: string };
+  ref?: string;
+}) {
+  return {
+    name: "playground-deployment-metadata",
+    generateBundle(this: any) {
+      this.emitFile({
+        type: "asset",
+        fileName: "__playground_deployment.json",
+        source: JSON.stringify(
+          {
+            mode: deploymentConfig.mode,
+            repository: deploymentConfig.repository || null,
+            ref: deploymentConfig.ref || null,
+          },
+          null,
+          2
+        ),
+      });
+    },
+  };
+}
+
+export default defineConfig(({ command, mode }) => {
   const isBuild = command === "build";
-  const icuUrl = process.env.VITE_ICU_DATA_URL;
+  const rootEnv = loadEnv(mode, path.resolve(__dirname, "../.."), "");
+  const appEnv = loadEnv(mode, process.cwd(), "");
+  const mergedEnv: Record<string, string | undefined> = {
+    ...rootEnv,
+    ...appEnv,
+    ...process.env,
+  };
+
+  const deploymentValidation = validateDeploymentConfig(mergedEnv);
+  if (!deploymentValidation.valid) {
+    throw new Error(
+      `Invalid Playground deployment configuration:\n- ${deploymentValidation.errors.join("\n- ")}`
+    );
+  }
+  const deploymentConfig = deploymentValidation.config;
+  const icuUrl = mergedEnv.VITE_ICU_DATA_URL;
 
   return {
     plugins: [
@@ -634,7 +676,8 @@ export default defineConfig(({ command }) => {
       phpWasmAssetUrlFix(),
       tailwindMonacoIntellisenseData(),
       devScopeFallback(),
-      restrictedComposerProxyPlugin(),
+      restrictedComposerProxyPlugin(deploymentConfig),
+      deploymentMetadataPlugin(deploymentConfig),
       react(),
       VitePWA({
         strategies: "injectManifest",

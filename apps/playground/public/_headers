@@ -4,6 +4,10 @@
   Cross-Origin-Resource-Policy: cross-origin
   Permissions-Policy: cross-origin-isolated=(self)
 
+/sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+  Cross-Origin-Resource-Policy: cross-origin
+
 /fonts/*
   Cross-Origin-Resource-Policy: cross-origin
   Access-Control-Allow-Origin: *

@@ -2,9 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { ProjectDropdown, type RecentProjectItem } from "./ProjectDropdown";
 import type { LocalFolderSyncStatus } from "../sync/localFolderSyncService";
 import { formatElapsedTime } from "../composer/composer-output-parser";
+import {
+  STANDARD_DEPLOYMENT_FEATURES,
+  type DeploymentFeatures,
+} from "../../setup/deploymentConfig";
 
 export type HeaderProps = {
   projectName: string;
+  features?: DeploymentFeatures;
   filesOpen: boolean;
   onToggleSidebar: () => void;
   onOpenSearch: (mode?: "files" | "code") => void;
@@ -66,6 +71,7 @@ export type HeaderProps = {
 
 export function Header({
   projectName,
+  features = STANDARD_DEPLOYMENT_FEATURES,
   filesOpen,
   onToggleSidebar,
   onOpenSearch,
@@ -190,29 +196,45 @@ export function Header({
           </svg>
         </button>
 
-        {/* Project Name Dropdown (Recent, Switch, Rename, Duplicate, Delete) */}
-        <ProjectDropdown
-          projectName={projectName}
-          recentProjects={recentProjects}
-          isDuplicating={isDuplicating}
-          onSwitchProject={onSwitchProject}
-          onOpenSnapshots={onOpenSnapshots}
-          onRenameProject={onRenameProject}
-          onDuplicateProject={onDuplicateProject}
-          onDeleteProject={onDeleteProject}
-          onOpenWelcome={onOpenWelcome}
-          onNewProject={onNewProject}
-          onOpenLocalFolder={onOpenLocalFolder}
-          isLocalFolder={isLocalFolder}
-          localFolderName={localFolderName}
-          syncStatus={syncStatus}
-          isSyncPaused={isSyncPaused}
-          onSyncNow={onSyncNow}
-          onTogglePauseSync={onTogglePauseSync}
-          onDisconnectLocalFolder={onDisconnectLocalFolder}
-          onResolveConflict={onResolveConflict}
-          onRequestPermission={onRequestPermission}
-        />
+        {/* Project Name Dropdown (hidden when project management is restricted; replaced by static title) */}
+        {features.switchProject ||
+        features.createProject ||
+        features.deleteProject ||
+        features.duplicateProject ||
+        features.renameProject ||
+        features.localFolderSync ? (
+          <ProjectDropdown
+            projectName={projectName}
+            recentProjects={recentProjects}
+            isDuplicating={isDuplicating}
+            onSwitchProject={onSwitchProject}
+            onOpenSnapshots={onOpenSnapshots}
+            onRenameProject={onRenameProject}
+            onDuplicateProject={onDuplicateProject}
+            onDeleteProject={onDeleteProject}
+            onOpenWelcome={onOpenWelcome}
+            onNewProject={onNewProject}
+            onOpenLocalFolder={onOpenLocalFolder}
+            isLocalFolder={isLocalFolder}
+            localFolderName={localFolderName}
+            syncStatus={syncStatus}
+            isSyncPaused={isSyncPaused}
+            onSyncNow={onSyncNow}
+            onTogglePauseSync={onTogglePauseSync}
+            onDisconnectLocalFolder={onDisconnectLocalFolder}
+            onResolveConflict={onResolveConflict}
+            onRequestPermission={onRequestPermission}
+          />
+        ) : (
+          <div
+            data-testid="dedicated-project-title"
+            className="flex h-9 items-center px-2 text-sm font-semibold text-[#171717] tracking-tight"
+          >
+            <span className="truncate max-w-[180px] sm:max-w-[260px]">
+              {projectName || "Project"}
+            </span>
+          </div>
+        )}
 
         {/* Compact Local Folder Sync Status Pill */}
         {isLocalFolder ? (
@@ -361,22 +383,24 @@ export function Header({
         )}
 
         {/* Changes Button (Ghost / text style) */}
-        <button
-          type="button"
-          onClick={onOpenChanges}
-          title="View changes"
-          className="group flex h-9 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-xs font-medium text-[#171717] transition hover:bg-[#F4F4F5] hover:border-[#E5E7EB]"
-        >
-          <svg className="h-4 w-4 text-[#71717A] group-hover:text-[#171717] transition-colors shrink-0" viewBox="0 0 24 24" fill="currentColor">
-            <path fillRule="evenodd" d="M15.97 2.47a.75.75 0 0 1 1.06 0l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H7.5a.75.75 0 0 1 0-1.5h11.69l-3.22-3.22a.75.75 0 0 1 0-1.06Zm-7.94 9a.75.75 0 0 1 0 1.06l-3.22 3.22H16.5a.75.75 0 0 1 0 1.5H4.81l3.22 3.22a.75.75 0 1 1-1.06 1.06l-4.5-4.5a.75.75 0 0 1 0-1.06l4.5-4.5a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
-          </svg>
-          <span className="hidden sm:inline">Changes</span>
-          {changesCount > 0 ? (
-            <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-50 border border-red-200/80 px-1 text-[10px] font-semibold text-[#F52B26]">
-              {changesCount}
-            </span>
-          ) : null}
-        </button>
+        {features.changesAndDiff ? (
+          <button
+            type="button"
+            onClick={onOpenChanges}
+            title="View changes"
+            className="group flex h-9 items-center gap-1.5 rounded-lg border border-transparent px-2.5 text-xs font-medium text-[#171717] transition hover:bg-[#F4F4F5] hover:border-[#E5E7EB]"
+          >
+            <svg className="h-4 w-4 text-[#71717A] group-hover:text-[#171717] transition-colors shrink-0" viewBox="0 0 24 24" fill="currentColor">
+              <path fillRule="evenodd" d="M15.97 2.47a.75.75 0 0 1 1.06 0l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H7.5a.75.75 0 0 1 0-1.5h11.69l-3.22-3.22a.75.75 0 0 1 0-1.06Zm-7.94 9a.75.75 0 0 1 0 1.06l-3.22 3.22H16.5a.75.75 0 0 1 0 1.5H4.81l3.22 3.22a.75.75 0 1 1-1.06 1.06l-4.5-4.5a.75.75 0 0 1 0-1.06l4.5-4.5a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
+            </svg>
+            <span className="hidden sm:inline">Changes</span>
+            {changesCount > 0 ? (
+              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-red-50 border border-red-200/80 px-1 text-[10px] font-semibold text-[#F52B26]">
+                {changesCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
 
         {/* Persistent Composer Operation Indicator (visible when dialog is closed or active) */}
         {activeComposerOp && !composerDialogOpen ? (

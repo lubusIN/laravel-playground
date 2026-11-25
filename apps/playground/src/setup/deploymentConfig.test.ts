@@ -1,0 +1,350 @@
+import { describe, it, expect, vi } from "vitest";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  validateDeploymentConfig,
+  isDedicatedDeployment,
+  getDeploymentFeatures,
+  isRepositoryAllowedInDeployment,
+  assertRepositoryAllowedInDeployment,
+  resolveDeploymentLauncherParams,
+  type DeploymentConfig,
+} from "./deploymentConfig";
+import {
+  parseGitHubLauncherUrl,
+  resolveGitHubRepoAndCommit,
+  downloadGitHubArchive,
+} from "./githubLauncherService";
+// @ts-expect-error JS Cloudflare Function
+import { evaluateProxyTargetPolicy, handleProxyRequest } from "../../../../functions/__composer_proxy__.js";
+import { Header } from "../ui/components/Header";
+import { FloatingDock } from "../ui/components/floating/FloatingDock";
+import { GitHubLauncherView } from "../ui/components/GitHubLauncherView";
+
+describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
+  describe("validateDeploymentConfig", () => {
+    it("defaults to standard mode when no deployment environment variables are set", () => {
+      const res = validateDeploymentConfig({});
+      expect(res.valid).toBe(true);
+      expect(res.errors).toEqual([]);
+      expect(res.config).toEqual({ mode: "standard" });
+      expect(isDedicatedDeployment(res.config)).toBe(false);
+    });
+
+    it("accepts explicit standard mode", () => {
+      const res = validateDeploymentConfig({ VITE_PLAYGROUND_MODE: "standard" });
+      expect(res.valid).toBe(true);
+      expect(res.config.mode).toBe("standard");
+    });
+
+    it("rejects invalid VITE_PLAYGROUND_MODE values", () => {
+      const res = validateDeploymentConfig({ VITE_PLAYGROUND_MODE: "custom" });
+      expect(res.valid).toBe(false);
+      expect(res.errors[0]).toContain("VITE_PLAYGROUND_MODE");
+    });
+
+    it("requires VITE_PLAYGROUND_REPOSITORY in dedicated mode", () => {
+      const res = validateDeploymentConfig({ VITE_PLAYGROUND_MODE: "dedicated" });
+      expect(res.valid).toBe(false);
+      expect(res.errors[0]).toContain("VITE_PLAYGROUND_REPOSITORY");
+    });
+
+    it("rejects malformed VITE_PLAYGROUND_REPOSITORY values", () => {
+      for (const bad of ["gymie", "https://github.com/lubusIN/gymie", "a/b/c", "bad@owner/repo"]) {
+        const res = validateDeploymentConfig({
+          VITE_PLAYGROUND_MODE: "dedicated",
+          VITE_PLAYGROUND_REPOSITORY: bad,
+        });
+        expect(res.valid).toBe(false);
+      }
+    });
+
+    it("rejects invalid VITE_PLAYGROUND_REF values", () => {
+      for (const badRef of ["../main", "/main", "main/", "bad ref"]) {
+        const res = validateDeploymentConfig({
+          VITE_PLAYGROUND_MODE: "dedicated",
+          VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+          VITE_PLAYGROUND_REF: badRef,
+        });
+        expect(res.valid).toBe(false);
+        expect(res.errors[0]).toContain("VITE_PLAYGROUND_REF");
+      }
+    });
+
+    it("accepts valid dedicated configuration with optional ref", () => {
+      const res = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_REF: "testing/features",
+      });
+      expect(res.valid).toBe(true);
+      expect(res.config).toEqual({
+        mode: "dedicated",
+        repository: {
+          owner: "lubusIN",
+          repo: "gymie",
+          fullName: "lubusIN/gymie",
+        },
+        ref: "testing/features",
+      });
+      expect(isDedicatedDeployment(res.config)).toBe(true);
+    });
+  });
+
+  describe("Launcher URL & Repository Restriction Enforcement", () => {
+    const dedicatedConfig: DeploymentConfig = {
+      mode: "dedicated",
+      repository: {
+        owner: "lubusIN",
+        repo: "gymie",
+        fullName: "lubusIN/gymie",
+      },
+      ref: "testing/features",
+    };
+
+    it("ignores URL ?repo and ?ref overrides in dedicated mode", () => {
+      const params = resolveDeploymentLauncherParams(
+        "?repo=laravel/laravel&ref=11.x&path=/members&view=editor",
+        parseGitHubLauncherUrl,
+        dedicatedConfig
+      );
+      expect(params).toEqual({
+        owner: "lubusIN",
+        repo: "gymie",
+        ref: "testing/features",
+        path: "/members",
+        view: "editor",
+      });
+    });
+
+    it("launches configured repository with empty search query in dedicated mode", () => {
+      const params = resolveDeploymentLauncherParams("", parseGitHubLauncherUrl, dedicatedConfig);
+      expect(params).toEqual({
+        owner: "lubusIN",
+        repo: "gymie",
+        ref: "testing/features",
+        path: undefined,
+        view: undefined,
+      });
+    });
+
+    it("blocks unrelated repositories in resolveGitHubRepoAndCommit and downloadGitHubArchive", async () => {
+      expect(isRepositoryAllowedInDeployment("lubusIN", "gymie", dedicatedConfig)).toBe(true);
+      expect(isRepositoryAllowedInDeployment("LUBUSIN", "GYMIE", dedicatedConfig)).toBe(true);
+      expect(isRepositoryAllowedInDeployment("laravel", "laravel", dedicatedConfig)).toBe(false);
+
+      expect(() =>
+        assertRepositoryAllowedInDeployment("laravel", "laravel", dedicatedConfig)
+      ).toThrow(/not permitted in dedicated mode/i);
+
+      await expect(
+        resolveGitHubRepoAndCommit("laravel", "laravel", "main", "/__composer_proxy__", dedicatedConfig)
+      ).rejects.toThrow(/not permitted in dedicated mode/i);
+
+      await expect(
+        downloadGitHubArchive("laravel", "laravel", "main", "/__composer_proxy__", undefined, dedicatedConfig)
+      ).rejects.toThrow(/not permitted in dedicated mode/i);
+    });
+  });
+
+  describe("Proxy Endpoint Enforcement", () => {
+    const env = {
+      VITE_PLAYGROUND_MODE: "dedicated",
+      VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+    };
+
+    it("permits Packagist and dedicated repository URLs in dedicated mode", () => {
+      const policyCfg = { mode: "dedicated", repository: "lubusIN/gymie" };
+
+      expect(
+        evaluateProxyTargetPolicy(new URL("https://repo.packagist.org/p2/laravel/framework.json"), policyCfg).allowed
+      ).toBe(true);
+      expect(
+        evaluateProxyTargetPolicy(new URL("https://api.github.com/repos/lubusIN/gymie"), policyCfg).allowed
+      ).toBe(true);
+      expect(
+        evaluateProxyTargetPolicy(new URL("https://api.github.com/repos/lubusIN/gymie/commits/testing/features"), policyCfg).allowed
+      ).toBe(true);
+      expect(
+        evaluateProxyTargetPolicy(new URL("https://api.github.com/repos/lubusIN/gymie/zipball/testing/features"), policyCfg).allowed
+      ).toBe(true);
+      expect(
+        evaluateProxyTargetPolicy(
+          new URL("https://raw.githubusercontent.com/lubusIN/gymie/testing/features/playground.json"),
+          policyCfg
+        ).allowed
+      ).toBe(true);
+      // Composer dist zipball pinned to 40-char SHA for dependency installation
+      expect(
+        evaluateProxyTargetPolicy(
+          new URL("https://api.github.com/repos/filamentphp/filament/zipball/1ff51f53985275f5bd37e9277cf810d391e7c3ca"),
+          policyCfg
+        ).allowed
+      ).toBe(true);
+    });
+
+    it("blocks unrelated repository metadata, commits, branches, and raw files in dedicated mode", async () => {
+      const blockedUrls = [
+        "https://api.github.com/repos/laravel/laravel",
+        "https://api.github.com/repos/laravel/laravel/commits/main",
+        "https://api.github.com/repos/laravel/laravel/zipball/main",
+        "https://api.github.com/repos/laravel/laravel/contents/playground.json",
+        "https://raw.githubusercontent.com/laravel/laravel/main/playground.json",
+        "https://codeload.github.com/laravel/laravel/zip/refs/heads/main",
+        "https://github.com/laravel/laravel/archive/refs/heads/main.zip",
+      ];
+
+      for (const target of blockedUrls) {
+        const res = await handleProxyRequest(
+          new Request(`https://demo.gymie.in/__composer_proxy__?url=${encodeURIComponent(target)}`),
+          env
+        );
+        expect(res.status).toBe(403);
+      }
+    });
+
+    it("reports dedicated mode in proxy health response", async () => {
+      const res = await handleProxyRequest(
+        new Request("https://demo.gymie.in/__composer_proxy__"),
+        env
+      );
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.status).toBe("healthy");
+      expect(body.mode).toBe("dedicated");
+      expect(body.repository).toBe("lubusin/gymie");
+    });
+  });
+
+  describe("Dedicated Mode Feature Flags & UI Controls", () => {
+    const dedicatedConfig: DeploymentConfig = {
+      mode: "dedicated",
+      repository: { owner: "lubusIN", repo: "gymie", fullName: "lubusin/gymie" },
+      ref: "testing/features",
+    };
+
+    it("enables all developer tools while restricting project management in dedicated mode", () => {
+      const standardFeatures = getDeploymentFeatures({ mode: "standard" });
+      expect(Object.values(standardFeatures).every(Boolean)).toBe(true);
+
+      const dedicatedFeatures = getDeploymentFeatures(dedicatedConfig);
+      // Restricted project management & repository controls
+      expect(dedicatedFeatures.createProject).toBe(false);
+      expect(dedicatedFeatures.importProject).toBe(false);
+      expect(dedicatedFeatures.switchProject).toBe(false);
+      expect(dedicatedFeatures.duplicateProject).toBe(false);
+      expect(dedicatedFeatures.renameProject).toBe(false);
+      expect(dedicatedFeatures.deleteProject).toBe(false);
+      expect(dedicatedFeatures.localFolderSync).toBe(false);
+      expect(dedicatedFeatures.badgeGenerator).toBe(false);
+      expect(dedicatedFeatures.arbitraryRepositories).toBe(false);
+      expect(dedicatedFeatures.snapshots).toBe(false);
+
+      // Restored development tools
+      expect(dedicatedFeatures.packages).toBe(true);
+      expect(dedicatedFeatures.apiTester).toBe(true);
+      expect(dedicatedFeatures.terminal).toBe(true);
+      expect(dedicatedFeatures.database).toBe(true);
+      expect(dedicatedFeatures.logs).toBe(true);
+      expect(dedicatedFeatures.artisanCommands).toBe(true);
+      expect(dedicatedFeatures.changesAndDiff).toBe(true);
+      expect(dedicatedFeatures.codeEditor).toBe(true);
+      expect(dedicatedFeatures.splitView).toBe(true);
+      expect(dedicatedFeatures.exportProject).toBe(true);
+      expect(dedicatedFeatures.configSettings).toBe(true);
+    });
+
+    it("hides ProjectDropdown while preserving Changes, Save, Build Assets, and Search in Header", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(Header, {
+          projectName: "Gymie",
+          features: getDeploymentFeatures(dedicatedConfig),
+          filesOpen: true,
+          onToggleSidebar: vi.fn(),
+          onOpenSearch: vi.fn(),
+          recentProjects: [{ id: "1", name: "Other Project", isCurrent: false }],
+          onOpenSnapshots: vi.fn(),
+          onRenameProject: vi.fn(),
+          onDuplicateProject: vi.fn(),
+          onDeleteProject: vi.fn(),
+          saveStatus: "saved",
+          dirty: false,
+          onSave: vi.fn(),
+          changesCount: 2,
+          onOpenChanges: vi.fn(),
+          buildState: "idle",
+          onBuildAssets: vi.fn(),
+        })
+      );
+
+      expect(html).toContain('data-testid="dedicated-project-title"');
+      expect(html).toContain("Gymie");
+      expect(html).not.toContain("Project options &amp; recent projects");
+      expect(html).not.toContain("Other Project");
+      expect(html).toContain(">Changes</span>");
+      expect(html).toContain(">Build Assets</span>");
+      expect(html).toContain("Search files...");
+      expect(html).toContain(">Saved</span>");
+    });
+
+    it("restores Packages, API Tester, Export, Config, Database, Terminal, Logs, and Editor while hiding New & Snapshots in FloatingDock", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(FloatingDock, {
+          features: getDeploymentFeatures(dedicatedConfig),
+          previewPath: "/dashboard",
+          setPreviewPath: vi.fn(),
+          onNavigate: vi.fn(),
+          onReload: vi.fn(),
+          autoSaveStatus: "saved",
+          dirty: false,
+          onSave: vi.fn(),
+          view: "preview",
+          onToggleLayout: vi.fn(),
+          activePanel: null,
+          setActivePanel: vi.fn(),
+          onReset: vi.fn(),
+          onDuplicate: vi.fn(),
+          onOpenImport: vi.fn(),
+        })
+      );
+
+      // Uses standard expanded toolbar behavior (same FloatingDock component)
+      expect(html).toContain('aria-label="Minimize toolbar actions"');
+      expect(html).toContain('title="Open Code Editor"');
+      expect(html).toContain(">Editor</span>");
+      expect(html).toContain(">Database</span>");
+      expect(html).toContain(">Terminal</span>");
+      expect(html).toContain(">Logs</span>");
+      expect(html).toContain(">Tools</span>");
+      expect(html).toContain(">Config</span>");
+      expect(html).toContain(">Packages</span>");
+      expect(html).toContain(">API Tester</span>");
+      expect(html).toContain(">Export</span>");
+
+      // Project creation & snapshots remain restricted
+      expect(html).not.toContain(">New</span>");
+      expect(html).not.toContain(">Snapshots</span>");
+    });
+
+    it("hides Open Playground button in GitHubLauncherView error state in dedicated mode", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(GitHubLauncherView, {
+          owner: "lubusIN",
+          repo: "gymie",
+          projectName: "Gymie",
+          dedicatedMode: true,
+          isReturningVisit: false,
+          stages: [{ id: "download", label: "Download project", status: "failed" }],
+          error: "Network error",
+          logs: [],
+          onRetry: vi.fn(),
+          onBackToPlayground: vi.fn(),
+        })
+      );
+
+      expect(html).toContain("Retry Setup");
+      expect(html).not.toContain("Open Playground");
+    });
+  });
+});
+

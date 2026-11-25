@@ -47,7 +47,7 @@ export function FloatingSiteSettingsCard({
   onClose: () => void;
   onApply: (params: SiteSettingsApplyParams) => void | Promise<void>;
   onUpgradeFramework?: (newLaravelVersion: string, newPhpVersion: string) => void | Promise<void>;
-  onReset: () => void;
+  onReset?: () => void;
   onClearData?: () => void;
   onOpenComposer?: () => void;
   onOpenCompanion?: () => void;

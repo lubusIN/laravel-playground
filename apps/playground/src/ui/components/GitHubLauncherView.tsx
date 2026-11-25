@@ -16,6 +16,7 @@ export interface GitHubLauncherViewProps {
   commitSha?: string;
   targetPath?: string;
   isReturningVisit?: boolean;
+  dedicatedMode?: boolean;
   stages: GitHubLauncherStage[];
   currentStepMessage?: string;
   progressPct?: number | null;
@@ -71,6 +72,7 @@ export function GitHubLauncherView({
   commitSha,
   targetPath,
   isReturningVisit = false,
+  dedicatedMode = false,
   stages,
   currentStepMessage,
   progressPct = null,
@@ -182,13 +184,15 @@ export function GitHubLauncherView({
                     >
                       Retry
                     </button>
-                    <button
-                      type="button"
-                      onClick={onBackToPlayground}
-                      className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition shadow-xs cursor-pointer"
-                    >
-                      Open Playground
-                    </button>
+                    {!dedicatedMode ? (
+                      <button
+                        type="button"
+                        onClick={onBackToPlayground}
+                        className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition shadow-xs cursor-pointer"
+                      >
+                        Open Playground
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -366,13 +370,15 @@ export function GitHubLauncherView({
                   >
                     Retry Setup
                   </button>
-                  <button
-                    type="button"
-                    onClick={onBackToPlayground}
-                    className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition shadow-xs cursor-pointer"
-                  >
-                    Open Playground
-                  </button>
+                  {!dedicatedMode ? (
+                    <button
+                      type="button"
+                      onClick={onBackToPlayground}
+                      className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition shadow-xs cursor-pointer"
+                    >
+                      Open Playground
+                    </button>
+                  ) : null}
                 </div>
               </div>
             </div>

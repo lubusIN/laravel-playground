@@ -735,6 +735,7 @@ const PLAYGROUND_LARAVEL_CACHE_SERVER_ENV: Record<string, string> = {
 };
 
 let cookieStore = new HttpCookieStore();
+const primedSessionCookies = new Set<string>();
 
 function createRequestHandler(): PHPRequestHandler {
   if (!php) throw new Error("PHP runtime is not initialized");
@@ -6433,6 +6434,7 @@ const STATIC_ASSET_MIME_TYPES: Record<string, string> = {
 async function setSessionCookie(name: string, value: string): Promise<void> {
   if (!name) return;
   cookieStore.cookies[name] = value;
+  primedSessionCookies.add(name);
   if (currentOwnerProjectId) {
     await idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies);
     // Setting an active session cookie clears the logged out flag
@@ -6446,6 +6448,7 @@ async function getSessionCookies(): Promise<Record<string, string>> {
 
 async function clearSessionCookies(): Promise<void> {
   cookieStore = new HttpCookieStore();
+  primedSessionCookies.clear();
   requestHandler = createRequestHandler();
   if (currentOwnerProjectId) {
     await idbDeleteProjectCookies(currentOwnerProjectId);
@@ -6536,7 +6539,7 @@ const api: ExposedApi = {
           const idx = trimmed.indexOf("=");
           const name = trimmed.slice(0, idx).trim();
           const val = trimmed.slice(idx + 1).trim();
-          if (name) {
+          if (name && !primedSessionCookies.has(name)) {
             cookieStore.cookies[name] = val;
           }
         }
@@ -6671,6 +6674,14 @@ if (!function_exists('svg')) {
 
     // Laravel may write sessions/cache/etc during requests.
     schedulePersistOverlay();
+    if (res?.headers?.["set-cookie"] && Array.isArray(res.headers["set-cookie"])) {
+      for (const sc of res.headers["set-cookie"]) {
+        if (typeof sc === "string" && sc.includes("=")) {
+          const cookieName = sc.slice(0, sc.indexOf("=")).trim();
+          if (cookieName) primedSessionCookies.delete(cookieName);
+        }
+      }
+    }
     if (currentOwnerProjectId && Object.keys(cookieStore.cookies).length > 0) {
       idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
     }

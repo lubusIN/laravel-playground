@@ -1,4 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
+import {
+  STANDARD_DEPLOYMENT_FEATURES,
+  type DeploymentFeatures,
+} from "../../../setup/deploymentConfig";
 
 export type FloatingPanelKind =
   | "terminal"
@@ -35,7 +39,8 @@ export function FloatingDock({
   onOpenLocalFolder,
   filesOpen,
   onToggleFiles,
-  activeComposerOp
+  activeComposerOp,
+  features = STANDARD_DEPLOYMENT_FEATURES,
 }: {
   previewPath: string;
   setPreviewPath: (path: string) => void;
@@ -58,7 +63,19 @@ export function FloatingDock({
   filesOpen?: boolean;
   onToggleFiles?: () => void;
   activeComposerOp?: import("../../composer/composer-output-parser").ComposerOperationState | null;
+  features?: DeploymentFeatures;
 }) {
+  const canShowNewMenu =
+    features.createProject ||
+    features.duplicateProject ||
+    features.importProject ||
+    (features.localFolderSync && Boolean(onOpenLocalFolder));
+  const canShowToolsGroup =
+    features.snapshots ||
+    features.configSettings ||
+    features.packages ||
+    features.apiTester ||
+    features.exportProject;
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
   const newButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -162,8 +179,8 @@ export function FloatingDock({
         aria-label="Playground Toolbar"
         className="fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none"
       >
-        {/* New Project Floating Menu Modal (Anchored to the left end of the floating bar) */}
-        {newMenuOpen ? (
+        {/* New Project Floating Menu Modal */}
+        {canShowNewMenu && newMenuOpen ? (
           <div
             ref={newMenuRef}
             id="new-project-menu"
@@ -172,74 +189,83 @@ export function FloatingDock({
             aria-label="New project options"
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <button
-              type="button"
-              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-              role="menuitem"
-              onClick={() => {
-                setNewMenuOpen(false);
-                if (onNewProject) {
-                  onNewProject();
-                } else {
-                  onReset();
-                }
-              }}
-            >
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-50 text-[#ff2d20] group-hover:bg-red-100/70 transition shrink-0">
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                </svg>
-              </div>
-              <div className="min-w-0 whitespace-nowrap">
-                <div className="text-xs font-semibold text-slate-900">New Project</div>
-                <div className="text-[11px] text-slate-500">Create a new Laravel project</div>
-              </div>
-            </button>
+            {features.createProject ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+                role="menuitem"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  if (onNewProject) {
+                    onNewProject();
+                  } else {
+                    onReset();
+                  }
+                }}
+              >
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-50 text-[#ff2d20] group-hover:bg-red-100/70 transition shrink-0">
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+                  </svg>
+                </div>
+                <div className="min-w-0 whitespace-nowrap">
+                  <div className="text-xs font-semibold text-slate-900">New Project</div>
+                  <div className="text-[11px] text-slate-500">Create a new Laravel project</div>
+                </div>
+              </button>
+            ) : null}
 
-            <button
-              type="button"
-              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-              role="menuitem"
-              onClick={() => {
-                setNewMenuOpen(false);
-                onDuplicate();
-              }}
-            >
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect width="13" height="13" x="9" y="9" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              </div>
-              <div className="min-w-0 whitespace-nowrap">
-                <div className="text-xs font-semibold text-slate-900">Duplicate Current</div>
-                <div className="text-[11px] text-slate-500">Clone workspace into snapshots</div>
-              </div>
-            </button>
+            {features.duplicateProject ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+                role="menuitem"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onDuplicate();
+                }}
+              >
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect width="13" height="13" x="9" y="9" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                </div>
+                <div className="min-w-0 whitespace-nowrap">
+                  <div className="text-xs font-semibold text-slate-900">Duplicate Current</div>
+                  <div className="text-[11px] text-slate-500">Clone workspace into snapshots</div>
+                </div>
+              </button>
+            ) : null}
 
-            <div className="my-1 border-t border-slate-100" />
+            {(features.createProject || features.duplicateProject) &&
+            (features.importProject || (features.localFolderSync && onOpenLocalFolder)) ? (
+              <div className="my-1 border-t border-slate-100" />
+            ) : null}
 
-            <button
-              type="button"
-              className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
-              role="menuitem"
-              onClick={() => {
-                setNewMenuOpen(false);
-                onOpenImport();
-              }}
-            >
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
-                </svg>
-              </div>
-              <div className="min-w-0 whitespace-nowrap">
-                <div className="text-xs font-semibold text-slate-900">Import ZIP</div>
-                <div className="text-[11px] text-slate-500">Load workspace archive</div>
-              </div>
-            </button>
+            {features.importProject ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
+                role="menuitem"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onOpenImport();
+                }}
+              >
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-100 text-slate-700 group-hover:bg-slate-200/70 transition shrink-0">
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
+                  </svg>
+                </div>
+                <div className="min-w-0 whitespace-nowrap">
+                  <div className="text-xs font-semibold text-slate-900">Import ZIP</div>
+                  <div className="text-[11px] text-slate-500">Load workspace archive</div>
+                </div>
+              </button>
+            ) : null}
 
-            {onOpenLocalFolder ? (
+            {features.localFolderSync && onOpenLocalFolder ? (
               <button
                 type="button"
                 className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-slate-800 hover:bg-slate-50 transition group"
@@ -296,24 +322,26 @@ export function FloatingDock({
         {/* Right side items */}
         <div className="flex items-center gap-1.5 shrink-0">
           {/* Layout Toggle Button */}
-          <button
-            className={`flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 transition ${
-              view === "split" ? "bg-[#ff2d20] text-white" : "bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white"
-            }`}
-            title={
-              view === "preview"
-                ? "Open Code Editor"
-                : view === "split"
-                  ? "Toggle Preview Pane (Maximize Code Editor)"
-                  : "Toggle Preview Pane (Split View)"
-            }
-            onClick={onToggleLayout}
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <rect width="18" height="14" x="3" y="5" rx="2" />
-              <path d="M12 5v14" />
-            </svg>
-          </button>
+          {features.splitView || features.codeEditor ? (
+            <button
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 transition ${
+                view === "split" ? "bg-[#ff2d20] text-white" : "bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white"
+              }`}
+              title={
+                view === "preview"
+                  ? "Open Code Editor"
+                  : view === "split"
+                    ? "Toggle Preview Pane (Maximize Code Editor)"
+                    : "Toggle Preview Pane (Split View)"
+              }
+              onClick={onToggleLayout}
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect width="18" height="14" x="3" y="5" rx="2" />
+                <path d="M12 5v14" />
+              </svg>
+            </button>
+          ) : null}
 
           {/* Minimize / Expand Row 2 Toggle Button */}
           <button
@@ -369,137 +397,147 @@ export function FloatingDock({
             }`}
           >
             {/* + New Button */}
-            <div className="relative shrink-0">
-              <button
-                ref={newButtonRef}
-                type="button"
-                className={`flex flex-col items-center justify-center rounded-xl px-3.5 py-1.5 text-white shadow-sm transition shrink-0 group min-w-[54px] ${
-                  newMenuOpen ? "bg-[#e02619] ring-2 ring-white/20" : "bg-[#ff2d20] hover:bg-[#e02619]"
-                }`}
-                title="New project options"
-                aria-haspopup="menu"
-                aria-expanded={newMenuOpen}
-                aria-controls="new-project-menu"
-                onClick={() => {
-                  setNewMenuOpen((v) => {
-                    const next = !v;
-                    if (next && activePanel) {
-                      setActivePanel(null);
-                    }
-                    return next;
-                  });
-                }}
-              >
-                <svg className="h-[18px] w-[18px] group-hover:scale-110 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
-                </svg>
-                <span className="text-[11px] font-bold tracking-tight mt-1">New</span>
-              </button>
-            </div>
-
-              {/* Context-aware Preview / Editor Toggle */}
-              {view === "preview" ? (
+            {canShowNewMenu ? (
+              <div className="relative shrink-0">
                 <button
-                  className="flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] text-slate-300 hover:bg-white/10 hover:text-white"
-                  title="Switch to Editor"
+                  ref={newButtonRef}
+                  type="button"
+                  className={`flex flex-col items-center justify-center rounded-xl px-3.5 py-1.5 text-white shadow-sm transition shrink-0 group min-w-[54px] ${
+                    newMenuOpen ? "bg-[#e02619] ring-2 ring-white/20" : "bg-[#ff2d20] hover:bg-[#e02619]"
+                  }`}
+                  title="New project options"
+                  aria-haspopup="menu"
+                  aria-expanded={newMenuOpen}
+                  aria-controls="new-project-menu"
                   onClick={() => {
-                    if (onSetEditor) onSetEditor();
-                    else onToggleLayout();
+                    setNewMenuOpen((v) => {
+                      const next = !v;
+                      if (next && activePanel) {
+                        setActivePanel(null);
+                      }
+                      return next;
+                    });
                   }}
                 >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75 22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3-4.5 16.5" />
+                  <svg className="h-[18px] w-[18px] group-hover:scale-110 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
                   </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Editor</span>
+                  <span className="text-[11px] font-bold tracking-tight mt-1">New</span>
                 </button>
-              ) : (
+              </div>
+            ) : null}
+
+              {/* Context-aware Preview / Editor Toggle */}
+              {features.codeEditor ? (
+                view === "preview" ? (
+                  <button
+                    className="flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] text-slate-300 hover:bg-white/10 hover:text-white"
+                    title="Switch to Editor"
+                    onClick={() => {
+                      if (onSetEditor) onSetEditor();
+                      else onToggleLayout();
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75 22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3-4.5 16.5" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Editor</span>
+                  </button>
+                ) : (
+                  <button
+                    className="flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] text-slate-300 hover:bg-white/10 hover:text-white"
+                    title="Switch to Preview"
+                    onClick={() => {
+                      if (onSetPreview) onSetPreview();
+                      else onToggleLayout();
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <rect width="20" height="14" x="2" y="3" rx="2" />
+                      <line x1="8" x2="16" y1="21" y2="21" />
+                      <line x1="12" x2="12" y1="17" y2="21" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Preview</span>
+                  </button>
+                )
+              ) : null}
+
+              {/* Database */}
+              {features.database ? (
                 <button
-                  className="flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] text-slate-300 hover:bg-white/10 hover:text-white"
-                  title="Switch to Preview"
+                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] ${
+                    activePanel === "database"
+                      ? "bg-white/20 text-white ring-1 ring-white/15"
+                      : "text-slate-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="SQLite Database Viewer"
                   onClick={() => {
-                    if (onSetPreview) onSetPreview();
-                    else onToggleLayout();
+                    togglePanel("database");
                   }}
                 >
                   <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <rect width="20" height="14" x="2" y="3" rx="2" />
-                    <line x1="8" x2="16" y1="21" y2="21" />
-                    <line x1="12" x2="12" y1="17" y2="21" />
+                    <ellipse cx="12" cy="5" rx="9" ry="3" />
+                    <path d="M3 5V19A9 3 0 0 0 21 19V5" />
+                    <path d="M3 12A9 3 0 0 0 21 12" />
                   </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Preview</span>
+                  <span className="text-[11px] font-medium tracking-tight mt-1">Database</span>
                 </button>
-              )}
-
-              {/* Database */}
-              <button
-                className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] ${
-                  activePanel === "database"
-                    ? "bg-white/20 text-white ring-1 ring-white/15"
-                    : "text-slate-300 hover:bg-white/10 hover:text-white"
-                }`}
-                title="SQLite Database Viewer"
-                onClick={() => {
-                  togglePanel("database");
-                }}
-              >
-                <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <ellipse cx="12" cy="5" rx="9" ry="3" />
-                  <path d="M3 5V19A9 3 0 0 0 21 19V5" />
-                  <path d="M3 12A9 3 0 0 0 21 12" />
-                </svg>
-                <span className="text-[11px] font-medium tracking-tight mt-1">Database</span>
-              </button>
+              ) : null}
 
               {/* Terminal */}
-              <button
-                className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] ${
-                  activePanel === "terminal"
-                    ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                    : "text-slate-300 hover:bg-white/10 hover:text-white"
-                }`}
-                title="Artisan & PHP Terminal"
-                onClick={() => {
-                  togglePanel("terminal");
-                }}
-              >
-                <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <polyline points="4 17 10 11 4 5" />
-                  <line x1="12" x2="20" y1="19" y2="19" />
-                </svg>
-                <span className="text-[11px] font-medium tracking-tight mt-1">Terminal</span>
-              </button>
+              {features.terminal ? (
+                <button
+                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[56px] ${
+                    activePanel === "terminal"
+                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                      : "text-slate-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="Artisan & PHP Terminal"
+                  onClick={() => {
+                    togglePanel("terminal");
+                  }}
+                >
+                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                    <polyline points="4 17 10 11 4 5" />
+                    <line x1="12" x2="20" y1="19" y2="19" />
+                  </svg>
+                  <span className="text-[11px] font-medium tracking-tight mt-1">Terminal</span>
+                </button>
+              ) : null}
 
               {/* Logs */}
-              <button
-                className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
-                  activePanel === "logs"
-                    ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                    : "text-slate-300 hover:bg-white/10 hover:text-white"
-                }`}
-                title="PHP error log"
-                onClick={() => {
-                  togglePanel("logs");
-                }}
-              >
-                <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <line x1="21" x2="14" y1="4" y2="4" />
-                  <line x1="10" x2="3" y1="4" y2="4" />
-                  <line x1="21" x2="12" y1="12" y2="12" />
-                  <line x1="8" x2="3" y1="12" y2="12" />
-                  <line x1="21" x2="16" y1="20" y2="20" />
-                  <line x1="12" x2="3" y1="20" y2="20" />
-                  <line x1="14" x2="14" y1="2" y2="6" />
-                  <line x1="8" x2="8" y1="10" y2="14" />
-                  <line x1="16" x2="16" y1="18" y2="22" />
-                </svg>
-                <span className="text-[11px] font-medium tracking-tight mt-1">Logs</span>
-              </button>
+              {features.logs ? (
+                <button
+                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
+                    activePanel === "logs"
+                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                      : "text-slate-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title="PHP error log"
+                  onClick={() => {
+                    togglePanel("logs");
+                  }}
+                >
+                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                    <line x1="21" x2="14" y1="4" y2="4" />
+                    <line x1="10" x2="3" y1="4" y2="4" />
+                    <line x1="21" x2="12" y1="12" y2="12" />
+                    <line x1="8" x2="3" y1="12" y2="12" />
+                    <line x1="21" x2="16" y1="20" y2="20" />
+                    <line x1="12" x2="3" y1="20" y2="20" />
+                    <line x1="14" x2="14" y1="2" y2="6" />
+                    <line x1="8" x2="8" y1="10" y2="14" />
+                    <line x1="16" x2="16" y1="18" y2="22" />
+                  </svg>
+                  <span className="text-[11px] font-medium tracking-tight mt-1">Logs</span>
+                </button>
+              ) : null}
 
-            {/* Divider */}
-            <div className="h-7 w-px bg-white/10 mx-1 shrink-0 self-center" />
-
-            {/* Tools Group: Tools Button + Expandable Secondary Actions */}
-            <div ref={toolsGroupRef} className="flex items-center shrink-0">
+            {/* Divider & Tools Group */}
+            {canShowToolsGroup ? (
+              <>
+                <div className="h-7 w-px bg-white/10 mx-1 shrink-0 self-center" />
+                <div ref={toolsGroupRef} className="flex items-center shrink-0">
               {/* Tools Button */}
               <button
                 className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
@@ -535,112 +573,124 @@ export function FloatingDock({
                 }`}
               >
                 {/* Snapshots */}
-                <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[64px] ${
-                    activePanel === "playgrounds"
-                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                      : "text-slate-300 hover:bg-white/10 hover:text-white"
-                  }`}
-                  title="Snapshots"
-                  onClick={() => {
-                    togglePanel("playgrounds");
-                  }}
-                >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <rect width="7" height="7" x="3" y="3" rx="1" />
-                    <rect width="7" height="7" x="14" y="3" rx="1" />
-                    <rect width="7" height="7" x="14" y="14" rx="1" />
-                    <rect width="7" height="7" x="3" y="14" rx="1" />
-                  </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Snapshots</span>
-                </button>
+                {features.snapshots ? (
+                  <button
+                    className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[64px] ${
+                      activePanel === "playgrounds"
+                        ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                    title="Snapshots"
+                    onClick={() => {
+                      togglePanel("playgrounds");
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <rect width="7" height="7" x="3" y="3" rx="1" />
+                      <rect width="7" height="7" x="14" y="3" rx="1" />
+                      <rect width="7" height="7" x="14" y="14" rx="1" />
+                      <rect width="7" height="7" x="3" y="14" rx="1" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Snapshots</span>
+                  </button>
+                ) : null}
 
                 {/* Config */}
-                <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
-                    activePanel === "config" || activePanel === "site-settings"
-                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                      : "text-slate-300 hover:bg-white/10 hover:text-white"
-                  }`}
-                  title="Playground Config"
-                  onClick={() => {
-                    togglePanel("config");
-                  }}
-                >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.324.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 0 1 0 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.954.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.57 6.57 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.28c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.02-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 0 1 0-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.281Z" />
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
-                  </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Config</span>
-                </button>
+                {features.configSettings ? (
+                  <button
+                    className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
+                      activePanel === "config" || activePanel === "site-settings"
+                        ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                    title="Playground Config"
+                    onClick={() => {
+                      togglePanel("config");
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.324.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 0 1 0 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.954.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.57 6.57 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.28c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.02-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 0 1 0-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.281Z" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Config</span>
+                  </button>
+                ) : null}
 
                 {/* Packages */}
-                <button
-                  className={`relative flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
-                    activePanel === "packages"
-                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                      : "text-slate-300 hover:bg-white/10 hover:text-white"
-                  }`}
-                  title={
-                    activeComposerOp && activeComposerOp.status === "running"
-                      ? `Composer operation in progress: ${activeComposerOp.type} ${activeComposerOp.packageName}`
-                      : "Composer Packages"
-                  }
-                  onClick={() => {
-                    togglePanel("packages");
-                  }}
-                >
-                  <div className="relative">
-                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                      <path strokeLinecap="round" strokeLinejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
-                    </svg>
-                    {activeComposerOp && activeComposerOp.status === "running" ? (
-                      <span className="absolute -top-1 -right-1 flex h-2 w-2">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
-                      </span>
-                    ) : null}
-                  </div>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Packages</span>
-                </button>
+                {features.packages ? (
+                  <button
+                    className={`relative flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
+                      activePanel === "packages"
+                        ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                    title={
+                      activeComposerOp && activeComposerOp.status === "running"
+                        ? `Composer operation in progress: ${activeComposerOp.type} ${activeComposerOp.packageName}`
+                        : "Composer Packages"
+                    }
+                    onClick={() => {
+                      togglePanel("packages");
+                    }}
+                  >
+                    <div className="relative">
+                      <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
+                      </svg>
+                      {activeComposerOp && activeComposerOp.status === "running" ? (
+                        <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Packages</span>
+                  </button>
+                ) : null}
 
                 {/* API Tester */}
-                <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
-                    activePanel === "api-tester"
-                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                      : "text-slate-300 hover:bg-white/10 hover:text-white"
-                  }`}
-                  title="API Tester"
-                  onClick={() => {
-                    togglePanel("api-tester");
-                  }}
-                >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
-                  </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">API Tester</span>
-                </button>
+                {features.apiTester ? (
+                  <button
+                    className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[58px] ${
+                      activePanel === "api-tester"
+                        ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                    title="API Tester"
+                    onClick={() => {
+                      togglePanel("api-tester");
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">API Tester</span>
+                  </button>
+                ) : null}
 
                 {/* Export */}
-                <button
-                  className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
-                    activePanel === "export"
-                      ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
-                      : "text-slate-300 hover:bg-white/10 hover:text-white"
-                  }`}
-                  title="Export Workspace"
-                  onClick={() => {
-                    togglePanel("export");
-                  }}
-                >
-                  <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 0 0 3 8.25v10.5A2.25 2.25 0 0 0 5.25 21h10.5A2.25 2.25 0 0 0 18 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
-                  </svg>
-                  <span className="text-[11px] font-medium tracking-tight mt-1">Export</span>
-                </button>
+                {features.exportProject ? (
+                  <button
+                    className={`flex flex-col items-center justify-center rounded-xl px-2.5 py-1.5 text-xs transition shrink-0 min-w-[54px] ${
+                      activePanel === "export"
+                        ? "bg-white/20 text-white ring-1 ring-white/15 font-semibold"
+                        : "text-slate-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                    title="Export Workspace"
+                    onClick={() => {
+                      togglePanel("export");
+                    }}
+                  >
+                    <svg className="h-[19px] w-[19px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 6H5.25A2.25 2.25 0 0 0 3 8.25v10.5A2.25 2.25 0 0 0 5.25 21h10.5A2.25 2.25 0 0 0 18 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
+                    </svg>
+                    <span className="text-[11px] font-medium tracking-tight mt-1">Export</span>
+                  </button>
+                ) : null}
               </div>
             </div>
+              </>
+            ) : null}
           </div>
         </div>
       </div>

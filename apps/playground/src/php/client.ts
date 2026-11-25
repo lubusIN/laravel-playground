@@ -671,8 +671,8 @@ async function create(): Promise<PlaygroundApi> {
           connectToServiceWorker().catch(() => {});
         }, 4_000);
       }
-    } catch {
-      // Preview won't work without a SW, but file operations should.
+    } catch (swErr) {
+      console.warn("[Playground] Service Worker registration failed:", swErr);
     }
   }
 
