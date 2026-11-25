@@ -238,6 +238,9 @@ export type PlaygroundApi = {
   clearSessionCookies?(): Promise<void>;
   isProjectLoggedOut?(): Promise<boolean>;
   setProjectLoggedOut?(loggedOut: boolean): Promise<void>;
+  setNetworkPolicy?(policy: any, projectId?: string): Promise<void>;
+  getNetworkPolicy?(): Promise<any>;
+  syncSwNetworkPolicy?(swPolicy: any): void;
 };
 
 let apiPromise: Promise<PlaygroundApi> | null = null;
@@ -248,6 +251,15 @@ let connectedScope: string | null = null;
 let connectedControllerScriptUrl: string | null = null;
 let lastConnectAttemptAt = 0;
 let reconnectTimerId: number | null = null;
+let latestSwNetworkPolicy: any = null;
+
+function emitNetworkEvent(entry: any) {
+  try {
+    window.dispatchEvent(new CustomEvent("lp:network-event", { detail: entry }));
+  } catch {
+    // ignore
+  }
+}
 
 function makeToken(): string {
   try {
@@ -314,6 +326,13 @@ async function create(): Promise<PlaygroundApi> {
     lastConnectAttemptAt = now;
     try {
       target.postMessage({ type: "playground/connect", scope: scopeValue, token: connectionToken });
+      if (latestSwNetworkPolicy) {
+        target.postMessage({
+          type: "playground/config",
+          scope: scopeValue,
+          networkPolicy: latestSwNetworkPolicy,
+        });
+      }
     } catch {
       // ignore
     }
@@ -326,6 +345,10 @@ async function create(): Promise<PlaygroundApi> {
     const data = event.data as any;
     if (data && data.type === "playground/log" && data.entry) {
       emitLog(data.entry as LogEntry);
+      return;
+    }
+    if (data && data.type === "playground/network-event" && data.entry) {
+      emitNetworkEvent(data.entry);
       return;
     }
     if (data && data.type === "playground/status" && data.status) {
@@ -382,6 +405,21 @@ async function create(): Promise<PlaygroundApi> {
     }
   });
   const api = consumeAPI<PlaygroundApi>(worker as any);
+  (api as any).syncSwNetworkPolicy = (swPolicy: any) => {
+    latestSwNetworkPolicy = swPolicy;
+    try {
+      const target = navigator.serviceWorker?.controller;
+      if (target) {
+        target.postMessage({
+          type: "playground/config",
+          ...(scopeValue ? { scope: scopeValue } : {}),
+          networkPolicy: swPolicy,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
   (api as any).onTerminalPrompt = (listener: (prompt: TerminalPromptEvent) => void) => {
     promptListeners.add(listener);
     return () => {
@@ -425,6 +463,10 @@ async function create(): Promise<PlaygroundApi> {
       }
       if (data && data.type === "playground/log" && data.entry) {
         emitLog(data.entry as LogEntry);
+        return;
+      }
+      if (data && data.type === "playground/network-event" && data.entry) {
+        emitNetworkEvent(data.entry);
         return;
       }
       if (!data || data.type !== "playground/request" || !data.requestId || !data.req) return;

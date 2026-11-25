@@ -1,5 +1,15 @@
 import { unzipSync } from "fflate";
 import type { PlaygroundApi } from "../php/client";
+import { normalizeAllowedOriginPattern } from "../../../../functions/_net_security.js";
+
+export const SUPPORTED_NETWORKING_MODES = ["disabled", "public", "restricted"] as const;
+export type NetworkingMode = (typeof SUPPORTED_NETWORKING_MODES)[number];
+
+export interface NetworkingConfig {
+  mode: NetworkingMode;
+  allowedOrigins?: string[];
+  allowWriteMethods?: boolean;
+}
 
 export const SUPPORTED_CONFIG_VERSION = 1;
 export const SUPPORTED_PHP_VERSIONS = ["8.3", "8.4"] as const;
@@ -115,6 +125,7 @@ export interface PlaygroundConfigV1 {
   };
   login?: LoginConfig;
   preview?: PreviewConfig;
+  networking?: NetworkingConfig;
 }
 
 export class PlaygroundConfigValidationError extends Error {
@@ -675,6 +686,54 @@ export function validatePlaygroundConfig(
     }
   }
 
+  // 9. Networking validation
+  let validatedNetworking: NetworkingConfig | undefined = undefined;
+  if ("networking" in obj && obj.networking !== undefined) {
+    if (!obj.networking || typeof obj.networking !== "object" || Array.isArray(obj.networking)) {
+      errors.push('Field "networking" must be an object.');
+    } else {
+      const n = obj.networking as Record<string, unknown>;
+      const rawMode = n.mode === undefined ? "disabled" : n.mode;
+      if (typeof rawMode !== "string" || !SUPPORTED_NETWORKING_MODES.includes(rawMode as NetworkingMode)) {
+        errors.push(
+          `Unsupported networking mode "${String(n.mode)}". Supported modes are: ${SUPPORTED_NETWORKING_MODES.join(", ")}.`
+        );
+      } else {
+        const mode = rawMode as NetworkingMode;
+        const normalizedOrigins: string[] = [];
+
+        if ("allowedOrigins" in n && n.allowedOrigins !== undefined) {
+          if (!Array.isArray(n.allowedOrigins)) {
+            errors.push('Field "networking.allowedOrigins" must be an array of origin strings.');
+          } else {
+            for (const entry of n.allowedOrigins) {
+              const check = normalizeAllowedOriginPattern(String(entry ?? ""));
+              if (!check.valid || !check.normalized) {
+                errors.push(`Invalid "networking.allowedOrigins" entry "${String(entry)}": ${check.error}`);
+              } else if (!normalizedOrigins.includes(check.normalized)) {
+                normalizedOrigins.push(check.normalized);
+              }
+            }
+          }
+        }
+
+        if (mode === "restricted" && normalizedOrigins.length === 0) {
+          errors.push('Networking mode "restricted" requires at least one valid origin in "networking.allowedOrigins".');
+        }
+
+        if ("allowWriteMethods" in n && n.allowWriteMethods !== undefined && typeof n.allowWriteMethods !== "boolean") {
+          errors.push('Field "networking.allowWriteMethods" must be a boolean.');
+        }
+
+        validatedNetworking = {
+          mode,
+          ...(normalizedOrigins.length > 0 ? { allowedOrigins: normalizedOrigins } : {}),
+          ...(typeof n.allowWriteMethods === "boolean" ? { allowWriteMethods: n.allowWriteMethods } : {}),
+        };
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return {
       valid: false,
@@ -692,6 +751,7 @@ export function validatePlaygroundConfig(
     setup: validatedSteps ? { steps: validatedSteps } : undefined,
     login: validatedLogin,
     preview: validatedPreview,
+    networking: validatedNetworking,
   };
 
   return {

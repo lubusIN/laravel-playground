@@ -1,3 +1,6 @@
+import { normalizeAllowedOriginPattern } from "../networking/networkPolicy";
+import type { NetworkingMode } from "./playgroundConfig";
+
 export type PlaygroundDeploymentMode = "standard" | "dedicated";
 
 export interface DedicatedRepositoryTarget {
@@ -6,10 +9,18 @@ export interface DedicatedRepositoryTarget {
   fullName: string;
 }
 
+export interface DeploymentNetworkingConfig {
+  mode: NetworkingMode;
+  approved: boolean;
+  allowedOrigins: string[];
+  allowWriteMethods: boolean;
+}
+
 export interface DeploymentConfig {
   mode: PlaygroundDeploymentMode;
   repository?: DedicatedRepositoryTarget;
   ref?: string;
+  networking?: DeploymentNetworkingConfig;
 }
 
 export interface DeploymentFeatures {
@@ -246,6 +257,53 @@ export function validateDeploymentConfig(
     errors.push(parsedRef.error);
   }
 
+  // Optional deployment-level networking approval for dedicated deployments
+  const rawNetMode = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_MODE").toLowerCase();
+  const rawNetApproved = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_APPROVED").toLowerCase();
+  const rawNetAllowedOrigins = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS");
+  const rawNetAllowWrites = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES").toLowerCase();
+
+  let netMode: NetworkingMode = "disabled";
+  if (rawNetMode === "" || rawNetMode === "disabled") {
+    netMode = rawNetApproved === "true" ? "public" : "disabled";
+  } else if (rawNetMode === "public" || rawNetMode === "restricted") {
+    netMode = rawNetMode;
+  } else {
+    errors.push(
+      `Invalid VITE_PLAYGROUND_NETWORKING_MODE "${rawNetMode}". Expected "disabled", "public", or "restricted".`
+    );
+  }
+
+  const parsedNetOrigins: string[] = [];
+  if (rawNetAllowedOrigins) {
+    for (const part of rawNetAllowedOrigins.split(",")) {
+      const check = normalizeAllowedOriginPattern(part);
+      if (!check.valid || !check.normalized) {
+        errors.push(`Invalid VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS entry "${part}": ${check.error}`);
+      } else {
+        parsedNetOrigins.push(check.normalized);
+      }
+    }
+  }
+  if (netMode === "restricted" && parsedNetOrigins.length === 0) {
+    errors.push(
+      'VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS is required when VITE_PLAYGROUND_NETWORKING_MODE is set to "restricted".'
+    );
+  }
+
+  const hasExplicitNetworkingEnv = Boolean(
+    rawNetMode || rawNetApproved || rawNetAllowedOrigins || rawNetAllowWrites
+  );
+  const netApproved = netMode !== "disabled" && rawNetApproved !== "false";
+  const deploymentNetworking: DeploymentNetworkingConfig | undefined = hasExplicitNetworkingEnv
+    ? {
+        mode: netMode,
+        approved: netApproved,
+        allowedOrigins: parsedNetOrigins,
+        allowWriteMethods: rawNetAllowWrites === "true",
+      }
+    : undefined;
+
   if (errors.length > 0 || !parsedRepo.valid || !parsedRef.valid) {
     return {
       valid: false,
@@ -253,6 +311,7 @@ export function validateDeploymentConfig(
         mode: "dedicated",
         repository: parsedRepo.valid ? parsedRepo.target : undefined,
         ref: parsedRef.valid ? parsedRef.ref : undefined,
+        ...(deploymentNetworking ? { networking: deploymentNetworking } : {}),
       },
       errors,
     };
@@ -264,6 +323,7 @@ export function validateDeploymentConfig(
       mode: "dedicated",
       repository: parsedRepo.target,
       ref: parsedRef.ref,
+      ...(deploymentNetworking ? { networking: deploymentNetworking } : {}),
     },
     errors: [],
   };

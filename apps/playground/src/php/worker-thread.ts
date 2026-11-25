@@ -3,6 +3,15 @@
 import { unzipSync, zipSync } from "fflate";
 import { loadWebRuntime } from "@php-wasm/web";
 import {
+  PHP_NET_PROXY_PREFIX,
+  ensurePhpNetworkingCa,
+  getWorkerNetworkPolicy,
+  installPhpWorkerFetchGuard,
+  setWorkerNetworkPolicy,
+  writePhpNetworkingFiles,
+} from "./phpNetworkingBridge";
+import type { EffectiveNetworkPolicy } from "../networking/networkPolicy";
+import {
   __private__dont__use,
   exposeAPI,
   HttpCookieStore,
@@ -1043,6 +1052,10 @@ type ExposedApi = {
   setSessionCookie(name: string, value: string): Promise<void>;
   getSessionCookies(): Promise<Record<string, string>>;
   clearSessionCookies(): Promise<void>;
+  isProjectLoggedOut(): Promise<boolean>;
+  setProjectLoggedOut(loggedOut: boolean): Promise<void>;
+  setNetworkPolicy(policy: EffectiveNetworkPolicy | null, projectId?: string): Promise<void>;
+  getNetworkPolicy(): Promise<EffectiveNetworkPolicy>;
 };
 
 const textEncoder = new TextEncoder();
@@ -1054,6 +1067,8 @@ const ORIGIN = self.location.origin;
 const BASE_URL = `${ORIGIN.replace(/\/+$/, "")}/preview/${SCOPE}`;
 const ABSOLUTE_URL = `${BASE_URL}/`;
 const PHP_ABSOLUTE_URL = `${ORIGIN.replace(/\/+$/, "")}/`;
+
+installPhpWorkerFetchGuard(ORIGIN);
 
 // Let the UI know the scope immediately (so it can wire the SW bridge).
 self.postMessage({ type: "playground/scope", scope: SCOPE, baseUrl: BASE_URL });
@@ -1084,13 +1099,19 @@ async function createPhpRuntime(version?: "8.3" | "8.4"): Promise<number> {
   const target = version || activePhpTargetVersion || "8.3";
   activePhpTargetVersion = target;
   cachedRuntimePhpVersion = target === "8.4" ? "8.4.17" : "8.3.30";
+  const { caRoot, caPem } = await ensurePhpNetworkingCa();
   return await loadWebRuntime(target, {
     withIntl: true,
+    tcpOverFetch: {
+      CAroot: caRoot,
+      corsProxyUrl: PHP_NET_PROXY_PREFIX,
+    },
     onPhpLoaderModuleLoaded: (loader) => {
       phpLoaderModule = loader;
     },
     emscriptenOptions: {
       onRuntimeInitialized: (module: any) => {
+        writePhpNetworkingFiles(module, caPem);
         try {
           if (module?.FS && typeof module.FS.unlink === "function") {
             const intlPath = "/internal/shared/extensions/intl.so";
@@ -2866,10 +2887,16 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
       });
 
       try {
+        const { caRoot, caPem } = await ensurePhpNetworkingCa();
         const childRuntimeId = await loadWebRuntime(activePhpTargetVersion, {
           withIntl: true,
+          tcpOverFetch: {
+            CAroot: caRoot,
+            corsProxyUrl: PHP_NET_PROXY_PREFIX,
+          },
           emscriptenOptions: {
             onRuntimeInitialized: (module: any) => {
+              writePhpNetworkingFiles(module, caPem);
               try {
                 if (module?.FS && typeof module.FS.unlink === "function") {
                   const intlPath = "/internal/shared/extensions/intl.so";
@@ -3654,6 +3681,8 @@ async function setCurrentProject(projectId: string, snapshotName?: string, sessi
     persistTimer = null;
   }
   currentOwnerProjectId = projectId;
+  // Reset active worker networking policy on project switch so permissions remain isolated per project
+  setWorkerNetworkPolicy(null, projectId || "default");
   if (sessionId) {
     currentSessionId = sessionId;
   }
@@ -6743,6 +6772,10 @@ if (!function_exists('svg')) {
   clearSessionCookies,
   isProjectLoggedOut,
   setProjectLoggedOut,
+  setNetworkPolicy: async (policy: EffectiveNetworkPolicy | null, projectId?: string) => {
+    setWorkerNetworkPolicy(policy, projectId || currentOwnerProjectId || "default");
+  },
+  getNetworkPolicy: async () => getWorkerNetworkPolicy(),
 };
 
 const [setReady] = exposeAPI(api);

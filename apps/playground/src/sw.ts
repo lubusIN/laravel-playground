@@ -1,5 +1,11 @@
 /// <reference lib="webworker" />
 
+import {
+  SlidingWindowRateLimiter,
+  evaluateOutboundRequestPolicy,
+  type SwScopeNetworkPolicy,
+} from "./networking/networkPolicy";
+
 type PlaygroundConnection = {
   clientId: string;
   token: string;
@@ -25,7 +31,114 @@ const pendingReplies = new Map<string, PendingReply>();
 const previewClients = new Map<string, { scope: string; basePath: string }>();
 
 let previewOutboundAllowlist = new Set<string>();
+const DEFAULT_SW_NETWORK_POLICY: SwScopeNetworkPolicy = {
+  mode: "disabled",
+  approved: false,
+  writeApproved: false,
+  allowedOrigins: [],
+  proxyEnabled: false,
+};
+let activeNetworkPolicy: SwScopeNetworkPolicy = DEFAULT_SW_NETWORK_POLICY;
+const scopeNetworkPolicies = new Map<string, SwScopeNetworkPolicy>();
+const swOutboundRateLimiter = new SlidingWindowRateLimiter({ maxRequests: 80, windowMs: 10_000 });
 const lastNeedConnectAt = new Map<string, number>();
+
+const PASSIVE_SUBRESOURCE_DESTINATIONS = new Set([
+  "image",
+  "style",
+  "font",
+  "audio",
+  "video",
+  "track",
+]);
+
+function normalizeSwNetworkPolicy(raw: any): SwScopeNetworkPolicy {
+  if (!raw || typeof raw !== "object") return DEFAULT_SW_NETWORK_POLICY;
+  const mode =
+    raw.mode === "public" || raw.mode === "restricted" || raw.mode === "disabled"
+      ? raw.mode
+      : "disabled";
+  const approved = Boolean(raw.approved) && mode !== "disabled";
+  const allowedOrigins = Array.isArray(raw.allowedOrigins)
+    ? raw.allowedOrigins.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  return {
+    mode,
+    approved,
+    writeApproved: Boolean(raw.writeApproved) && approved,
+    allowedOrigins,
+    proxyEnabled: approved && (raw.proxyEnabled !== false),
+  };
+}
+
+function getScopeNetworkPolicy(scope: string): SwScopeNetworkPolicy {
+  return scopeNetworkPolicies.get(scope) ?? activeNetworkPolicy;
+}
+
+async function emitAppNetworkEvent(payload: {
+  scope: string;
+  url: string;
+  method: string;
+  destination?: string;
+  status?: number;
+  blocked: boolean;
+  reason?: string;
+  source: "sw" | "proxy";
+  message: string;
+}) {
+  const clients = await self.clients.matchAll({ includeUncontrolled: true });
+  for (const c of clients) {
+    try {
+      const u = new URL((c as any).url ?? "", self.location.origin);
+      if (u.pathname.startsWith("/preview/")) continue;
+    } catch {
+      continue;
+    }
+    c.postMessage({
+      type: "playground/log",
+      entry: {
+        ts: new Date().toISOString(),
+        source: "sw",
+        level: payload.blocked ? "warn" : "info",
+        message: payload.message,
+        data: payload,
+      },
+    });
+    c.postMessage({
+      type: "playground/network-event",
+      entry: {
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        ...payload,
+      },
+    });
+  }
+}
+
+function buildIsolatedSubresourceHeaders(rawHeaders: Headers, stripEncoding = false): Headers {
+  const out = new Headers();
+  rawHeaders.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower === "set-cookie" || lower === "set-cookie2" || lower === "clear-site-data") return;
+    if (stripEncoding && (lower === "content-encoding" || lower === "content-length")) return;
+    out.set(key, value);
+  });
+  out.set("Cross-Origin-Embedder-Policy", "require-corp");
+  out.set("Cross-Origin-Resource-Policy", "cross-origin");
+  return out;
+}
+
+function makeBlockedResponse(message: string, status = 403): Response {
+  return new Response(message, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "X-Playground-Network-Blocked": "1",
+    },
+  });
+}
 
 function parsePreviewScopeFromPathname(pathname: string): { scope: string; basePath: string } | null {
   if (!pathname.startsWith("/preview/")) return null;
@@ -198,18 +311,33 @@ self.addEventListener("message", async (event: ExtendableMessageEvent) => {
       return;
     }
 
-    const raw = Array.isArray(data.previewOutboundAllowlist) ? data.previewOutboundAllowlist : [];
-    const next = new Set<string>();
-    for (const v of raw) {
-      if (typeof v !== "string") continue;
-      try {
-        const origin = new URL(v).origin;
-        if (origin && origin !== "null") next.add(origin);
-      } catch {
-        // ignore invalid
+    const raw = Array.isArray(data.previewOutboundAllowlist) ? data.previewOutboundAllowlist : null;
+    if (raw) {
+      const next = new Set<string>();
+      for (const v of raw) {
+        if (typeof v !== "string") continue;
+        try {
+          const origin = new URL(v).origin;
+          if (origin && origin !== "null") next.add(origin);
+        } catch {
+          // ignore invalid
+        }
+      }
+      previewOutboundAllowlist = next;
+    }
+
+    if ("networkPolicy" in data) {
+      const normalizedPolicy = normalizeSwNetworkPolicy(data.networkPolicy);
+      const targetScope = typeof data.scope === "string" && data.scope.trim() ? data.scope.trim() : null;
+      if (targetScope) {
+        scopeNetworkPolicies.set(targetScope, normalizedPolicy);
+      } else {
+        activeNetworkPolicy = normalizedPolicy;
+        for (const knownScope of connections.keys()) {
+          scopeNetworkPolicies.set(knownScope, normalizedPolicy);
+        }
       }
     }
-    previewOutboundAllowlist = next;
     return;
   }
 
@@ -277,6 +405,8 @@ self.addEventListener("fetch", (event: FetchEvent) => {
     url.pathname.includes("icu-74l") ||
     url.pathname.includes("php_8_4-asyncify") ||
     url.pathname.startsWith("/__composer_proxy__") ||
+    url.pathname.startsWith("/__net_proxy__") ||
+    url.pathname === "/__playground_deployment.json" ||
     url.pathname.startsWith("/__tools__/") ||
     url.pathname.endsWith(".dat") ||
     url.pathname.endsWith(".wasm") ||
@@ -362,34 +492,202 @@ self.addEventListener("fetch", (event: FetchEvent) => {
         previewClients.set(event.clientId, { scope, basePath });
       }
 
-      // Sandbox: outbound networking from the preview is blocked by default.
+      // Sandbox: outbound networking from preview is strictly gated by network policy.
       if (url.origin !== self.location.origin) {
         if (previewOutboundAllowlist.has(url.origin)) {
           return fetch(event.request);
         }
 
-        const clients = await self.clients.matchAll({ includeUncontrolled: true });
-        for (const c of clients) {
-          c.postMessage({
-            type: "playground/log",
-            entry: {
-              ts: new Date().toISOString(),
-              source: "sw",
-              level: "warn",
-              message: `blocked outbound request: ${url.toString()}`,
-              data: { url: url.toString(), method: event.request.method }
-            }
+        const policy = getScopeNetworkPolicy(scope);
+        const method = String(event.request.method || "GET").toUpperCase();
+        const evalResult = evaluateOutboundRequestPolicy(url, method, policy);
+
+        if (!evalResult.allowed) {
+          const reasonMsg = evalResult.error || "Outbound networking is disabled for this Playground project.";
+          await emitAppNetworkEvent({
+            scope,
+            url: url.toString(),
+            method,
+            destination: event.request.destination,
+            blocked: true,
+            reason: evalResult.reason,
+            source: "sw",
+            message: `blocked outbound request (${evalResult.reason || "denied"}): ${url.toString()}`,
           });
+          return makeBlockedResponse(reasonMsg, 403);
         }
 
-        return new Response("Outbound networking is disabled in this playground (MVP).", {
-          status: 403,
-          headers: {
-            "content-type": "text/plain; charset=utf-8",
-            "Cross-Origin-Embedder-Policy": "require-corp",
-            "Cross-Origin-Resource-Policy": "cross-origin"
+        const rateCheck = swOutboundRateLimiter.check(scope);
+        if (!rateCheck.allowed) {
+          await emitAppNetworkEvent({
+            scope,
+            url: url.toString(),
+            method,
+            destination: event.request.destination,
+            blocked: true,
+            reason: "rate_limited",
+            source: "sw",
+            message: `rate-limited outbound request: ${url.toString()}`,
+          });
+          return makeBlockedResponse("Outbound request rate limit exceeded. Please try again shortly.", 429);
+        }
+
+        // Handle approved external navigations cleanly without breaking COEP fetch rules
+        if (event.request.mode === "navigate") {
+          await emitAppNetworkEvent({
+            scope,
+            url: url.toString(),
+            method,
+            destination: "document",
+            status: 302,
+            blocked: false,
+            source: "sw",
+            message: `allowed outbound navigation: ${url.toString()}`,
+          });
+          return Response.redirect(url.toString(), 302);
+        }
+
+        const reqBody =
+          method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE"
+            ? new Uint8Array(await event.request.clone().arrayBuffer())
+            : undefined;
+        const forwardHeaders = new Headers();
+        const ct = event.request.headers.get("content-type");
+        if (ct) forwardHeaders.set("Content-Type", ct);
+        const accept = event.request.headers.get("accept");
+        if (accept) forwardHeaders.set("Accept", accept);
+
+        // 1. Prefer native browser CORS networking (returns non-opaque Response with CORP header for COEP)
+        try {
+          const controller = new AbortController();
+          const timer = self.setTimeout(() => controller.abort(), 10_000);
+          let upstreamRes: Response;
+          try {
+            upstreamRes = await fetch(url.toString(), {
+              method,
+              headers: forwardHeaders,
+              body: reqBody,
+              mode: "cors",
+              credentials: "omit",
+              cache: event.request.cache === "only-if-cached" ? "default" : event.request.cache,
+              redirect: "follow",
+              signal: controller.signal,
+            });
+          } finally {
+            self.clearTimeout(timer);
           }
-        });
+
+          if (upstreamRes.url) {
+            const finalEval = evaluateOutboundRequestPolicy(upstreamRes.url, method, policy);
+            if (!finalEval.allowed) {
+              await emitAppNetworkEvent({
+                scope,
+                url: upstreamRes.url,
+                method,
+                destination: event.request.destination,
+                blocked: true,
+                reason: finalEval.reason,
+                source: "sw",
+                message: `blocked outbound redirect destination: ${upstreamRes.url}`,
+              });
+              return makeBlockedResponse(finalEval.error || "Redirected destination is blocked.", 403);
+            }
+          }
+
+          const clHeader = upstreamRes.headers.get("content-length");
+          if (clHeader && Number.parseInt(clHeader, 10) > 5 * 1024 * 1024) {
+            return makeBlockedResponse("Outbound resource exceeds 5 MiB size limit.", 413);
+          }
+
+          const nullBodyStatus = [101, 204, 205, 304].includes(upstreamRes.status) || method === "HEAD";
+          const resBody = nullBodyStatus ? null : upstreamRes.body;
+          const headers = buildIsolatedSubresourceHeaders(upstreamRes.headers, true);
+
+          await emitAppNetworkEvent({
+            scope,
+            url: url.toString(),
+            method,
+            destination: event.request.destination,
+            status: upstreamRes.status,
+            blocked: false,
+            source: "sw",
+            message: `loaded outbound resource (${upstreamRes.status}): ${url.toString()}`,
+          });
+
+          return new Response(resBody, {
+            status: upstreamRes.status,
+            statusText: upstreamRes.statusText,
+            headers,
+          });
+        } catch (directErr) {
+          // 2. Fallback to hardened server-side proxy ONLY for safe GET/HEAD passive subresources (images, CSS, fonts)
+          //    when upstream lacks CORS/CORP headers required by COEP: require-corp.
+          //    JS fetch()/XHR stays strictly subject to browser CORS and is never bypassed via proxy.
+          const isPassive =
+            PASSIVE_SUBRESOURCE_DESTINATIONS.has(event.request.destination) &&
+            (method === "GET" || method === "HEAD");
+
+          if (isPassive && policy.proxyEnabled) {
+            try {
+              const proxyHeaders = new Headers({
+                "X-Playground-Net-Request": "1",
+                "X-Playground-Net-Purpose": "resource",
+              });
+              if (policy.mode === "restricted" && policy.allowedOrigins.length > 0) {
+                proxyHeaders.set("X-Playground-Allowed-Origins", policy.allowedOrigins.join(","));
+              }
+              if (accept) proxyHeaders.set("Accept", accept);
+
+              const proxyRes = await fetch(
+                `/__net_proxy__?url=${encodeURIComponent(url.toString())}`,
+                {
+                  method,
+                  headers: proxyHeaders,
+                  credentials: "same-origin",
+                }
+              );
+
+              const nullBodyStatus = [101, 204, 205, 304].includes(proxyRes.status) || method === "HEAD";
+              const headers = buildIsolatedSubresourceHeaders(proxyRes.headers, true);
+
+              await emitAppNetworkEvent({
+                scope,
+                url: url.toString(),
+                method,
+                destination: event.request.destination,
+                status: proxyRes.status,
+                blocked: !proxyRes.ok && proxyRes.status === 403,
+                reason: proxyRes.status === 403 ? "proxy_policy_blocked" : undefined,
+                source: "proxy",
+                message: `loaded outbound resource via proxy (${proxyRes.status}): ${url.toString()}`,
+              });
+
+              return new Response(nullBodyStatus ? null : proxyRes.body, {
+                status: proxyRes.status,
+                statusText: proxyRes.statusText,
+                headers,
+              });
+            } catch {
+              // fall through to 502 error response
+            }
+          }
+
+          await emitAppNetworkEvent({
+            scope,
+            url: url.toString(),
+            method,
+            destination: event.request.destination,
+            blocked: true,
+            reason: "cors_or_network_error",
+            source: "sw",
+            message: `outbound request failed (CORS or network error): ${url.toString()}`,
+          });
+
+          return makeBlockedResponse(
+            `Outbound request to ${url.origin} failed: ${directErr instanceof Error ? directErr.message : "CORS or network error"}`,
+            502
+          );
+        }
       }
 
       // Keep iframe navigations scoped: if a navigation goes to an unscoped same-origin URL

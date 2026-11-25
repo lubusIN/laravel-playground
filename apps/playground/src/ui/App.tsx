@@ -126,6 +126,22 @@ import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { BlueprintModal } from "./components/BlueprintModal";
 import { EmailModal } from "./components/EmailModal";
 import { SiteSettingsModal } from "./components/SiteSettingsModal";
+import {
+  NetworkPermissionModal,
+  type NetworkPermissionPromptState,
+} from "./components/NetworkPermissionModal";
+import {
+  getProjectNetworkPermission,
+  resolveEffectiveNetworkPolicy,
+  revokeProjectNetworkPermission,
+  setDedicatedNetworkRevoked,
+  setProjectNetworkPermission,
+  toSwNetworkPolicy,
+  type EffectiveNetworkPolicy,
+  type NetworkLogEntry,
+  type NetworkingConfig,
+  type NetworkingMode,
+} from "../networking/networkPolicy";
 import { DependencyRecoveryCard } from "./components/DependencyRecoveryCard";
 import { PreviewErrorCard } from "./components/PreviewErrorCard";
 import { ExportModal } from "./components/ExportModal";
@@ -351,6 +367,13 @@ export function App() {
   const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
   const autoSaveTimerRef = useRef<number | null>(null);
   const [activeFloatingPanel, setActiveFloatingPanel] = useState<FloatingPanelKind>(null);
+  const [activeRepoNetworking, setActiveRepoNetworking] = useState<NetworkingConfig | null>(null);
+  const [networkPermissionRevision, setNetworkPermissionRevision] = useState(0);
+  const [networkLogs, setNetworkLogs] = useState<NetworkLogEntry[]>([]);
+  const [networkPermissionPrompt, setNetworkPermissionPrompt] =
+    useState<NetworkPermissionPromptState | null>(null);
+  const promptedNetworkProjectsRef = useRef<Set<string>>(new Set());
+  const promptedWriteProjectsRef = useRef<Set<string>>(new Set());
 
   const [selectedPath, setSelectedPath] = useState<string>(() =>
     initialWsState?.activeFile || "/workspace/routes/web.php"
@@ -771,6 +794,190 @@ export function App() {
     } catch {
       // ignore
     }
+  }
+
+  const activeTargetRepoFullName = useMemo(() => {
+    const rec = projectRecords.find((r) => r.id === activeProjectId);
+    if (rec?.gitHubRepo?.owner && rec?.gitHubRepo?.repo) {
+      return `${rec.gitHubRepo.owner}/${rec.gitHubRepo.repo}`;
+    }
+    return deploymentConfig.repository?.fullName ?? undefined;
+  }, [projectRecords, activeProjectId, deploymentConfig.repository]);
+
+  const effectiveNetworkPolicy: EffectiveNetworkPolicy = useMemo(
+    () =>
+      resolveEffectiveNetworkPolicy({
+        deploymentConfig,
+        repoConfig: activeRepoNetworking,
+        projectId: activeProjectId,
+        targetRepoFullName: activeTargetRepoFullName,
+      }),
+    [deploymentConfig, activeRepoNetworking, activeProjectId, activeTargetRepoFullName, networkPermissionRevision]
+  );
+
+  useEffect(() => {
+    if (!api) return;
+    const swPolicy = toSwNetworkPolicy(effectiveNetworkPolicy);
+    api.syncSwNetworkPolicy?.(swPolicy);
+    api.setNetworkPolicy?.(effectiveNetworkPolicy, activeProjectId ?? undefined).catch(() => {});
+  }, [api, effectiveNetworkPolicy, activeProjectId]);
+
+  useEffect(() => {
+    if (appScreen !== "workspace" || isDedicatedMode || !activeProjectId) return;
+    if (!effectiveNetworkPolicy.needsPermissionPrompt) return;
+    if (getProjectNetworkPermission(activeProjectId)) return;
+    if (promptedNetworkProjectsRef.current.has(activeProjectId)) return;
+    promptedNetworkProjectsRef.current.add(activeProjectId);
+    setNetworkPermissionPrompt({
+      kind: "access",
+      projectId: activeProjectId,
+      projectName,
+      requestedMode:
+        effectiveNetworkPolicy.requestedMode === "restricted" &&
+        effectiveNetworkPolicy.requestedOrigins.length > 0
+          ? "restricted"
+          : "public",
+      requestedOrigins: effectiveNetworkPolicy.requestedOrigins,
+    });
+  }, [appScreen, isDedicatedMode, activeProjectId, projectName, effectiveNetworkPolicy]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onNetworkEvent = (event: Event) => {
+      const detail = (event as CustomEvent<NetworkLogEntry>).detail;
+      if (!detail || !detail.url) return;
+      setNetworkLogs((prev) => [detail, ...prev].slice(0, 50));
+
+      if (!detail.blocked || isDedicatedMode) return;
+      const pid = activeProjectIdRef.current || activeProjectId;
+      if (!pid) return;
+
+      if (
+        (detail.reason === "policy_disabled" || detail.reason === "permission_required") &&
+        !getProjectNetworkPermission(pid) &&
+        !promptedNetworkProjectsRef.current.has(pid)
+      ) {
+        promptedNetworkProjectsRef.current.add(pid);
+        setNetworkPermissionPrompt({
+          kind: "access",
+          projectId: pid,
+          projectName,
+          requestedMode:
+            effectiveNetworkPolicy.requestedMode === "restricted" &&
+            effectiveNetworkPolicy.requestedOrigins.length > 0
+              ? "restricted"
+              : "public",
+          requestedOrigins: effectiveNetworkPolicy.requestedOrigins,
+          sampleUrl: detail.url,
+        });
+      } else if (
+        detail.reason === "write_approval_required" &&
+        effectiveNetworkPolicy.approved &&
+        !effectiveNetworkPolicy.writeApproved &&
+        !promptedWriteProjectsRef.current.has(pid)
+      ) {
+        promptedWriteProjectsRef.current.add(pid);
+        setNetworkPermissionPrompt({
+          kind: "write",
+          projectId: pid,
+          projectName,
+          requestedMode: effectiveNetworkPolicy.effectiveMode,
+          requestedOrigins: effectiveNetworkPolicy.allowedOrigins,
+          method: detail.method,
+          sampleUrl: detail.url,
+        });
+      }
+    };
+
+    window.addEventListener("lp:network-event", onNetworkEvent as EventListener);
+    return () => {
+      window.removeEventListener("lp:network-event", onNetworkEvent as EventListener);
+    };
+  }, [isDedicatedMode, activeProjectId, projectName, effectiveNetworkPolicy]);
+
+  function handleUpdateNetworkPolicy(update: {
+    mode: NetworkingMode;
+    allowedOrigins?: string[];
+    writeApproved?: boolean;
+    remember?: boolean;
+  }) {
+    const pid = activeProjectIdRef.current || activeProjectId;
+    if (isDedicatedMode) {
+      if (update.mode === "disabled") {
+        setDedicatedNetworkRevoked(true, true);
+      } else {
+        setDedicatedNetworkRevoked(false, true);
+      }
+    }
+    if (pid) {
+      if (update.mode === "disabled") {
+        setProjectNetworkPermission({
+          projectId: pid,
+          mode: "disabled",
+          allowedOrigins: [],
+          decision: "denied",
+          writeApproved: false,
+          remember: update.remember ?? true,
+        });
+      } else {
+        setProjectNetworkPermission({
+          projectId: pid,
+          mode: update.mode,
+          allowedOrigins: update.allowedOrigins ?? [],
+          decision: "granted",
+          writeApproved: Boolean(update.writeApproved),
+          remember: update.remember ?? true,
+        });
+      }
+    }
+    setNetworkPermissionRevision((v) => v + 1);
+    schedulePreviewReload();
+  }
+
+  function handleRevokeNetworkPermission() {
+    const pid = activeProjectIdRef.current || activeProjectId;
+    if (isDedicatedMode) {
+      setDedicatedNetworkRevoked(true, true);
+    }
+    if (pid) {
+      revokeProjectNetworkPermission(pid);
+    }
+    setNetworkPermissionRevision((v) => v + 1);
+    schedulePreviewReload();
+  }
+
+  function handleRestoreDedicatedNetwork() {
+    setDedicatedNetworkRevoked(false, true);
+    const pid = activeProjectIdRef.current || activeProjectId;
+    if (pid) {
+      revokeProjectNetworkPermission(pid);
+    }
+    setNetworkPermissionRevision((v) => v + 1);
+    schedulePreviewReload();
+  }
+
+  async function syncWorkspaceConfigAndNetworking(
+    targetApi: PlaygroundApi,
+    opts?: {
+      projectId?: string | null;
+      repoFullName?: string;
+      preloadedNetworking?: NetworkingConfig | null;
+    }
+  ) {
+    let repoNet: NetworkingConfig | null = opts?.preloadedNetworking ?? null;
+    if (!repoNet) {
+      const discovered = await discoverPlaygroundConfigFromWorkspace(targetApi).catch(() => null);
+      repoNet = discovered?.config?.networking ?? null;
+    }
+    setActiveRepoNetworking(repoNet);
+    const policy = resolveEffectiveNetworkPolicy({
+      deploymentConfig,
+      repoConfig: repoNet,
+      projectId: opts?.projectId ?? activeProjectIdRef.current,
+      targetRepoFullName: opts?.repoFullName ?? deploymentConfig.repository?.fullName ?? undefined,
+    });
+    targetApi.syncSwNetworkPolicy?.(toSwNetworkPolicy(policy));
+    await targetApi.setNetworkPolicy?.(policy, opts?.projectId ?? undefined).catch(() => {});
   }
 
   async function clearPlaygroundData() {
@@ -1267,6 +1474,10 @@ export function App() {
           }
 
           await detectAndSyncProjectEnvironment(proj.id).catch(() => {});
+          await syncWorkspaceConfigAndNetworking(a, {
+            projectId: proj.id,
+            repoFullName: proj.gitHubRepo ? `${proj.gitHubRepo.owner}/${proj.gitHubRepo.repo}` : undefined,
+          }).catch(() => {});
           const cachedProjBrand = await getCachedProjectBranding(proj.id).catch(() => null);
           if (cachedProjBrand) {
             setActiveBranding(cachedProjBrand);
@@ -2229,6 +2440,8 @@ export function App() {
     await api.reset();
     nodeRuntime.cleanProject().catch(() => {});
     setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
+    setActiveRepoNetworking(null);
+    setNetworkLogs([]);
     await refreshProjectName(api);
     const s = await api.getStatus();
     setStatus(s);
@@ -2610,6 +2823,7 @@ export function App() {
         await api.endProjectTransition().catch(() => {});
       }
       detectAndSyncProjectEnvironment(newId).catch(() => {});
+      syncWorkspaceConfigAndNetworking(api, { projectId: newId }).catch(() => {});
       resolveBrandingFromWorkspace({
         api,
         deploymentConfig,
@@ -2943,6 +3157,11 @@ export function App() {
           const wsConfigDiscovery = await discoverPlaygroundConfigFromWorkspace(activeApi).catch(() => null);
           const parsedPlaygroundCfg = wsConfigDiscovery?.config ?? null;
           const loginCfg = parsedPlaygroundCfg?.login ?? null;
+          await syncWorkspaceConfigAndNetworking(activeApi, {
+            projectId: savedProject.id,
+            repoFullName: `${params.owner}/${params.repo}`,
+            preloadedNetworking: parsedPlaygroundCfg?.networking ?? null,
+          }).catch(() => {});
 
           if (!resolvedBrandingSnapshot || resolvedBrandingSnapshot.source === "default") {
             const wsBranding = await resolveBrandingFromWorkspace({
@@ -3289,6 +3508,12 @@ export function App() {
           new Promise<void>((resolve) => setTimeout(resolve, 2000))
         ]);
       }
+
+      await syncWorkspaceConfigAndNetworking(activeApi, {
+        projectId: newProjectId,
+        repoFullName: `${params.owner}/${params.repo}`,
+        preloadedNetworking: analysis.playgroundConfig?.networking ?? null,
+      }).catch(() => {});
 
       const finalStatus = await activeApi.getStatus();
       setStatus(finalStatus);
@@ -4279,6 +4504,13 @@ export function App() {
         );
       }
       await detectAndSyncProjectEnvironment(targetProject.id);
+      await syncWorkspaceConfigAndNetworking(api, {
+        projectId: targetProject.id,
+        repoFullName: targetProject.gitHubRepo
+          ? `${targetProject.gitHubRepo.owner}/${targetProject.gitHubRepo.repo}`
+          : undefined,
+      }).catch(() => {});
+      setNetworkLogs([]);
 
       const cachedSwitchBrand = await getCachedProjectBranding(targetProject.id).catch(() => null);
       if (cachedSwitchBrand) {
@@ -4514,6 +4746,10 @@ export function App() {
       fileChangeNotifier.clearProject(targetRecord.id);
       removeLocalFolderHandle(targetRecord.id).catch(() => {});
       deleteCachedProjectBranding(targetRecord.id).catch(() => {});
+      revokeProjectNetworkPermission(targetRecord.id);
+      promptedNetworkProjectsRef.current.delete(targetRecord.id);
+      promptedWriteProjectsRef.current.delete(targetRecord.id);
+      setNetworkPermissionRevision((v) => v + 1);
       if (wasActive && localFolderSync.isLinked()) {
         localFolderSync.detach();
       }
@@ -4563,6 +4799,7 @@ export function App() {
             setIframeKey((k) => k + 1);
             await loadFile(api, targetFile, { discardCurrentBuffer: true, setAsOnlyTab: true });
             refreshChanges().catch(() => {});
+            syncWorkspaceConfigAndNetworking(api, { projectId: nextProject.id }).catch(() => {});
             schedulePreviewReload();
             const cachedNextBrand = await getCachedProjectBranding(nextProject.id).catch(() => null);
             if (cachedNextBrand) {
@@ -4581,6 +4818,8 @@ export function App() {
         } else {
           // No remaining projects: clear active references and return to Welcome screen
           setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
+          setActiveRepoNetworking(null);
+          setNetworkLogs([]);
           setActiveProjectIdState(null);
           if (typeof window !== "undefined" && window.localStorage) {
             window.localStorage.removeItem(STORAGE_KEY_ACTIVE_PROJECT_ID);
@@ -4788,6 +5027,7 @@ export function App() {
 
       const s = await a.getStatus();
       setStatus(s);
+      syncWorkspaceConfigAndNetworking(a, { projectId: newId }).catch(() => {});
       resolveBrandingFromWorkspace({
         api: a,
         deploymentConfig,
@@ -5778,7 +6018,8 @@ export function App() {
   useEffect(() => {
     if (!swControlled) return;
     syncPreviewOutboundAllowlist(remoteToolingConfig);
-  }, [remoteToolingConfig, swControlled]);
+    api?.syncSwNetworkPolicy?.(toSwNetworkPolicy(effectiveNetworkPolicy));
+  }, [remoteToolingConfig, swControlled, api, effectiveNetworkPolicy]);
 
   // Immediate preview error listener from Service Worker / PHP request bridge:
   // Shows PreviewErrorCard instantly upon HTTP 500 response without waiting for iframe DOM rendering.
@@ -6594,6 +6835,13 @@ export function App() {
           onToggleAutoRefresh={handleToggleAutoRefresh}
           autoBuild={autoBuildEnabled}
           onToggleAutoBuild={handleToggleAutoBuild}
+          networkPolicy={effectiveNetworkPolicy}
+          isDedicatedMode={isDedicatedMode}
+          onRevokeNetworkPermission={handleRevokeNetworkPermission}
+          onOpenNetworkSettings={() => {
+            setActiveFloatingPanel(null);
+            setSiteSettingsOpen(true);
+          }}
           onClose={() => setActiveFloatingPanel(null)}
           onApply={async (params) => {
             if (params.phpVersion && (params.phpVersion === "8.3" || params.phpVersion === "8.4")) {
@@ -6602,7 +6850,16 @@ export function App() {
                 await handleSwitchPhpVersion(params.phpVersion as "8.3" | "8.4");
               }
             }
-            schedulePreviewReload();
+            if (params.networkMode || typeof params.allowNetwork === "boolean") {
+              handleUpdateNetworkPolicy({
+                mode: params.networkMode ?? (params.allowNetwork ? "public" : "disabled"),
+                allowedOrigins: params.networkAllowedOrigins,
+                writeApproved: params.networkWriteApproved,
+                remember: true,
+              });
+            } else {
+              schedulePreviewReload();
+            }
           }}
           onReset={features.createProject ? () => reset().catch(() => {}) : undefined}
           onClearData={() => clearPlaygroundData().catch(() => {})}
@@ -6947,6 +7204,12 @@ export function App() {
         swControlled={swControlled}
         swStale={swStale}
         swActiveByPing={swActiveByPing}
+        networkPolicy={effectiveNetworkPolicy}
+        networkLogs={networkLogs}
+        isDedicatedMode={isDedicatedMode}
+        onUpdateNetworkPolicy={handleUpdateNetworkPolicy}
+        onRevokeNetworkPermission={handleRevokeNetworkPermission}
+        onRestoreDedicatedNetwork={handleRestoreDedicatedNetwork}
         onClose={() => setSiteSettingsOpen(false)}
         onOpenComposer={() => {
           if (!features.packages) return;
@@ -6973,6 +7236,60 @@ export function App() {
         }}
         onExportFullZip={(opts) => exportZip(opts)}
         onExportCleanZip={() => exportCleanZip()}
+      />
+
+      <NetworkPermissionModal
+        prompt={networkPermissionPrompt}
+        onAllowAccess={({ mode, allowedOrigins, remember }) => {
+          const targetProjectId = networkPermissionPrompt?.projectId || activeProjectId;
+          setNetworkPermissionPrompt(null);
+          if (targetProjectId) {
+            setProjectNetworkPermission({
+              projectId: targetProjectId,
+              mode,
+              allowedOrigins,
+              decision: "granted",
+              writeApproved: false,
+              remember,
+            });
+            setNetworkPermissionRevision((v) => v + 1);
+            schedulePreviewReload();
+          }
+        }}
+        onDenyAccess={(remember) => {
+          const targetProjectId = networkPermissionPrompt?.projectId || activeProjectId;
+          setNetworkPermissionPrompt(null);
+          if (targetProjectId) {
+            setProjectNetworkPermission({
+              projectId: targetProjectId,
+              mode: "disabled",
+              allowedOrigins: [],
+              decision: "denied",
+              writeApproved: false,
+              remember,
+            });
+            setNetworkPermissionRevision((v) => v + 1);
+          }
+        }}
+        onAllowWrite={(remember) => {
+          const targetProjectId = networkPermissionPrompt?.projectId || activeProjectId;
+          const prev = networkPermissionPrompt;
+          setNetworkPermissionPrompt(null);
+          if (targetProjectId && prev) {
+            setProjectNetworkPermission({
+              projectId: targetProjectId,
+              mode: prev.requestedMode === "restricted" ? "restricted" : "public",
+              allowedOrigins: prev.requestedOrigins,
+              decision: "granted",
+              writeApproved: true,
+              remember,
+            });
+            setNetworkPermissionRevision((v) => v + 1);
+          }
+        }}
+        onDenyWrite={() => {
+          setNetworkPermissionPrompt(null);
+        }}
       />
 
       <ApiTesterModal

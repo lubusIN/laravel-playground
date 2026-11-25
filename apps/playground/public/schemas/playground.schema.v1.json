@@ -195,6 +195,32 @@
           "description": "Initial layout view when the workspace opens."
         }
       }
+    },
+    "networking": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional outbound runtime networking request policy. Defaults to 'disabled'. Repository configuration alone never grants permission in untrusted deployments.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["disabled", "public", "restricted"],
+          "default": "disabled",
+          "description": "Outbound networking mode: 'disabled' blocks all external requests, 'public' allows supported public internet requests once approved, 'restricted' limits requests to allowedOrigins."
+        },
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https?://(\\*\\.)?[a-zA-Z0-9.-]+(:[0-9]+)?$"
+          },
+          "description": "Approved public origin patterns (e.g. 'https://api.example.com' or 'https://*.example.com') required when mode is 'restricted'."
+        },
+        "allowWriteMethods": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether external write operations (POST, PUT, PATCH, DELETE) are requested. Requires separate explicit user or deployment approval."
+        }
+      }
     }
   }
 }

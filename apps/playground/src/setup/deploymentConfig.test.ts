@@ -345,6 +345,28 @@ describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
       expect(html).toContain("Retry Setup");
       expect(html).not.toContain("Open Playground");
     });
+
+    it("parses dedicated deployment networking approval env variables", () => {
+      const publicApproved = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_NETWORKING_MODE: "public",
+      });
+      expect(publicApproved.valid).toBe(true);
+      expect(publicApproved.config.networking).toEqual({
+        mode: "public",
+        approved: true,
+        allowedOrigins: [],
+        allowWriteMethods: false,
+      });
+
+      const restrictedInvalid = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_NETWORKING_MODE: "restricted",
+      });
+      expect(restrictedInvalid.valid).toBe(false);
+    });
   });
 });
 

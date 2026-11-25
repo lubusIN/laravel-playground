@@ -1,8 +1,14 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import type { PlaygroundApi, PlaygroundStatus, PhpPlatform } from "../../php/client";
 import { ModalTitle } from "./ModalTitle";
 import { useBranding } from "../branding/BrandingContext";
 import { PoweredByPlayground, ProductLogo } from "./Brand";
+import {
+  normalizeAllowedOriginPattern,
+  type EffectiveNetworkPolicy,
+  type NetworkLogEntry,
+  type NetworkingMode,
+} from "../../networking/networkPolicy";
 
 export function SiteSettingsModal({
   open,
@@ -11,6 +17,12 @@ export function SiteSettingsModal({
   swControlled,
   swStale,
   swActiveByPing,
+  networkPolicy,
+  networkLogs = [],
+  isDedicatedMode = false,
+  onUpdateNetworkPolicy,
+  onRevokeNetworkPermission,
+  onRestoreDedicatedNetwork,
   onClose,
   onOpenComposer,
   onOpenCompanion,
@@ -23,6 +35,17 @@ export function SiteSettingsModal({
   swControlled: boolean;
   swStale: boolean;
   swActiveByPing: boolean;
+  networkPolicy?: EffectiveNetworkPolicy;
+  networkLogs?: NetworkLogEntry[];
+  isDedicatedMode?: boolean;
+  onUpdateNetworkPolicy?: (update: {
+    mode: NetworkingMode;
+    allowedOrigins?: string[];
+    writeApproved?: boolean;
+    remember?: boolean;
+  }) => void;
+  onRevokeNetworkPermission?: () => void;
+  onRestoreDedicatedNetwork?: () => void;
   onClose: () => void;
   onOpenComposer: () => void;
   onOpenCompanion: () => void;
@@ -31,6 +54,18 @@ export function SiteSettingsModal({
 }) {
   const { branding } = useBranding();
   const [tab, setTab] = useState<"general" | "runtime">("general");
+  const [editNetMode, setEditNetMode] = useState<NetworkingMode>(networkPolicy?.effectiveMode ?? "disabled");
+  const [editOriginsText, setEditOriginsText] = useState((networkPolicy?.allowedOrigins || []).join(", "));
+  const [editWriteApproved, setEditWriteApproved] = useState(Boolean(networkPolicy?.writeApproved));
+  const [netOriginError, setNetOriginError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!networkPolicy) return;
+    setEditNetMode(networkPolicy.effectiveMode);
+    setEditOriginsText((networkPolicy.allowedOrigins || []).join(", "));
+    setEditWriteApproved(Boolean(networkPolicy.writeApproved));
+    setNetOriginError(null);
+  }, [networkPolicy, open]);
 
   if (!open) return null;
 
@@ -179,6 +214,177 @@ export function SiteSettingsModal({
                   </span>
                 </div>
               </div>
+
+              {/* Outbound Networking Permissions */}
+              {networkPolicy ? (
+                <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold text-white text-xs">Outbound Networking</div>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        networkPolicy.effectiveMode === "disabled"
+                          ? "bg-slate-500/20 text-slate-300"
+                          : networkPolicy.effectiveMode === "restricted"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-emerald-500/20 text-emerald-300"
+                      }`}
+                    >
+                      {networkPolicy.effectiveMode === "disabled"
+                        ? "Disabled"
+                        : networkPolicy.effectiveMode === "restricted"
+                          ? "Restricted"
+                          : "Public"}
+                    </span>
+                  </div>
+
+                  {isDedicatedMode ? (
+                    <div className="space-y-2.5">
+                      <p className="text-[11px] text-slate-400">
+                        {networkPolicy.source === "dedicated-revoked"
+                          ? "Outbound networking has been revoked for this browser session."
+                          : networkPolicy.approved
+                            ? "Outbound networking is approved by this dedicated deployment."
+                            : "Outbound networking is disabled for this deployment."}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {networkPolicy.approved && onRevokeNetworkPermission ? (
+                          <button
+                            type="button"
+                            onClick={onRevokeNetworkPermission}
+                            className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition cursor-pointer"
+                          >
+                            Revoke Permission
+                          </button>
+                        ) : networkPolicy.source === "dedicated-revoked" && onRestoreDedicatedNetwork ? (
+                          <button
+                            type="button"
+                            onClick={onRestoreDedicatedNetwork}
+                            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 transition cursor-pointer"
+                          >
+                            Restore Deployment Permission
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="site-settings-net-mode" className="text-slate-400 w-24 shrink-0">Mode</label>
+                        <select
+                          id="site-settings-net-mode"
+                          aria-label="Outbound Network Mode"
+                          value={editNetMode}
+                          onChange={(e) => {
+                            setEditNetMode(e.target.value as NetworkingMode);
+                            setNetOriginError(null);
+                          }}
+                          className="flex-1 rounded-md border border-white/10 bg-[#0f1117] px-2.5 py-1 text-xs text-white outline-none"
+                        >
+                          <option value="disabled">Disabled (No external requests)</option>
+                          <option value="public">Public (Supported public internet)</option>
+                          <option value="restricted">Restricted (Approved origins only)</option>
+                        </select>
+                      </div>
+
+                      {editNetMode === "restricted" ? (
+                        <div>
+                          <label htmlFor="site-settings-net-origins" className="block text-[11px] text-slate-400 mb-1">
+                            Approved origins (comma-separated, e.g. https://api.example.com)
+                          </label>
+                          <input
+                            id="site-settings-net-origins"
+                            aria-label="Approved Origins (Restricted Mode)"
+                            type="text"
+                            value={editOriginsText}
+                            onChange={(e) => {
+                              setEditOriginsText(e.target.value);
+                              setNetOriginError(null);
+                            }}
+                            placeholder="https://ui-avatars.com, https://api.example.com"
+                            className="w-full rounded-md border border-white/10 bg-[#0f1117] px-2.5 py-1 font-mono text-[11px] text-white outline-none"
+                          />
+                        </div>
+                      ) : null}
+
+                      {editNetMode !== "disabled" ? (
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editWriteApproved}
+                            onChange={(e) => setEditWriteApproved(e.target.checked)}
+                            className="rounded border-white/20"
+                          />
+                          <span>Allow external write operations (POST, PUT, PATCH, DELETE)</span>
+                        </label>
+                      ) : null}
+
+                      {netOriginError ? (
+                        <p className="text-[11px] text-red-400">{netOriginError}</p>
+                      ) : null}
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const origins: string[] = [];
+                            if (editNetMode === "restricted") {
+                              for (const part of editOriginsText.split(",")) {
+                                if (!part.trim()) continue;
+                                const check = normalizeAllowedOriginPattern(part);
+                                if (!check.valid || !check.normalized) {
+                                  setNetOriginError(check.error || `Invalid origin: ${part}`);
+                                  return;
+                                }
+                                origins.push(check.normalized);
+                              }
+                              if (origins.length === 0) {
+                                setNetOriginError("Enter at least one valid origin for restricted mode.");
+                                return;
+                              }
+                            }
+                            onUpdateNetworkPolicy?.({
+                              mode: editNetMode,
+                              allowedOrigins: origins,
+                              writeApproved: editNetMode !== "disabled" && editWriteApproved,
+                              remember: true,
+                            });
+                          }}
+                          className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 transition cursor-pointer"
+                        >
+                          Apply Network Settings
+                        </button>
+                        {networkPolicy.approved && onRevokeNetworkPermission ? (
+                          <button
+                            type="button"
+                            onClick={onRevokeNetworkPermission}
+                            className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition cursor-pointer"
+                          >
+                            Revoke Permission
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+
+                  {networkLogs.length > 0 ? (
+                    <div className="border-t border-white/10 pt-2.5 space-y-1">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                        Recent Outbound Requests
+                      </div>
+                      <div className="max-h-24 overflow-y-auto space-y-1 font-mono text-[10px]">
+                        {networkLogs.slice(-5).reverse().map((log) => (
+                          <div key={log.id} className="flex items-center justify-between gap-2 text-slate-300 truncate">
+                            <span className="truncate">{log.method} {log.url}</span>
+                            <span className={log.blocked ? "text-red-400 shrink-0" : "text-emerald-400 shrink-0"}>
+                              {log.blocked ? (log.reason || "blocked") : String(log.status ?? "ok")}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* Danger Zone */}
               <div className="rounded-lg border border-red-500/20 bg-red-500/5 p-4 text-xs space-y-3">

@@ -2,6 +2,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 import fs from "node:fs";
+import dns from "node:dns/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -13,6 +14,9 @@ import {
 } from "./src/setup/buildTimeBranding";
 // @ts-expect-error JS Cloudflare Function helper
 import { evaluateProxyTargetPolicy, isHostAllowed } from "../../functions/__composer_proxy__.js";
+// @ts-expect-error JS Cloudflare Function helper
+import { handleNetProxyRequest } from "../../functions/__net_proxy__.js";
+import { isBlockedIpAddress } from "../../functions/_net_security.js";
 
 const browserRuntimeOrigins = process.env.VITE_BROWSER_RUNTIME_URL
   ? [new URL(process.env.VITE_BROWSER_RUNTIME_URL).origin]
@@ -629,11 +633,136 @@ function restrictedComposerProxyPlugin(deploymentConfig: { mode: string; reposit
   };
 }
 
+function playgroundNetProxyPlugin(deploymentConfig: {
+  mode: string;
+  repository?: { fullName: string };
+  networking?: {
+    mode: string;
+    approved: boolean;
+    allowedOrigins: string[];
+    allowWriteMethods: boolean;
+  };
+}) {
+  const resolveAndValidateNodeDns = async (hostname: string) => {
+    const clean = String(hostname || "").trim().replace(/^\[|\]$/g, "");
+    if (!clean) return { ok: false, error: "Empty hostname." };
+    if (isBlockedIpAddress(clean)) {
+      return { ok: false, error: `Blocked private or internal IP '${clean}'.` };
+    }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(clean) || clean.includes(":")) {
+      return { ok: true };
+    }
+    try {
+      const records = await dns.lookup(clean, { all: true, verbatim: true });
+      if (!records || records.length === 0) {
+        return { ok: false, error: `Failed to resolve DNS for '${clean}'.` };
+      }
+      for (const rec of records) {
+        if (isBlockedIpAddress(rec.address)) {
+          return {
+            ok: false,
+            error: `DNS resolution for '${clean}' resolved to blocked private/internal IP '${rec.address}'.`,
+          };
+        }
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: `DNS lookup failed for '${clean}'.` };
+    }
+  };
+
+  const handler = async (req: any, res: any, next: () => void) => {
+    if (!req.url?.startsWith("/__net_proxy__")) {
+      return next();
+    }
+    try {
+      const proto = req.socket?.encrypted ? "https" : "http";
+      const host = req.headers?.host || "localhost";
+      const fullUrl = new URL(req.url, `${proto}://${host}`).toString();
+      const method = String(req.method || "GET").toUpperCase();
+
+      const bodyBuf =
+        method === "GET" || method === "HEAD" || method === "OPTIONS"
+          ? undefined
+          : await new Promise<Buffer>((resolve, reject) => {
+              const chunks: Buffer[] = [];
+              let total = 0;
+              req.on("data", (chunk: Buffer) => {
+                total += chunk.length;
+                if (total > 2 * 1024 * 1024) {
+                  reject(new Error("Request body too large"));
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              req.on("end", () => resolve(Buffer.concat(chunks)));
+              req.on("error", reject);
+            });
+
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers || {})) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, String(item));
+        } else if (v !== undefined) {
+          headers.set(k, String(v));
+        }
+      }
+
+      const fetchReq = new Request(fullUrl, {
+        method,
+        headers,
+        body: bodyBuf && bodyBuf.length > 0 ? new Uint8Array(bodyBuf) : undefined,
+      });
+
+      const netDep = deploymentConfig.networking;
+      const deploymentPolicyOverride = {
+        deploymentMode: deploymentConfig.mode === "dedicated" ? "dedicated" : "standard",
+        networkingMode: netDep?.mode || (deploymentConfig.mode === "dedicated" ? "disabled" : "public"),
+        approved: deploymentConfig.mode === "dedicated" ? Boolean(netDep?.approved && netDep?.mode !== "disabled") : true,
+        allowedOrigins: netDep?.allowedOrigins || [],
+        allowWriteMethods: Boolean(netDep?.allowWriteMethods),
+      };
+
+      const proxyRes = await handleNetProxyRequest(fetchReq, {}, {
+        resolveAndValidateDns: resolveAndValidateNodeDns,
+        deploymentPolicyOverride,
+      });
+
+      res.statusCode = proxyRes.status;
+      proxyRes.headers.forEach((value: string, key: string) => {
+        res.setHeader(key, value);
+      });
+      const resBuf = Buffer.from(await proxyRes.arrayBuffer());
+      res.end(resBuf);
+    } catch (e: any) {
+      res.statusCode = 502;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Outbound net proxy failed: " + (e?.message || String(e)) }));
+    }
+  };
+
+  return {
+    name: "playground-net-proxy",
+    configureServer(server: any) {
+      server.middlewares.use(handler);
+    },
+    configurePreviewServer(server: any) {
+      server.middlewares.use(handler);
+    },
+  };
+}
+
 function deploymentMetadataPlugin(
   deploymentConfig: {
     mode: string;
     repository?: { owner: string; repo: string; fullName: string };
     ref?: string;
+    networking?: {
+      mode: string;
+      approved: boolean;
+      allowedOrigins: string[];
+      allowWriteMethods: boolean;
+    };
   },
   isBuild: boolean,
   disableBuildBranding: boolean
@@ -667,6 +796,7 @@ function deploymentMetadataPlugin(
             mode: deploymentConfig.mode,
             repository: deploymentConfig.repository || null,
             ref: deploymentConfig.ref || null,
+            networking: deploymentConfig.networking || null,
           },
           null,
           2
@@ -703,6 +833,7 @@ export default defineConfig(({ command, mode }) => {
       tailwindMonacoIntellisenseData(),
       devScopeFallback(),
       restrictedComposerProxyPlugin(deploymentConfig),
+      playgroundNetProxyPlugin(deploymentConfig),
       deploymentMetadataPlugin(
         deploymentConfig,
         isBuild,
@@ -758,6 +889,9 @@ export default defineConfig(({ command, mode }) => {
     },
     server: {
       headers: isolationHeaders,
+      fs: {
+        allow: [path.resolve(__dirname, "../..")]
+      },
       proxy: {
         "/__artisan_page__": {
           target: "https://artisan.page",

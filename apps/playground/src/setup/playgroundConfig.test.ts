@@ -405,4 +405,51 @@ describe("Playground Configuration V1 (playground.json) Schema & Validation", ()
     expect(invalidRes.sourceFile).toBe("_playground/config.json");
     expect(invalidRes.error).toContain('Unsupported configuration version "99"');
   });
+
+  it("parses valid networking section (disabled, public, restricted) and rejects invalid modes or private origins", () => {
+    const pub = validatePlaygroundConfig({
+      version: 1,
+      networking: { mode: "public", allowWriteMethods: false },
+    });
+    expect(pub.config?.networking).toEqual({
+      mode: "public",
+      allowWriteMethods: false,
+    });
+
+    const restricted = validatePlaygroundConfig({
+      version: 1,
+      networking: {
+        mode: "restricted",
+        allowedOrigins: ["https://api.example.com", "https://*.cdn.example.org"],
+      },
+    });
+    expect(restricted.config?.networking?.mode).toBe("restricted");
+    expect(restricted.config?.networking?.allowedOrigins).toEqual([
+      "https://api.example.com",
+      "https://*.cdn.example.org",
+    ]);
+
+    const withPathInvalid = validatePlaygroundConfig({
+      version: 1,
+      networking: {
+        mode: "restricted",
+        allowedOrigins: ["https://api.example.com/v1"],
+      },
+    });
+    expect(withPathInvalid.valid).toBe(false);
+
+    const missingOrigins = validatePlaygroundConfig({
+      version: 1,
+      networking: { mode: "restricted" },
+    });
+    expect(missingOrigins.valid).toBe(false);
+    expect(missingOrigins.errors.join("\n")).toContain("allowedOrigins");
+
+    const invalidOrigin = validatePlaygroundConfig({
+      version: 1,
+      networking: { mode: "restricted", allowedOrigins: ["http://127.0.0.1"] },
+    });
+    expect(invalidOrigin.valid).toBe(false);
+    expect(invalidOrigin.errors.join("\n")).toContain("networking.allowedOrigins");
+  });
 });

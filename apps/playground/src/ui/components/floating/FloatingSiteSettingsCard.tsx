@@ -8,6 +8,10 @@ import {
   SUPPORTED_PHP_RUNTIMES,
   getCompatiblePhpVersions
 } from "../../projects/versionCompatibility";
+import {
+  type EffectiveNetworkPolicy,
+  type NetworkingMode,
+} from "../../../networking/networkPolicy";
 
 export interface SiteSettingsApplyParams {
   phpVersion: string;
@@ -15,6 +19,9 @@ export interface SiteSettingsApplyParams {
   autoRefresh: boolean;
   autoBuild: boolean;
   allowNetwork: boolean;
+  networkMode?: NetworkingMode;
+  networkAllowedOrigins?: string[];
+  networkWriteApproved?: boolean;
 }
 
 export function FloatingSiteSettingsCard({
@@ -28,6 +35,10 @@ export function FloatingSiteSettingsCard({
   onToggleAutoRefresh,
   autoBuild = false,
   onToggleAutoBuild,
+  networkPolicy,
+  isDedicatedMode = false,
+  onRevokeNetworkPermission,
+  onOpenNetworkSettings,
   onClose,
   onApply,
   onUpgradeFramework,
@@ -46,6 +57,10 @@ export function FloatingSiteSettingsCard({
   onToggleAutoRefresh?: (enabled: boolean) => void;
   autoBuild?: boolean;
   onToggleAutoBuild?: (enabled: boolean) => void;
+  networkPolicy?: EffectiveNetworkPolicy;
+  isDedicatedMode?: boolean;
+  onRevokeNetworkPermission?: () => void;
+  onOpenNetworkSettings?: () => void;
   onClose: () => void;
   onApply: (params: SiteSettingsApplyParams) => void | Promise<void>;
   onUpgradeFramework?: (newLaravelVersion: string, newPhpVersion: string) => void | Promise<void>;
@@ -57,7 +72,9 @@ export function FloatingSiteSettingsCard({
   const { branding } = useBranding();
   const [selectedLaravelVersion, setSelectedLaravelVersion] = useState(currentLaravelVersion);
   const [selectedPhpVersion, setSelectedPhpVersion] = useState(currentPhpVersion);
-  const [allowNetwork, setAllowNetwork] = useState(true);
+  const [allowNetwork, setAllowNetwork] = useState(
+    networkPolicy ? networkPolicy.approved && networkPolicy.effectiveMode !== "disabled" : false
+  );
   const [savedNotice, setSavedNotice] = useState(false);
   const [showUpgradeConfirm, setShowUpgradeConfirm] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
@@ -70,6 +87,12 @@ export function FloatingSiteSettingsCard({
   useEffect(() => {
     setSelectedPhpVersion(currentPhpVersion);
   }, [currentPhpVersion]);
+
+  useEffect(() => {
+    if (networkPolicy) {
+      setAllowNetwork(networkPolicy.approved && networkPolicy.effectiveMode !== "disabled");
+    }
+  }, [networkPolicy]);
 
   async function handleSaveClick() {
     if (isApplying) return;
@@ -254,15 +277,60 @@ export function FloatingSiteSettingsCard({
         {/* Network Access */}
         <div className="grid grid-cols-[135px_1fr] items-start gap-3 pt-1">
           <label className="font-normal text-slate-700 pt-0.5">Network Access</label>
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
-              checked={allowNetwork}
-              onChange={(e) => setAllowNetwork(e.target.checked)}
-            />
-            <span className="font-medium text-slate-800">Allow network access</span>
-          </label>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                className="rounded border-slate-300 text-red-600 accent-[#ff2d20]"
+                checked={networkPolicy ? networkPolicy.approved && networkPolicy.effectiveMode !== "disabled" : allowNetwork}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAllowNetwork(next);
+                  if (!next) {
+                    onRevokeNetworkPermission?.();
+                  } else {
+                    onApply({
+                      phpVersion: selectedPhpVersion,
+                      laravelVersion: selectedLaravelVersion,
+                      autoRefresh,
+                      autoBuild,
+                      allowNetwork: true,
+                      networkMode: "public",
+                    });
+                  }
+                }}
+              />
+              <span className="font-medium text-slate-800">
+                {networkPolicy
+                  ? networkPolicy.effectiveMode === "restricted" && networkPolicy.approved
+                    ? "Restricted outbound access"
+                    : networkPolicy.effectiveMode === "public" && networkPolicy.approved
+                      ? "Public outbound access"
+                      : "Disabled (no outbound requests)"
+                  : "Allow network access"}
+              </span>
+            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              {networkPolicy?.approved && onRevokeNetworkPermission ? (
+                <button
+                  type="button"
+                  onClick={onRevokeNetworkPermission}
+                  className="text-[11px] text-red-600 hover:underline font-medium cursor-pointer"
+                >
+                  Revoke network permission
+                </button>
+              ) : null}
+              {onOpenNetworkSettings ? (
+                <button
+                  type="button"
+                  onClick={onOpenNetworkSettings}
+                  className="text-[11px] text-slate-600 hover:text-slate-900 hover:underline font-medium cursor-pointer"
+                >
+                  Manage rules &amp; logs…
+                </button>
+              ) : null}
+            </div>
+          </div>
         </div>
       </div>
 
