@@ -366,6 +366,28 @@ describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
         VITE_PLAYGROUND_NETWORKING_MODE: "restricted",
       });
       expect(restrictedInvalid.valid).toBe(false);
+
+      const shortEnvPublic = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_NETWORK_MODE: "public",
+      });
+      expect(shortEnvPublic.valid).toBe(true);
+      expect(shortEnvPublic.config.networking).toEqual({
+        mode: "public",
+        approved: true,
+        allowedOrigins: [],
+        allowWriteMethods: false,
+      });
+
+      const shortEnvRestricted = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_NETWORK_MODE: "restricted",
+        VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS: "https://ui-avatars.com",
+      });
+      expect(shortEnvRestricted.valid).toBe(true);
+      expect(shortEnvRestricted.config.networking?.allowedOrigins).toEqual(["https://ui-avatars.com"]);
     });
   });
 });

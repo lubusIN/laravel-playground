@@ -290,9 +290,8 @@ export function resolveEffectiveNetworkPolicy(options: {
     const allowedOrigins =
       effectiveMode === "restricted" ? intersectAllowedOrigins(depOrigins, requestedOrigins) : [];
 
-    // Visitor may optionally have granted session write override, or deployment may approve writes
-    const projectOverride = getProjectNetworkPermission(projectId);
-    const writeApproved = Boolean(depNet.allowWriteMethods || projectOverride?.writeApproved);
+    // Deployment-level write restriction takes precedence over any stale stored project metadata.
+    const writeApproved = Boolean(depNet.allowWriteMethods);
 
     return {
       mode: effectiveMode,

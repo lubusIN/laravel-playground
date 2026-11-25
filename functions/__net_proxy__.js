@@ -112,14 +112,21 @@ function parseOriginsHeaderOrEnv(raw) {
  */
 export async function resolveNetProxyDeploymentPolicy(env = {}, requestUrl = "") {
   const envMode = typeof env?.VITE_PLAYGROUND_MODE === "string" ? env.VITE_PLAYGROUND_MODE.trim().toLowerCase() : "";
-  const envNetModeRaw =
-    typeof env?.VITE_PLAYGROUND_NETWORKING_MODE === "string"
-      ? env.VITE_PLAYGROUND_NETWORKING_MODE.trim().toLowerCase()
-      : "";
-  const hasExplicitEnvNet = Boolean(envNetModeRaw || env?.VITE_PLAYGROUND_NETWORKING_APPROVED);
-  const envApproved = parseBooleanFlag(env?.VITE_PLAYGROUND_NETWORKING_APPROVED);
-  const envAllowWrites = parseBooleanFlag(env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES);
-  const envAllowedOrigins = parseOriginsHeaderOrEnv(env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS);
+  const rawEnvNetMode =
+    (typeof env?.VITE_PLAYGROUND_NETWORK_MODE === "string" && env.VITE_PLAYGROUND_NETWORK_MODE.trim()) ||
+    (typeof env?.VITE_PLAYGROUND_NETWORKING_MODE === "string" && env.VITE_PLAYGROUND_NETWORKING_MODE.trim()) ||
+    "";
+  const envNetModeRaw = rawEnvNetMode.toLowerCase();
+  const rawEnvNetApproved =
+    env?.VITE_PLAYGROUND_NETWORK_APPROVED ?? env?.VITE_PLAYGROUND_NETWORKING_APPROVED;
+  const hasExplicitEnvNet = Boolean(envNetModeRaw || rawEnvNetApproved);
+  const envApproved = parseBooleanFlag(rawEnvNetApproved);
+  const envAllowWrites = parseBooleanFlag(
+    env?.VITE_PLAYGROUND_NETWORK_ALLOW_WRITES ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES
+  );
+  const envAllowedOrigins = parseOriginsHeaderOrEnv(
+    env?.VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS
+  );
 
   if ((envMode === "dedicated" || envMode === "standard") && (hasExplicitEnvNet || envMode === "standard")) {
     const netMode =
@@ -131,7 +138,7 @@ export async function resolveNetProxyDeploymentPolicy(env = {}, requestUrl = "")
     return {
       deploymentMode: envMode,
       networkingMode: envMode === "standard" && !hasExplicitEnvNet ? "public" : netMode,
-      approved: envMode === "dedicated" ? netMode !== "disabled" && env?.VITE_PLAYGROUND_NETWORKING_APPROVED !== "false" : true,
+      approved: envMode === "dedicated" ? netMode !== "disabled" && String(rawEnvNetApproved ?? "").trim().toLowerCase() !== "false" : true,
       allowedOrigins: envAllowedOrigins,
       allowWriteMethods: envAllowWrites,
     };

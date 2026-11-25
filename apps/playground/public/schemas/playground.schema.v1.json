@@ -196,7 +196,7 @@
         }
       }
     },
-    "networking": {
+    "network": {
       "type": "object",
       "additionalProperties": false,
       "description": "Optional outbound runtime networking request policy. Defaults to 'disabled'. Repository configuration alone never grants permission in untrusted deployments.",
@@ -219,6 +219,29 @@
           "type": "boolean",
           "default": false,
           "description": "Whether external write operations (POST, PUT, PATCH, DELETE) are requested. Requires separate explicit user or deployment approval."
+        }
+      }
+    },
+    "networking": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Alias for 'network'. Optional outbound runtime networking request policy.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["disabled", "public", "restricted"],
+          "default": "disabled"
+        },
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^https?://(\\*\\.)?[a-zA-Z0-9.-]+(:[0-9]+)?$"
+          }
+        },
+        "allowWriteMethods": {
+          "type": "boolean",
+          "default": false
         }
       }
     }

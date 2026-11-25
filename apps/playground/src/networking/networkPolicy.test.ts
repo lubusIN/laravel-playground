@@ -221,6 +221,28 @@ describe("Networking V1 Policy & Permission Management", () => {
     expect(revoked.approved).toBe(false);
     expect(revoked.effectiveMode).toBe("disabled");
     expect(revoked.source).toBe("dedicated-revoked");
+
+    // Stale stored localStorage permission metadata (from older snapshot/session) must not disable
+    // or elevate writes over a trusted dedicated deployment.
+    setDedicatedNetworkRevoked(false, true);
+    setProjectNetworkPermission({
+      projectId: "dedicated-proj",
+      mode: "disabled",
+      allowedOrigins: [],
+      decision: "denied",
+      writeApproved: true,
+      remember: true,
+    });
+    const resolvedWithStaleStorage = resolveEffectiveNetworkPolicy({
+      deploymentConfig: DEDICATED_PUBLIC_DEPLOYMENT,
+      repoConfig: { mode: "public" },
+      projectId: "dedicated-proj",
+      targetRepoFullName: "lubusIN/gymie",
+    });
+    expect(resolvedWithStaleStorage.approved).toBe(true);
+    expect(resolvedWithStaleStorage.effectiveMode).toBe("public");
+    expect(resolvedWithStaleStorage.writeApproved).toBe(false);
+    revokeProjectNetworkPermission("dedicated-proj");
   });
 });
 
@@ -398,5 +420,30 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
       }
     );
     expect(rateLimited.status).toBe(429);
+
+    // 6. Resolves canonical VITE_PLAYGROUND_NETWORK_MODE=public in dedicated env bindings
+    const dedicatedAllowed = await handleNetProxyRequest(
+      new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/ok", {
+        headers: { "X-Playground-Net-Request": "1" },
+      }),
+      { VITE_PLAYGROUND_MODE: "dedicated", VITE_PLAYGROUND_NETWORK_MODE: "public" },
+      {
+        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        resolveAndValidateDns: async () => ({ ok: true }),
+      }
+    );
+    expect(dedicatedAllowed.status).toBe(200);
+
+    const dedicatedBlocked = await handleNetProxyRequest(
+      new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/no", {
+        headers: { "X-Playground-Net-Request": "1" },
+      }),
+      { VITE_PLAYGROUND_MODE: "dedicated", VITE_PLAYGROUND_NETWORK_MODE: "disabled" },
+      {
+        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        resolveAndValidateDns: async () => ({ ok: true }),
+      }
+    );
+    expect(dedicatedBlocked.status).toBe(403);
   });
 });

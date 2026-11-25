@@ -407,17 +407,25 @@ async function create(): Promise<PlaygroundApi> {
   const api = consumeAPI<PlaygroundApi>(worker as any);
   (api as any).syncSwNetworkPolicy = (swPolicy: any) => {
     latestSwNetworkPolicy = swPolicy;
-    try {
-      const target = navigator.serviceWorker?.controller;
-      if (target) {
+    const postToTarget = (target: ServiceWorker | null | undefined) => {
+      if (!target) return;
+      try {
         target.postMessage({
           type: "playground/config",
           ...(scopeValue ? { scope: scopeValue } : {}),
           networkPolicy: swPolicy,
         });
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+    };
+    const ctrl = navigator.serviceWorker?.controller;
+    if (ctrl) {
+      postToTarget(ctrl);
+    } else if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => postToTarget(navigator.serviceWorker.controller ?? reg?.active))
+        .catch(() => {});
     }
   };
   (api as any).onTerminalPrompt = (listener: (prompt: TerminalPromptEvent) => void) => {

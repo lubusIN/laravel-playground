@@ -451,5 +451,19 @@ describe("Playground Configuration V1 (playground.json) Schema & Validation", ()
     });
     expect(invalidOrigin.valid).toBe(false);
     expect(invalidOrigin.errors.join("\n")).toContain("networking.allowedOrigins");
+
+    const canonicalNetworkKey = validatePlaygroundConfig({
+      version: 1,
+      network: { mode: "public" },
+    });
+    expect(canonicalNetworkKey.valid).toBe(true);
+    expect(canonicalNetworkKey.config?.networking).toEqual({ mode: "public" });
+
+    const bothKeysRejected = validatePlaygroundConfig({
+      version: 1,
+      network: { mode: "public" },
+      networking: { mode: "disabled" },
+    });
+    expect(bothKeysRejected.valid).toBe(false);
   });
 });

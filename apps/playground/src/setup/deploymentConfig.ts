@@ -257,11 +257,23 @@ export function validateDeploymentConfig(
     errors.push(parsedRef.error);
   }
 
-  // Optional deployment-level networking approval for dedicated deployments
-  const rawNetMode = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_MODE").toLowerCase();
-  const rawNetApproved = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_APPROVED").toLowerCase();
-  const rawNetAllowedOrigins = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS");
-  const rawNetAllowWrites = readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES").toLowerCase();
+  // Optional deployment-level networking approval for dedicated deployments.
+  // Support both canonical VITE_PLAYGROUND_NETWORK_* and legacy/alias VITE_PLAYGROUND_NETWORKING_*.
+  const rawNetMode = (
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORK_MODE") ||
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_MODE")
+  ).toLowerCase();
+  const rawNetApproved = (
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORK_APPROVED") ||
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_APPROVED")
+  ).toLowerCase();
+  const rawNetAllowedOrigins =
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS") ||
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS");
+  const rawNetAllowWrites = (
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORK_ALLOW_WRITES") ||
+    readEnvString(sourceEnv, "VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES")
+  ).toLowerCase();
 
   let netMode: NetworkingMode = "disabled";
   if (rawNetMode === "" || rawNetMode === "disabled") {
@@ -270,7 +282,7 @@ export function validateDeploymentConfig(
     netMode = rawNetMode;
   } else {
     errors.push(
-      `Invalid VITE_PLAYGROUND_NETWORKING_MODE "${rawNetMode}". Expected "disabled", "public", or "restricted".`
+      `Invalid VITE_PLAYGROUND_NETWORK_MODE "${rawNetMode}". Expected "disabled", "public", or "restricted".`
     );
   }
 
@@ -279,7 +291,7 @@ export function validateDeploymentConfig(
     for (const part of rawNetAllowedOrigins.split(",")) {
       const check = normalizeAllowedOriginPattern(part);
       if (!check.valid || !check.normalized) {
-        errors.push(`Invalid VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS entry "${part}": ${check.error}`);
+        errors.push(`Invalid VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS entry "${part}": ${check.error}`);
       } else {
         parsedNetOrigins.push(check.normalized);
       }
@@ -287,7 +299,7 @@ export function validateDeploymentConfig(
   }
   if (netMode === "restricted" && parsedNetOrigins.length === 0) {
     errors.push(
-      'VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS is required when VITE_PLAYGROUND_NETWORKING_MODE is set to "restricted".'
+      'VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS is required when VITE_PLAYGROUND_NETWORK_MODE is set to "restricted".'
     );
   }
 

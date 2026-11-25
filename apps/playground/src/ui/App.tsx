@@ -3122,7 +3122,6 @@ export function App() {
           setFilesIndex(null);
           setSearchResults(null);
           setExplorerKey((k) => k + 1);
-          setIframeKey((k) => k + 1);
 
           // Load active file into editor buffers and Monaco
           await loadFile(activeApi, targetFile, { discardCurrentBuffer: true });
@@ -3160,8 +3159,9 @@ export function App() {
           await syncWorkspaceConfigAndNetworking(activeApi, {
             projectId: savedProject.id,
             repoFullName: `${params.owner}/${params.repo}`,
-            preloadedNetworking: parsedPlaygroundCfg?.networking ?? null,
+            preloadedNetworking: resolvedBrandingSnapshot?.repoNetworking ?? parsedPlaygroundCfg?.networking ?? null,
           }).catch(() => {});
+          setIframeKey((k) => k + 1);
 
           if (!resolvedBrandingSnapshot || resolvedBrandingSnapshot.source === "default") {
             const wsBranding = await resolveBrandingFromWorkspace({
@@ -3483,7 +3483,6 @@ export function App() {
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
-      setIframeKey((k) => k + 1);
 
       await loadFile(activeApi, targetFile, { discardCurrentBuffer: true });
       if (monacoRef.current) {
@@ -3512,8 +3511,9 @@ export function App() {
       await syncWorkspaceConfigAndNetworking(activeApi, {
         projectId: newProjectId,
         repoFullName: `${params.owner}/${params.repo}`,
-        preloadedNetworking: analysis.playgroundConfig?.networking ?? null,
+        preloadedNetworking: analysis.playgroundConfig?.networking ?? resolvedBrandingSnapshot?.repoNetworking ?? null,
       }).catch(() => {});
+      setIframeKey((k) => k + 1);
 
       const finalStatus = await activeApi.getStatus();
       setStatus(finalStatus);

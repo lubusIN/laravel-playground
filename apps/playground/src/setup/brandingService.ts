@@ -55,6 +55,7 @@ export interface ResolvedBranding {
   ref?: string;
   commitSha?: string;
   configHash?: string;
+  repoNetworking?: import("./playgroundConfig").NetworkingConfig;
 }
 
 export const DEFAULT_PLAYGROUND_BRANDING: ResolvedBranding = {
@@ -528,6 +529,7 @@ export async function resolveBranding(
     ref: options.ref,
     commitSha: options.commitSha,
     configHash,
+    ...(config?.networking ? { repoNetworking: config.networking } : {}),
   };
 }
 
@@ -810,6 +812,7 @@ export async function resolveRemoteGitHubBranding(params: {
       ...cached,
       projectId: params.projectId ?? cached.projectId,
       ref: params.ref ?? cached.ref,
+      ...(config?.networking ? { repoNetworking: config.networking } : {}),
     };
     if (withProject.isCustomShellBranded) {
       saveDedicatedFastBootBranding(params.deploymentConfig, withProject);

@@ -686,13 +686,19 @@ export function validatePlaygroundConfig(
     }
   }
 
-  // 9. Networking validation
+  // 9. Network / Networking validation (supports canonical "network" and alias "networking")
   let validatedNetworking: NetworkingConfig | undefined = undefined;
-  if ("networking" in obj && obj.networking !== undefined) {
-    if (!obj.networking || typeof obj.networking !== "object" || Array.isArray(obj.networking)) {
-      errors.push('Field "networking" must be an object.');
+  const hasNetworkKey = "network" in obj && obj.network !== undefined;
+  const hasNetworkingKey = "networking" in obj && obj.networking !== undefined;
+  if (hasNetworkKey && hasNetworkingKey) {
+    errors.push('Configuration cannot define both "network" and "networking"; use "network".');
+  } else if (hasNetworkKey || hasNetworkingKey) {
+    const rawNetObj = hasNetworkKey ? obj.network : obj.networking;
+    const netFieldName = hasNetworkKey ? "network" : "networking";
+    if (!rawNetObj || typeof rawNetObj !== "object" || Array.isArray(rawNetObj)) {
+      errors.push(`Field "${netFieldName}" must be an object.`);
     } else {
-      const n = obj.networking as Record<string, unknown>;
+      const n = rawNetObj as Record<string, unknown>;
       const rawMode = n.mode === undefined ? "disabled" : n.mode;
       if (typeof rawMode !== "string" || !SUPPORTED_NETWORKING_MODES.includes(rawMode as NetworkingMode)) {
         errors.push(
@@ -704,12 +710,12 @@ export function validatePlaygroundConfig(
 
         if ("allowedOrigins" in n && n.allowedOrigins !== undefined) {
           if (!Array.isArray(n.allowedOrigins)) {
-            errors.push('Field "networking.allowedOrigins" must be an array of origin strings.');
+            errors.push(`Field "${netFieldName}.allowedOrigins" must be an array of origin strings.`);
           } else {
             for (const entry of n.allowedOrigins) {
               const check = normalizeAllowedOriginPattern(String(entry ?? ""));
               if (!check.valid || !check.normalized) {
-                errors.push(`Invalid "networking.allowedOrigins" entry "${String(entry)}": ${check.error}`);
+                errors.push(`Invalid "${netFieldName}.allowedOrigins" entry "${String(entry)}": ${check.error}`);
               } else if (!normalizedOrigins.includes(check.normalized)) {
                 normalizedOrigins.push(check.normalized);
               }
@@ -718,11 +724,11 @@ export function validatePlaygroundConfig(
         }
 
         if (mode === "restricted" && normalizedOrigins.length === 0) {
-          errors.push('Networking mode "restricted" requires at least one valid origin in "networking.allowedOrigins".');
+          errors.push(`Networking mode "restricted" requires at least one valid origin in "${netFieldName}.allowedOrigins".`);
         }
 
         if ("allowWriteMethods" in n && n.allowWriteMethods !== undefined && typeof n.allowWriteMethods !== "boolean") {
-          errors.push('Field "networking.allowWriteMethods" must be a boolean.');
+          errors.push(`Field "${netFieldName}.allowWriteMethods" must be a boolean.`);
         }
 
         validatedNetworking = {
