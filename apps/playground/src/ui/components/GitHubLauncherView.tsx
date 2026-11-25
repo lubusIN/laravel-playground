@@ -66,6 +66,81 @@ export function formatElapsedTimer(seconds: number): string {
   return `Elapsed ${mm}:${ss}`;
 }
 
+/**
+ * Maps internal launcher stage IDs to approachable, non-technical labels
+ * for dedicated product demo deployments while keeping stage mapping honest.
+ */
+export function getDedicatedStageLabel(stage: GitHubLauncherStage, appName: string): string {
+  switch (stage.id) {
+    case "download":
+      return "Download application";
+    case "import_files":
+      return "Prepare application files";
+    case "dependencies":
+      return "Set up application";
+    case "configure":
+      return "Prepare demo data";
+    case "assets":
+      return "Finalize setup";
+    case "preview":
+      return `Launch ${appName || "Application"}`;
+    default:
+      return stage.label;
+  }
+}
+
+/**
+ * Translates technical setup step messages into concise, non-technical status copy
+ * for the primary dedicated launcher UI; detailed tool logs remain in Technical details.
+ */
+export function getDedicatedStepSubtext(
+  stageId: string | undefined,
+  rawMessage: string | undefined,
+  appName: string,
+  isReturningVisit: boolean
+): string {
+  const msg = (rawMessage || "").toLowerCase();
+
+  if (isReturningVisit) {
+    if (msg.includes("resolving") || msg.includes("branding") || msg.includes("initializing runtime")) {
+      return "Preparing your environment…";
+    }
+    if (msg.includes("opening") || msg.includes("preview") || stageId === "preview") {
+      return `Starting ${appName || "application"}…`;
+    }
+    return "Restoring your session…";
+  }
+
+  switch (stageId) {
+    case "download":
+      if (msg.includes("branding")) return "Loading product experience…";
+      if (msg.includes("initializing runtime")) return "Starting environment…";
+      if (msg.includes("resolving")) return "Connecting to application source…";
+      return "Downloading application files…";
+    case "import_files":
+      if (msg.includes("analyzing")) return "Inspecting application requirements…";
+      return "Preparing application files…";
+    case "dependencies":
+      if (msg.includes("environment") || msg.includes(".env")) return "Configuring application settings…";
+      if (msg.includes("sqlite") || msg.includes("database")) return "Setting up application storage…";
+      return "Installing core components…";
+    case "configure":
+      if (msg.includes("migration") || msg.includes("migrate")) return "Preparing application structure…";
+      return "Setting up sample demo data…";
+    case "assets":
+      if (msg.includes("npm")) return "Preparing interface dependencies…";
+      if (msg.includes("build") || msg.includes("vite") || msg.includes("filament") || msg.includes("symlink")) {
+        return "Building user interface…";
+      }
+      return "Finalizing configuration…";
+    case "preview":
+      if (msg.includes("snapshot")) return "Finalizing demo workspace…";
+      return `Starting ${appName || "application"}…`;
+    default:
+      return "Preparing demo…";
+  }
+}
+
 export function GitHubLauncherView({
   owner,
   repo,
@@ -121,11 +196,114 @@ export function GitHubLauncherView({
     typeof progressPct === "number" && !Number.isNaN(progressPct) && progressPct >= 0 && progressPct <= 100;
   const elapsedText = formatElapsedTimer(elapsedSeconds);
 
+  const getStageLabel = (stage: GitHubLauncherStage) =>
+    dedicatedMode ? getDedicatedStageLabel(stage, displayProjectName) : stage.label;
+
+  const activeDedicatedSubtext = getDedicatedStepSubtext(
+    activeStage?.id,
+    currentStepMessage,
+    displayProjectName,
+    isReturningVisit
+  );
+
   const statusAnnouncement = error
     ? "Setup encountered an error."
+    : dedicatedMode
+    ? `Getting your demo ready. ${activeDedicatedSubtext} ${elapsedText}.`
     : isReturningVisit
     ? `Opening ${displayProjectName}. Restoring your saved project. ${elapsedText}.`
     : `${currentStepMessage || activeStage?.label || "Preparing workspace"}. ${elapsedText}.`;
+
+  const renderTechnicalDetailsSection = (heightClass: string, emptyText: string) => (
+    <div className="mt-5 border-t border-zinc-100 pt-3.5">
+      <button
+        type="button"
+        onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
+        aria-expanded={showTechnicalDetails}
+        className="flex w-full items-center justify-between text-xs text-zinc-500 hover:text-zinc-800 transition font-medium cursor-pointer"
+      >
+        <span className="flex items-center gap-1.5">
+          <svg
+            className={`w-3.5 h-3.5 transition-transform text-zinc-400 ${showTechnicalDetails ? "rotate-90" : ""}`}
+            viewBox="0 0 20 20"
+            fill="currentColor"
+          >
+            <path
+              fillRule="evenodd"
+              d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+              clipRule="evenodd"
+            />
+          </svg>
+          Technical details
+        </span>
+        {!dedicatedMode ? (
+          <span className="text-[11px] text-zinc-400 tabular-nums">
+            {logs.length > 0 ? `${logs.length} ${logs.length === 1 ? "log" : "logs"}` : "Details"}
+          </span>
+        ) : null}
+      </button>
+
+      {showTechnicalDetails && (
+        <div className="mt-3 space-y-2.5 text-left">
+          {/* Technical Metadata */}
+          <div className="grid grid-cols-2 gap-2 text-[11px] bg-zinc-50 border border-zinc-100 rounded-lg p-2.5">
+            {dedicatedMode ? (
+              <>
+                <div>
+                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                    Repository
+                  </span>
+                  <span className="font-mono text-zinc-700 break-all select-all">
+                    {owner}/{repo}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                    Branch / Ref
+                  </span>
+                  <span className="font-mono text-zinc-700 break-all select-all">
+                    {refName || "default"}
+                  </span>
+                </div>
+              </>
+            ) : null}
+            <div>
+              <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                Commit SHA
+              </span>
+              <span className="font-mono text-zinc-700 break-all select-all">
+                {commitSha ? commitSha : "Latest commit"}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
+                Requested Preview
+              </span>
+              <span className="font-mono text-zinc-700 select-all">
+                {targetPath || "/"}
+              </span>
+            </div>
+          </div>
+
+          {/* Logs container */}
+          <div
+            ref={logContainerRef}
+            className={`${heightClass} w-full overflow-y-auto rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text`}
+          >
+            {logs.length === 0 ? (
+              <div className="text-zinc-500 italic">{emptyText}</div>
+            ) : (
+              logs.map((log, i) => (
+                <div key={i} className="leading-relaxed whitespace-pre-wrap break-all">
+                  {log}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   // Neutral initial loading screen while dedicated deployment resolves branding (avoids flashing Playground logo)
   if (dedicatedMode && isResolvingBranding && !error) {
@@ -137,17 +315,17 @@ export function GitHubLauncherView({
         className="min-h-screen bg-white flex flex-col items-center justify-center p-4 text-zinc-900"
       >
         <div role="status" aria-live="polite" className="sr-only">
-          Preparing application
+          Getting your demo ready
         </div>
-        <div className="w-full max-w-[460px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center">
-          <div className="flex justify-center mb-6">
+        <div className="w-full max-w-[520px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center">
+          <div className="flex justify-center mb-5">
             <div className="h-10 w-10 rounded-lg bg-zinc-100 animate-pulse" aria-hidden="true" />
           </div>
-          <h1 className="text-base font-semibold tracking-tight text-zinc-900">
-            Preparing {formatReadableProjectName(projectName, repo)}
+          <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
+            Getting your demo ready
           </h1>
           <p className="mt-1.5 text-xs text-zinc-500">
-            {currentStepMessage || "Resolving application configuration..."}
+            Getting things ready for you…
           </p>
           <div className="mt-5 h-1 w-full overflow-hidden rounded-full bg-zinc-100">
             <div className="h-full w-1/3 bg-zinc-400 rounded-full animate-pulse" />
@@ -175,19 +353,23 @@ export function GitHubLauncherView({
           {statusAnnouncement}
         </div>
 
-        {/* Compact Card (smaller than installation screen: ~460px wide) */}
-        <div className="w-full max-w-[460px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center transition-all">
-          {/* Centered Branding: Dedicated Product Logo or Default Playground Logo */}
-          <div className="flex justify-center mb-10">
-            {branding.isCustomShellBranded ? (
+        <div
+          className={`w-full ${
+            dedicatedMode ? "max-w-[520px]" : "max-w-[460px]"
+          } rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-center transition-all`}
+        >
+          {/* Centered Branding */}
+          <div className={`flex justify-center ${dedicatedMode ? "mb-5" : "mb-10"}`}>
+            {dedicatedMode || branding.isCustomShellBranded ? (
               <ProductLogo
-                appName={branding.appName}
+                appName={branding.appName || displayProjectName}
                 logoUrl={branding.assets.logo}
                 logoDarkUrl={branding.assets.logoDark}
                 primaryColor={branding.primaryColor}
                 primaryForeground={branding.primaryForeground}
                 website={branding.website}
                 size="large"
+                iconOnly={dedicatedMode}
               />
             ) : (
               <>
@@ -201,30 +383,36 @@ export function GitHubLauncherView({
             )}
           </div>
 
-          {/* Heading: "Opening {ProjectName}" */}
+          {/* Heading */}
           <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
-            Opening {displayProjectName}
+            {dedicatedMode ? "Getting your demo ready" : `Opening ${displayProjectName}`}
           </h1>
 
-          {/* Repository and branch below */}
-          <div className="mt-1 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
-            {projectBadgeLogo ? (
-              <img
-                src={projectBadgeLogo}
-                alt={displayProjectName}
-                className="h-4 w-4 rounded-sm object-contain shrink-0"
-              />
-            ) : null}
-            <span className="font-medium text-zinc-700">{owner}/{repo}</span>
-            {refName ? (
-              <>
-                <span className="text-zinc-300">•</span>
-                <span className="font-mono text-zinc-600 bg-zinc-100 rounded px-1.5 py-0.5 text-[11px]">
-                  {refName}
-                </span>
-              </>
-            ) : null}
-          </div>
+          {/* Description (Dedicated) or Repository + Branch (Standard) */}
+          {dedicatedMode ? (
+            <p className="mt-1.5 text-xs text-zinc-500">
+              Getting things ready for you…
+            </p>
+          ) : (
+            <div className="mt-1 flex items-center justify-center gap-1.5 text-xs text-zinc-500">
+              {projectBadgeLogo ? (
+                <img
+                  src={projectBadgeLogo}
+                  alt={displayProjectName}
+                  className="h-4 w-4 rounded-sm object-contain shrink-0"
+                />
+              ) : null}
+              <span className="font-medium text-zinc-700">{owner}/{repo}</span>
+              {refName ? (
+                <>
+                  <span className="text-zinc-300">•</span>
+                  <span className="font-mono text-zinc-600 bg-zinc-100 rounded px-1.5 py-0.5 text-[11px]">
+                    {refName}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          )}
 
           {/* Error Section */}
           {error ? (
@@ -265,10 +453,12 @@ export function GitHubLauncherView({
             </div>
           ) : (
             /* Single restoration status block: One status message, one progress indicator, one elapsed timer */
-            <div className="mt-5 space-y-2.5">
+            <div className="mt-5 space-y-2.5 text-left">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-zinc-700 truncate pr-2">
-                  {currentStepMessage || "Restoring your saved project..."}
+                  {dedicatedMode
+                    ? activeDedicatedSubtext
+                    : currentStepMessage || "Restoring your saved project..."}
                 </span>
                 <span className="font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
                   {elapsedText}
@@ -292,75 +482,10 @@ export function GitHubLauncherView({
           )}
 
           {/* Collapsible Technical Details */}
-          <div className="mt-5 border-t border-zinc-100 pt-3.5">
-            <button
-              type="button"
-              onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
-              aria-expanded={showTechnicalDetails}
-              className="flex w-full items-center justify-between text-xs text-zinc-500 hover:text-zinc-800 transition font-medium cursor-pointer"
-            >
-              <span className="flex items-center gap-1.5">
-                <svg
-                  className={`w-3.5 h-3.5 transition-transform text-zinc-400 ${showTechnicalDetails ? "rotate-90" : ""}`}
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                >
-                  <path
-                    fillRule="evenodd"
-                    d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-                Technical details
-              </span>
-              <span className="text-[11px] text-zinc-400 tabular-nums">
-                {logs.length > 0 ? `${logs.length} ${logs.length === 1 ? "log" : "logs"}` : "Details"}
-              </span>
-            </button>
-
-            {showTechnicalDetails && (
-              <div className="mt-3 space-y-2.5 text-left">
-                {/* Technical Metadata */}
-                <div className="grid grid-cols-2 gap-2 text-[11px] bg-zinc-50 border border-zinc-100 rounded-lg p-2.5">
-                  <div>
-                    <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
-                      Commit SHA
-                    </span>
-                    <span className="font-mono text-zinc-700 break-all select-all">
-                      {commitSha ? commitSha : "Latest commit"}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
-                      Requested Preview
-                    </span>
-                    <span className="font-mono text-zinc-700 select-all">
-                      {targetPath || "/"}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Logs container */}
-                <div
-                  ref={logContainerRef}
-                  className="h-36 w-full overflow-y-auto rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text"
-                >
-                  {logs.length === 0 ? (
-                    <div className="text-zinc-500 italic">Waiting for output…</div>
-                  ) : (
-                    logs.map((log, i) => (
-                      <div key={i} className="leading-relaxed whitespace-pre-wrap break-all">
-                        {log}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
+          {renderTechnicalDetailsSection("h-36", "Waiting for output…")}
         </div>
 
-        {branding.showPoweredBy ? (
+        {branding.showPoweredBy || dedicatedMode ? (
           <div className="mt-4">
             <PoweredByPlayground />
           </div>
@@ -383,54 +508,64 @@ export function GitHubLauncherView({
         {statusAnnouncement}
       </div>
 
-      {/* Main Card (approximately 580–620px wide, compact padding) */}
-      <div className="w-full max-w-[580px] rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-left transition-all">
-        {/* Left-aligned Header: Branding */}
-        <div className="flex items-center justify-between gap-3">
-          {branding.isCustomShellBranded ? (
-            <ProductLogo
-              appName={branding.appName}
-              logoUrl={branding.assets.logo}
-              logoDarkUrl={branding.assets.logoDark}
-              primaryColor={branding.primaryColor}
-              primaryForeground={branding.primaryForeground}
-              website={branding.website}
-              size="default"
-            />
-          ) : (
-            <Logo size="default" />
-          )}
-        </div>
+      {/* Main Card (~520px in dedicated mode, ~580px in standard mode) */}
+      <div
+        className={`w-full ${
+          dedicatedMode ? "max-w-[520px]" : "max-w-[580px]"
+        } rounded-xl border border-zinc-200 bg-white p-6 sm:p-7 shadow-xs text-left transition-all`}
+      >
+        {/* Header: Centered logo/heading/intro in dedicated mode; left-aligned in standard mode */}
+        <div className={dedicatedMode ? "text-center" : "text-left"}>
+          <div className={dedicatedMode ? "flex justify-center" : "flex items-center justify-between gap-3"}>
+            {dedicatedMode || branding.isCustomShellBranded ? (
+              <ProductLogo
+                appName={branding.appName || displayProjectName}
+                logoUrl={branding.assets.logo}
+                logoDarkUrl={branding.assets.logoDark}
+                primaryColor={branding.primaryColor}
+                primaryForeground={branding.primaryForeground}
+                website={branding.website}
+                size={dedicatedMode ? "large" : "default"}
+                iconOnly={dedicatedMode}
+              />
+            ) : (
+              <Logo size="default" />
+            )}
+          </div>
 
-        {/* Heading: "Getting {displayProjectName} ready" */}
-        <h1 className="mt-3.5 text-lg sm:text-xl font-semibold tracking-tight text-zinc-900">
-          Getting {displayProjectName} ready
-        </h1>
+          <h1 className={`${dedicatedMode ? "mt-5" : "mt-3.5"} text-lg sm:text-xl font-semibold tracking-tight text-zinc-900`}>
+            {dedicatedMode ? "Getting your demo ready" : `Getting ${displayProjectName} ready`}
+          </h1>
 
-        {/* Repository name and branch */}
-        <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
-          {projectBadgeLogo ? (
-            <img
-              src={projectBadgeLogo}
-              alt={displayProjectName}
-              className="h-4 w-4 rounded-sm object-contain shrink-0"
-            />
+          {/* Repository name and branch (standard mode only) */}
+          {!dedicatedMode ? (
+            <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
+              {projectBadgeLogo ? (
+                <img
+                  src={projectBadgeLogo}
+                  alt={displayProjectName}
+                  className="h-4 w-4 rounded-sm object-contain shrink-0"
+                />
+              ) : null}
+              <span className="font-medium text-zinc-700">{owner}/{repo}</span>
+              {refName ? (
+                <>
+                  <span className="text-zinc-300">•</span>
+                  <span className="font-mono text-zinc-600 bg-zinc-100 rounded px-1.5 py-0.5 text-[11px]">
+                    {refName}
+                  </span>
+                </>
+              ) : null}
+            </div>
           ) : null}
-          <span className="font-medium text-zinc-700">{owner}/{repo}</span>
-          {refName ? (
-            <>
-              <span className="text-zinc-300">•</span>
-              <span className="font-mono text-zinc-600 bg-zinc-100 rounded px-1.5 py-0.5 text-[11px]">
-                {refName}
-              </span>
-            </>
-          ) : null}
-        </div>
 
-        {/* Short first-time setup explanation */}
-        <p className="mt-2 text-xs text-zinc-500 leading-relaxed">
-          The first setup may take a few minutes. Your project will be saved in this browser.
-        </p>
+          {/* Short first-time setup explanation */}
+          <p className={`${dedicatedMode ? "mt-1.5" : "mt-2"} text-xs text-zinc-500 leading-relaxed`}>
+            {dedicatedMode
+              ? "This may take a few minutes on your first visit."
+              : "The first setup may take a few minutes. Your project will be saved in this browser."}
+          </p>
+        </div>
 
         {/* Error Section */}
         {error ? (
@@ -447,7 +582,7 @@ export function GitHubLauncherView({
                 <h2 className="text-xs font-semibold text-red-900">Setup failed</h2>
                 {failedStage && (
                   <p className="text-[11px] text-red-700 mt-0.5">
-                    Stage: <span className="font-medium">{failedStage.label}</span>
+                    Stage: <span className="font-medium">{getStageLabel(failedStage)}</span>
                   </p>
                 )}
                 <p className="mt-1.5 text-xs text-red-800 font-mono bg-white/70 p-2 rounded border border-red-100 break-words">
@@ -476,7 +611,7 @@ export function GitHubLauncherView({
           </div>
         ) : null}
 
-        {/* ONE unified progress checklist */}
+        {/* ONE unified progress checklist (left-aligned) */}
         <div className="mt-5 border-t border-zinc-100 pt-4">
           <ol className="space-y-1.5 text-xs text-left" aria-label="Setup stages">
             {stages.map((stage) => {
@@ -484,17 +619,21 @@ export function GitHubLauncherView({
               const isCompleted = stage.status === "completed";
               const isFailed = stage.status === "failed";
               const isSkipped = stage.status === "skipped";
-              const isPending = stage.status === "pending";
+              const stageLabel = getStageLabel(stage);
 
               // Suppress transient running strings (like "Analyzing...") on completed steps
               const isTransientDetail = stage.detail && (stage.detail.endsWith("...") || stage.detail === "Analyzing...");
-              const displayDetail = isCompleted && isTransientDetail ? null : stage.detail;
+              const displayDetail =
+                !dedicatedMode && !(isCompleted && isTransientDetail) ? stage.detail : null;
 
               // -----------------------------------------------------------------
-              // Running stage: subtle highlighted background, stage name,
-              // current operation underneath, elapsed time, progress indicator.
+              // Running stage
               // -----------------------------------------------------------------
               if (isRunning) {
+                const subtext = dedicatedMode
+                  ? getDedicatedStepSubtext(stage.id, currentStepMessage, displayProjectName, false)
+                  : currentStepMessage || stage.detail || "Working…";
+
                 return (
                   <li
                     key={stage.id}
@@ -513,7 +652,7 @@ export function GitHubLauncherView({
                           </svg>
                         </span>
                         <span className="font-semibold text-zinc-900 truncate">
-                          {stage.label}
+                          {stageLabel}
                         </span>
                       </div>
 
@@ -531,7 +670,7 @@ export function GitHubLauncherView({
 
                     {/* Current operation underneath */}
                     <div className="mt-1.5 pl-[26px] text-[11px] text-zinc-600 truncate">
-                      {currentStepMessage || stage.detail || "Working…"}
+                      {subtext}
                     </div>
 
                     {/* Progress indicator inside this stage */}
@@ -584,7 +723,7 @@ export function GitHubLauncherView({
                       {isSkipped && (
                         <span className="w-2.5 h-0.5 bg-zinc-300 rounded" title="Skipped" />
                       )}
-                      {isPending && (
+                      {!isCompleted && !isFailed && !isSkipped && (
                         <span className="w-1.5 h-1.5 rounded-full bg-zinc-300" />
                       )}
                     </span>
@@ -594,102 +733,37 @@ export function GitHubLauncherView({
                           ? "text-zinc-600 font-normal"
                           : isFailed
                           ? "font-semibold text-[#EF3028]"
-                          : isSkipped
-                          ? "text-zinc-400 font-normal"
                           : "text-zinc-400 font-normal"
                       }`}
                     >
-                      {stage.label}
+                      {stageLabel}
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    {isSkipped && (
-                      <span className="text-[10px] text-zinc-400 font-mono uppercase tracking-wider">
-                        Skipped
-                      </span>
-                    )}
-                    {displayDetail && !isSkipped && (
-                      <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
-                        {displayDetail}
-                      </span>
-                    )}
-                  </div>
+                  {!dedicatedMode ? (
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isSkipped && (
+                        <span className="text-[10px] text-zinc-400 font-mono uppercase tracking-wider">
+                          Skipped
+                        </span>
+                      )}
+                      {displayDetail && !isSkipped && (
+                        <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                          {displayDetail}
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
           </ol>
         </div>
 
-        {/* Collapsible Technical Details (Commit SHA, preview route, logs) */}
-        <div className="mt-5 border-t border-zinc-100 pt-4">
-          <button
-            type="button"
-            onClick={() => setShowTechnicalDetails(!showTechnicalDetails)}
-            aria-expanded={showTechnicalDetails}
-            className="flex w-full items-center justify-between text-xs text-zinc-500 hover:text-zinc-800 transition font-medium cursor-pointer"
-          >
-            <span className="flex items-center gap-1.5">
-              <svg
-                className={`w-3.5 h-3.5 transition-transform text-zinc-400 ${showTechnicalDetails ? "rotate-90" : ""}`}
-                viewBox="0 0 20 20"
-                fill="currentColor"
-              >
-                <path
-                  fillRule="evenodd"
-                  d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
-                  clipRule="evenodd"
-                />
-              </svg>
-              Technical details
-            </span>
-            <span className="text-[11px] text-zinc-400 tabular-nums">
-              {logs.length > 0 ? `${logs.length} ${logs.length === 1 ? "log" : "logs"}` : "Details"}
-            </span>
-          </button>
-
-          {showTechnicalDetails && (
-            <div className="mt-3.5 space-y-3 text-left">
-              {/* Technical Metadata Grid */}
-              <div className="grid grid-cols-2 gap-2 text-[11px] bg-zinc-50 border border-zinc-100 rounded-lg p-2.5">
-                <div>
-                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
-                    Commit SHA
-                  </span>
-                  <span className="font-mono text-zinc-700 break-all select-all">
-                    {commitSha ? commitSha : "Latest commit"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[10px] uppercase font-semibold text-zinc-400 tracking-wider block">
-                    Requested Preview
-                  </span>
-                  <span className="font-mono text-zinc-700 select-all">
-                    {targetPath || "/"}
-                  </span>
-                </div>
-              </div>
-
-              {/* Real Setup Logs Container */}
-              <div
-                ref={logContainerRef}
-                className="h-44 w-full overflow-y-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300 border border-zinc-800 shadow-inner select-text"
-              >
-                {logs.length === 0 ? (
-                  <div className="text-zinc-500 italic">Waiting for setup output…</div>
-                ) : (
-                  logs.map((log, i) => (
-                    <div key={i} className="leading-relaxed whitespace-pre-wrap break-all">
-                      {log}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
-        </div>
+        {/* Collapsible Technical Details (Repository, Ref, Commit SHA, preview route, logs) */}
+        {renderTechnicalDetailsSection("h-44", "Waiting for setup output…")}
       </div>
-      {branding.showPoweredBy ? (
+      {branding.showPoweredBy || dedicatedMode ? (
         <div className="mt-4">
           <PoweredByPlayground />
         </div>

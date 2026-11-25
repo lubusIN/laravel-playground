@@ -3062,18 +3062,64 @@ export function App() {
               updateStage("import_files", "completed");
               updateStage("dependencies", "running");
             } else if (activeStep.id === "prepare_env") {
+              updateStage("import_files", "completed");
+              if (isDedicatedMode) {
+                updateStage("dependencies", "running");
+              } else {
+                updateStage("dependencies", "completed");
+                updateStage("configure", "running");
+              }
+            } else if (activeStep.id === "database_setup") {
+              updateStage("import_files", "completed");
+              if (isDedicatedMode) {
+                updateStage("dependencies", "running");
+              } else {
+                updateStage("dependencies", "completed");
+                updateStage("configure", "running");
+              }
+            } else if (
+              activeStep.id === "database_migrate" ||
+              activeStep.id === "database_seed" ||
+              activeStep.id.startsWith("composer_script_") ||
+              activeStep.id.startsWith("artisan_")
+            ) {
+              updateStage("import_files", "completed");
               updateStage("dependencies", "completed");
               updateStage("configure", "running");
-            } else if (activeStep.id === "database_setup" || activeStep.id === "database_migrate" || activeStep.id === "database_seed") {
+            } else if (
+              activeStep.id === "npm_install" ||
+              activeStep.id === "frontend_build" ||
+              activeStep.id === "filament_assets" ||
+              activeStep.id.startsWith("storage_link_")
+            ) {
+              updateStage("import_files", "completed");
               updateStage("dependencies", "completed");
-              updateStage("configure", "running");
-            } else if (activeStep.id === "npm_install" || activeStep.id === "frontend_build" || activeStep.id === "filament_assets") {
-              updateStage("configure", "completed");
-              updateStage("assets", "running");
-            } else if (activeStep.id === "prepare_preview") {
-              updateStage("configure", "completed");
               setGitHubLauncherStages((prev) =>
                 prev.map((s) => {
+                  if (s.id === "configure") {
+                    return {
+                      ...s,
+                      status: s.status === "running" ? "completed" : s.status === "pending" ? "skipped" : s.status,
+                    };
+                  }
+                  if (s.id === "assets") {
+                    return { ...s, status: "running" };
+                  }
+                  return s;
+                })
+              );
+            } else if (activeStep.id === "prepare_preview") {
+              setGitHubLauncherStages((prev) =>
+                prev.map((s) => {
+                  if (s.id === "dependencies" && (s.status === "running" || s.status === "pending")) {
+                    return { ...s, status: s.status === "running" ? "completed" : "skipped" };
+                  }
+                  if (s.id === "configure") {
+                    return {
+                      ...s,
+                      status: s.status === "running" ? "completed" : s.status === "pending" ? "skipped" : s.status,
+                    };
+                  }
                   if (s.id === "assets") {
                     return {
                       ...s,

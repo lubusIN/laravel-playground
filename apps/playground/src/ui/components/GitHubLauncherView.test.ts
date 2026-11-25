@@ -5,9 +5,13 @@ import {
   GitHubLauncherView,
   formatReadableProjectName,
   formatElapsedTimer,
+  getDedicatedStageLabel,
+  getDedicatedStepSubtext,
   type GitHubLauncherStage,
   type GitHubLauncherViewProps,
 } from "./GitHubLauncherView";
+import { BrandingProvider } from "../branding/BrandingContext";
+import { DEFAULT_PLAYGROUND_BRANDING, type ResolvedBranding } from "../../setup/brandingService";
 
 describe("GitHubLauncherView Refinements", () => {
   const default6Stages: GitHubLauncherStage[] = [
@@ -328,6 +332,179 @@ describe("GitHubLauncherView Refinements", () => {
       expect(html).toContain("Snapshot storage corrupted or expired.");
       expect(html).toContain("Retry");
       expect(html).toContain("Open Playground");
+    });
+  });
+
+  describe("Dedicated Mode Approachable Product Demo UX", () => {
+    const customProductBranding: ResolvedBranding = {
+      ...DEFAULT_PLAYGROUND_BRANDING,
+      source: "dedicated",
+      appName: "Acme CRM",
+      documentTitle: "Acme CRM",
+      primaryColor: "#0f766e",
+      primaryForeground: "#ffffff",
+      website: "https://acme-crm.example",
+      assets: {
+        logo: "data:image/svg+xml;base64,PHN2Zy8+",
+        favicon: "data:image/svg+xml;base64,PHN2Zy8+",
+      },
+      faviconHref: "data:image/svg+xml;base64,PHN2Zy8+",
+      isCustomShellBranded: true,
+      showPoweredBy: true,
+      sourceFile: "_playground/config.json",
+    };
+
+    it("renders approachable first-time setup with centered branding, non-technical checklist, and 520px card", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(BrandingProvider, {
+          branding: customProductBranding,
+          children: React.createElement(GitHubLauncherView, {
+            owner: "acme",
+            repo: "crm-demo",
+            projectName: "crm-demo",
+            refName: "demo-branch",
+            commitSha: "abcdef1234567890",
+            targetPath: "/dashboard",
+            dedicatedMode: true,
+            isReturningVisit: false,
+            stages: [
+              { id: "download", label: "Download project", status: "completed", detail: "5.4 MB" },
+              { id: "import_files", label: "Import files", status: "completed", detail: "Analyzing..." },
+              { id: "dependencies", label: "Install dependencies", status: "running" },
+              { id: "configure", label: "Configure application", status: "pending" },
+              { id: "assets", label: "Build assets", status: "skipped" },
+              { id: "preview", label: "Start preview", status: "pending" },
+            ],
+            currentStepMessage: "Install Composer dependencies",
+            logs: [
+              "Installing Composer packages (laravel/framework)...",
+              "Running php artisan migrate --seed",
+            ],
+            onRetry: vi.fn(),
+            onBackToPlayground: vi.fn(),
+          }),
+        })
+      );
+
+      // Card width within 500-540px range
+      expect(html).toContain("max-w-[520px]");
+
+      // Centered logo WITHOUT duplicate product name span beside it
+      expect(html).toContain("flex justify-center");
+      expect(html).toContain('<img src="data:image/svg+xml;base64,PHN2Zy8+" alt="Acme CRM"');
+      expect(html).not.toContain(">Acme CRM</span>");
+
+      // Centered heading and approachable first-time copy without browser-storage sentence
+      expect(html).toContain("text-center");
+      expect(html).toContain("Getting your demo ready");
+      expect(html).toContain("This may take a few minutes on your first visit.");
+      expect(html).not.toContain("Your project will be saved in this browser.");
+      expect(html).not.toContain("Getting Acme CRM ready");
+
+      // Left-aligned checklist with non-technical labels using resolved app name
+      expect(html).toContain("text-left");
+      expect(html).toContain("Download application");
+      expect(html).toContain("Prepare application files");
+      expect(html).toContain("Set up application");
+      expect(html).toContain("Prepare demo data");
+      expect(html).toContain("Finalize setup");
+      expect(html).toContain("Launch Acme CRM");
+
+      // Friendly active subtext instead of raw Composer message
+      expect(html).toContain("Installing core components…");
+      expect(html).not.toContain("Install Composer dependencies");
+
+      // Developer info & file sizes & log counts removed from primary UI (Technical details collapsed)
+      expect(html).not.toContain("acme/crm-demo");
+      expect(html).not.toContain("demo-branch");
+      expect(html).not.toContain("abcdef1234567890");
+      expect(html).not.toContain("5.4 MB");
+      expect(html).not.toContain("Analyzing...");
+      expect(html).not.toContain("2 logs");
+      expect(html).not.toContain(">Skipped</span>");
+      expect(html).toContain("Technical details");
+      expect(html).toContain('aria-expanded="false"');
+
+      // Subtle attribution outside card
+      expect(html).toContain("Powered by Playground");
+    });
+
+    it("renders approachable returning-visitor restoration card in dedicated mode", () => {
+      const html = renderToStaticMarkup(
+        React.createElement(BrandingProvider, {
+          branding: customProductBranding,
+          children: React.createElement(GitHubLauncherView, {
+            owner: "acme",
+            repo: "crm-demo",
+            projectName: "crm-demo",
+            refName: "demo-branch",
+            commitSha: "abcdef1234567890",
+            targetPath: "/dashboard",
+            dedicatedMode: true,
+            isReturningVisit: true,
+            stages: [
+              { id: "restore_project", label: "Restore project", status: "running", detail: "Snapshot" },
+              { id: "preview", label: "Start preview", status: "pending" },
+            ],
+            currentStepMessage: "Restoring saved project...",
+            logs: ["Snapshot restored"],
+            onRetry: vi.fn(),
+            onBackToPlayground: vi.fn(),
+          }),
+        })
+      );
+
+      expect(html).toContain("max-w-[520px]");
+      expect(html).toContain("Getting your demo ready");
+      expect(html).toContain("Getting things ready for you…");
+      expect(html).toContain("Restoring your session…");
+      expect(html).toContain('<img src="data:image/svg+xml;base64,PHN2Zy8+" alt="Acme CRM"');
+      expect(html).not.toContain(">Acme CRM</span>");
+
+      expect(html).not.toContain("Opening Acme CRM");
+      expect(html).not.toContain("acme/crm-demo");
+      expect(html).not.toContain("demo-branch");
+      expect(html).not.toContain("Restoring saved project...");
+      expect(html).not.toContain("Snapshot");
+      expect(html).not.toContain("1 log");
+      expect(html).toContain("Powered by Playground");
+    });
+
+    it("maps dedicated stage labels and non-technical sub-status messages cleanly", () => {
+      expect(getDedicatedStageLabel({ id: "download", label: "Download project", status: "pending" }, "Shop")).toBe(
+        "Download application"
+      );
+      expect(getDedicatedStageLabel({ id: "import_files", label: "Import files", status: "pending" }, "Shop")).toBe(
+        "Prepare application files"
+      );
+      expect(getDedicatedStageLabel({ id: "dependencies", label: "Install dependencies", status: "pending" }, "Shop")).toBe(
+        "Set up application"
+      );
+      expect(getDedicatedStageLabel({ id: "configure", label: "Configure application", status: "pending" }, "Shop")).toBe(
+        "Prepare demo data"
+      );
+      expect(getDedicatedStageLabel({ id: "assets", label: "Build assets", status: "pending" }, "Shop")).toBe(
+        "Finalize setup"
+      );
+      expect(getDedicatedStageLabel({ id: "preview", label: "Start preview", status: "pending" }, "Shop")).toBe(
+        "Launch Shop"
+      );
+
+      expect(getDedicatedStepSubtext("download", "Downloading repository archive... (12.4 MB)", "Shop", false)).toBe(
+        "Downloading application files…"
+      );
+      expect(getDedicatedStepSubtext("dependencies", "Configure environment", "Shop", false)).toBe(
+        "Configuring application settings…"
+      );
+      expect(getDedicatedStepSubtext("configure", "Run composer setup-demo", "Shop", false)).toBe(
+        "Setting up sample demo data…"
+      );
+      expect(getDedicatedStepSubtext("assets", "Build frontend assets", "Shop", false)).toBe(
+        "Building user interface…"
+      );
+      expect(getDedicatedStepSubtext("preview", "Prepare Laravel preview", "Shop", false)).toBe(
+        "Starting Shop…"
+      );
     });
   });
 });
