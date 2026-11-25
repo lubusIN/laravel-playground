@@ -337,7 +337,7 @@ export function PoweredByPlayground({
       data-testid="powered-by-playground"
       className={`inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors ${tone} ${className}`}
     >
-      <span>Powered by Playground</span>
+      <span>Playground for Laravel</span>
     </a>
   );
 }
