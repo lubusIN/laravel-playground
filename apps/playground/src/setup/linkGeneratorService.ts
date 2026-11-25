@@ -277,7 +277,7 @@ export async function fetchRawGitHubAssetBytes(
  * Discovers and validates Playground configuration at the specified commit SHA
  * without executing any repository code.
  * Precedence (no merging, no silent fallback on invalid preferred file):
- * 1. `.playground/config.json`
+ * 1. `_playground/config.json`
  * 2. `playground.json`
  * 3. Legacy `.laravel-playground.json`
  */

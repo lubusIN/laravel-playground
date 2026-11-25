@@ -35,18 +35,18 @@
         },
         "logo": {
           "type": "string",
-          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
-          "description": "Relative asset path within .playground/ for the primary (light-surface) logo."
+          "pattern": "^(\\.\\/)?(_playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?_playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within _playground/ for the primary (light-surface) logo."
         },
         "logoDark": {
           "type": "string",
-          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
-          "description": "Relative asset path within .playground/ for the dark-surface logo."
+          "pattern": "^(\\.\\/)?(_playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?_playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within _playground/ for the dark-surface logo."
         },
         "favicon": {
           "type": "string",
-          "pattern": "^(\\.\\/)?(\\.playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?\\.playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
-          "description": "Relative asset path within .playground/ for the browser favicon in dedicated deployments."
+          "pattern": "^(\\.\\/)?(_playground\\/)?assets\\/.+\\.(svg|png|jpe?g|webp|ico)$|^(\\.\\/)?_playground\\/.+\\.(svg|png|jpe?g|webp|ico)$",
+          "description": "Relative asset path within _playground/ for the browser favicon in dedicated deployments."
         },
         "primaryColor": {
           "type": "string",

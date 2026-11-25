@@ -2939,7 +2939,7 @@ export function App() {
           const finalStatus = await activeApi.getStatus();
           setStatus(finalStatus);
 
-          // Discover repository configuration with standard precedence (.playground/config.json -> playground.json -> legacy)
+          // Discover repository configuration with standard precedence (_playground/config.json -> playground.json -> legacy)
           const wsConfigDiscovery = await discoverPlaygroundConfigFromWorkspace(activeApi).catch(() => null);
           const parsedPlaygroundCfg = wsConfigDiscovery?.config ?? null;
           const loginCfg = parsedPlaygroundCfg?.login ?? null;

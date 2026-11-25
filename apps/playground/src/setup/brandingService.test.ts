@@ -40,7 +40,7 @@ describe("Playground Project Directory & Custom Branding", () => {
 
   describe("Asset Security & SVG Sanitization", () => {
     it("sanitizes clean SVG assets into base64 data URLs", () => {
-      const res = sanitizeSvgAssetBytes(new TextEncoder().encode(validSvg), ".playground/assets/logo.svg");
+      const res = sanitizeSvgAssetBytes(new TextEncoder().encode(validSvg), "_playground/assets/logo.svg");
       expect(res.valid).toBe(true);
       expect(res.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/);
     });
@@ -71,18 +71,18 @@ describe("Playground Project Directory & Custom Branding", () => {
 
       // Text claiming to be a PNG
       const fakePng = sanitizeAndEncodeBrandingAsset(
-        ".playground/assets/logo.png",
+        "_playground/assets/logo.png",
         new TextEncoder().encode("<svg></svg>")
       );
       expect(fakePng.valid).toBe(false);
 
       // Valid PNG passes signature verification
-      const realPng = sanitizeAndEncodeBrandingAsset(".playground/assets/logo.png", validPng);
+      const realPng = sanitizeAndEncodeBrandingAsset("_playground/assets/logo.png", validPng);
       expect(realPng.valid).toBe(true);
       expect(realPng.dataUrl).toMatch(/^data:image\/png;base64,/);
     });
 
-    it("rejects unsafe branding asset paths (traversal, external URLs, outside .playground/)", () => {
+    it("rejects unsafe branding asset paths (traversal, external URLs, outside _playground/)", () => {
       const badConfig = validatePlaygroundConfig(
         {
           version: 1,
@@ -93,10 +93,21 @@ describe("Playground Project Directory & Custom Branding", () => {
             website: "javascript:alert(1)",
           },
         },
-        { configDir: ".playground" }
+        { configDir: "_playground" }
       );
       expect(badConfig.valid).toBe(false);
       expect(badConfig.errors.length).toBeGreaterThanOrEqual(4);
+
+      const dotPlaygroundRejected = validatePlaygroundConfig(
+        {
+          version: 1,
+          branding: {
+            logo: ".playground/assets/logo.svg",
+          },
+        },
+        { configDir: "" }
+      );
+      expect(dotPlaygroundRejected.valid).toBe(false);
     });
 
     it("validates primary color syntax and contrast against light surfaces and foreground text", () => {
@@ -130,15 +141,15 @@ describe("Playground Project Directory & Custom Branding", () => {
           website: "https://gymie.in",
         },
       },
-      { configDir: ".playground" }
+      { configDir: "_playground" }
     ).config!;
 
     it("preserves Playground identity, favicon, title, and accent color in standard mode while exposing project logo & name", async () => {
       const resolved = await resolveBranding({
         deploymentConfig: standardDeployment,
         config: sampleConfig,
-        sourceFile: ".playground/config.json",
-        configDir: ".playground",
+        sourceFile: "_playground/config.json",
+        configDir: "_playground",
         repoFullName: "lubusIN/gymie",
         commitSha: "commit123",
         loadAssetBytes: async () => new TextEncoder().encode(validSvg),
@@ -158,8 +169,8 @@ describe("Playground Project Directory & Custom Branding", () => {
       const resolvedDedicated = await resolveBranding({
         deploymentConfig: dedicatedGymieDeployment,
         config: sampleConfig,
-        sourceFile: ".playground/config.json",
-        configDir: ".playground",
+        sourceFile: "_playground/config.json",
+        configDir: "_playground",
         repoFullName: "lubusIN/gymie",
         commitSha: "commit123",
         loadAssetBytes: async () => new TextEncoder().encode(validSvg),
@@ -179,8 +190,8 @@ describe("Playground Project Directory & Custom Branding", () => {
       const unrelated = await resolveBranding({
         deploymentConfig: dedicatedGymieDeployment,
         config: sampleConfig,
-        sourceFile: ".playground/config.json",
-        configDir: ".playground",
+        sourceFile: "_playground/config.json",
+        configDir: "_playground",
         repoFullName: "other/repo",
         commitSha: "commit123",
         loadAssetBytes: async () => new TextEncoder().encode(validSvg),
@@ -195,8 +206,8 @@ describe("Playground Project Directory & Custom Branding", () => {
       const resolved = await resolveBranding({
         deploymentConfig: dedicatedGymieDeployment,
         config: sampleConfig,
-        sourceFile: ".playground/config.json",
-        configDir: ".playground",
+        sourceFile: "_playground/config.json",
+        configDir: "_playground",
         repoFullName: "lubusIN/gymie",
         commitSha: "commit123",
         loadAssetBytes: async (p) => {
@@ -219,9 +230,9 @@ describe("Playground Project Directory & Custom Branding", () => {
       globalThis.fetch = originalFetch;
     });
 
-    it("resolves .playground/config.json and assets from a ZIP import", async () => {
+    it("resolves _playground/config.json and assets from a ZIP import", async () => {
       const zip = zipSync({
-        "gymie-main/.playground/config.json": new TextEncoder().encode(
+        "gymie-main/_playground/config.json": new TextEncoder().encode(
           JSON.stringify({
             version: 1,
             name: "Gymie",
@@ -232,7 +243,7 @@ describe("Playground Project Directory & Custom Branding", () => {
             },
           })
         ),
-        "gymie-main/.playground/assets/logo.svg": new TextEncoder().encode(validSvg),
+        "gymie-main/_playground/assets/logo.svg": new TextEncoder().encode(validSvg),
       });
 
       const resolved = await resolveBrandingFromZip({
@@ -246,10 +257,10 @@ describe("Playground Project Directory & Custom Branding", () => {
       expect(resolved.isCustomShellBranded).toBe(false);
     });
 
-    it("resolves .playground/config.json and assets from local /workspace filesystem", async () => {
+    it("resolves _playground/config.json and assets from local /workspace filesystem", async () => {
       const mockApi: any = {
         readText: vi.fn(async (p: string) => {
-          if (p === "/workspace/.playground/config.json") {
+          if (p === "/workspace/_playground/config.json") {
             return JSON.stringify({
               version: 1,
               name: "Local Branded App",
@@ -259,7 +270,7 @@ describe("Playground Project Directory & Custom Branding", () => {
           throw new Error("ENOENT");
         }),
         readBinary: vi.fn(async (p: string) => {
-          if (p === "/workspace/.playground/assets/logo.svg") {
+          if (p === "/workspace/_playground/assets/logo.svg") {
             return new TextEncoder().encode(validSvg);
           }
           throw new Error("ENOENT");
@@ -277,11 +288,11 @@ describe("Playground Project Directory & Custom Branding", () => {
       expect(resolved.assets.logo).toMatch(/^data:image\/svg\+xml;base64,/);
     });
 
-    it("fetches remote .playground/config.json and branding assets from the exact resolved commit SHA", async () => {
+    it("fetches remote _playground/config.json and branding assets from the exact resolved commit SHA", async () => {
       const fetchedUrls: string[] = [];
       globalThis.fetch = vi.fn(async (url: string) => {
         fetchedUrls.push(url);
-        if (url.includes("/deadbeef1234/.playground/config.json")) {
+        if (url.includes("/deadbeef1234/_playground/config.json")) {
           return {
             ok: true,
             status: 200,
@@ -300,7 +311,7 @@ describe("Playground Project Directory & Custom Branding", () => {
               }),
           } as any;
         }
-        if (url.includes("/deadbeef1234/.playground/assets/")) {
+        if (url.includes("/deadbeef1234/_playground/assets/")) {
           return {
             ok: true,
             status: 200,
@@ -326,10 +337,10 @@ describe("Playground Project Directory & Custom Branding", () => {
       expect(fetchedUrls.every((u) => u.includes("deadbeef1234"))).toBe(true);
     });
 
-    it("preserves .playground/ directory in tracking exclusions", () => {
-      expect(isExcludedFromTracking(".playground/config.json")).toBe(false);
-      expect(isExcludedFromTracking(".playground/assets/logo.svg")).toBe(false);
-      expect(isExcludedFromTracking("/workspace/.playground/assets/favicon.svg")).toBe(false);
+    it("preserves _playground/ directory in tracking exclusions", () => {
+      expect(isExcludedFromTracking("_playground/config.json")).toBe(false);
+      expect(isExcludedFromTracking("_playground/assets/logo.svg")).toBe(false);
+      expect(isExcludedFromTracking("/workspace/_playground/assets/favicon.svg")).toBe(false);
       expect(isExcludedFromTracking(".playground_bootstrapped")).toBe(true);
     });
   });
@@ -373,7 +384,7 @@ describe("Playground Project Directory & Custom Branding", () => {
         faviconHref: svgData,
         isCustomShellBranded: true,
         showPoweredBy: true,
-        sourceFile: ".playground/config.json",
+        sourceFile: "_playground/config.json",
       };
 
       const launcherHtml = renderToStaticMarkup(
@@ -463,7 +474,7 @@ describe("Playground Project Directory & Custom Branding", () => {
           }),
         })
       );
-      expect(settingsHtml).toContain(".playground/config.json");
+      expect(settingsHtml).toContain("_playground/config.json");
       expect(settingsHtml).toContain("Open-source fitness management");
       expect(settingsHtml).toContain("Powered by Playground");
 

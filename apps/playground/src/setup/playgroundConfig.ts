@@ -143,20 +143,20 @@ export const ALLOWED_BRANDING_ASSET_EXTENSIONS = [
 ] as const;
 
 export const CONFIG_SEARCH_ORDER = [
-  { file: ".playground/config.json", configDir: ".playground" },
+  { file: "_playground/config.json", configDir: "_playground" },
   { file: "playground.json", configDir: "" },
 ] as const;
 
 export const LEGACY_CONFIG_FILE = ".laravel-playground.json";
 
 export interface ValidatePlaygroundConfigOptions {
-  /** Directory of the config file relative to repo root (e.g. ".playground" or ""). */
+  /** Directory of the config file relative to repo root (e.g. "_playground" or ""). */
   configDir?: string;
 }
 
 /**
  * Validates and resolves a branding asset path relative to configDir,
- * ensuring it strictly stays inside the repository's `.playground/` directory
+ * ensuring it strictly stays inside the repository's `_playground/` directory
  * without directory traversal or external URL schemes.
  */
 export function validateBrandingAssetPath(
@@ -186,7 +186,7 @@ export function validateBrandingAssetPath(
   if (trimmed.startsWith("/")) {
     return {
       valid: false,
-      error: `Absolute asset paths are not allowed ("${trimmed}"). Use a path relative to ".playground/".`,
+      error: `Absolute asset paths are not allowed ("${trimmed}"). Use a path relative to "_playground/".`,
     };
   }
   if (trimmed.includes("?") || trimmed.includes("#")) {
@@ -215,14 +215,14 @@ export function validateBrandingAssetPath(
 
   const cleanRelSegments = relSegments.filter((seg) => seg !== ".");
   if (cleanRelSegments.length === 0) {
-    return { valid: false, error: "Asset path must point to a file inside .playground/." };
+    return { valid: false, error: "Asset path must point to a file inside _playground/." };
   }
 
   const resolvedPath = [...baseSegments, ...cleanRelSegments].join("/");
-  if (!resolvedPath.startsWith(".playground/")) {
+  if (!resolvedPath.startsWith("_playground/")) {
     return {
       valid: false,
-      error: `Branding asset path "${trimmed}" must resolve inside the ".playground/" directory (resolved "${resolvedPath}").`,
+      error: `Branding asset path "${trimmed}" must resolve inside the "_playground/" directory (resolved "${resolvedPath}").`,
     };
   }
 
@@ -780,7 +780,7 @@ function findZipConfigKey(keys: string[], relativePath: string, topPrefix: strin
 /**
  * Discovers and validates Playground configuration from a repository ZIP buffer.
  * Precedence (strict, no merging, no silent fallback on invalid preferred config):
- * 1. `.playground/config.json`
+ * 1. `_playground/config.json`
  * 2. `playground.json`
  * 3. Legacy `.laravel-playground.json`
  */
@@ -793,7 +793,7 @@ export function discoverPlaygroundConfigFromZip(
     const keys = Object.keys(unzipped);
     const topPrefix = getZipTopDirPrefix(keys);
 
-    // 1. Check ordered configuration files (.playground/config.json -> playground.json)
+    // 1. Check ordered configuration files (_playground/config.json -> playground.json)
     for (const candidate of CONFIG_SEARCH_ORDER) {
       const matchedKey = findZipConfigKey(keys, candidate.file, topPrefix);
       if (matchedKey) {
@@ -840,7 +840,7 @@ export function discoverPlaygroundConfigFromZip(
 
 /**
  * Discovers and validates Playground configuration from the active /workspace filesystem.
- * Precedence: `.playground/config.json` -> `playground.json` -> `.laravel-playground.json`.
+ * Precedence: `_playground/config.json` -> `playground.json` -> `.laravel-playground.json`.
  */
 export async function discoverPlaygroundConfigFromWorkspace(
   api: PlaygroundApi

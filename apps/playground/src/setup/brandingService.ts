@@ -349,7 +349,7 @@ function getBinaryImageMime(resolvedPath: string, bytes: Uint8Array): string | n
 }
 
 /**
- * Validates and safely encodes any allowed `.playground/` branding asset (.svg or binary image)
+ * Validates and safely encodes any allowed `_playground/` branding asset (.svg or binary image)
  * into an isolated `data:` URL.
  */
 export function sanitizeAndEncodeBrandingAsset(
@@ -407,7 +407,7 @@ export interface ResolveBrandingOptions {
 
 /**
  * Centralized, typed branding resolver that enforces deployment permissions,
- * resolves relative `.playground/` assets securely, validates colors and URLs,
+ * resolves relative `_playground/` assets securely, validates colors and URLs,
  * and produces clean fallbacks on any error.
  */
 export async function resolveBranding(
@@ -460,7 +460,7 @@ export async function resolveBranding(
   }
 
   const assets: ResolvedBrandingAssetUrls = {};
-  const configDir = options.configDir ?? (options.sourceFile === ".playground/config.json" ? ".playground" : "");
+  const configDir = options.configDir ?? (options.sourceFile === "_playground/config.json" ? "_playground" : "");
 
   if (rawBranding && options.loadAssetBytes) {
     const assetRequests: Array<{ key: keyof ResolvedBrandingAssetUrls; rawPath?: string }> = [
@@ -473,7 +473,7 @@ export async function resolveBranding(
     await Promise.all(
       assetRequests.map(async ({ key, rawPath }) => {
         if (!rawPath) return;
-        const effectiveConfigDir = rawPath.trim().startsWith(".playground/") ? "" : configDir;
+        const effectiveConfigDir = rawPath.trim().startsWith("_playground/") ? "" : configDir;
         const pathCheck = validateBrandingAssetPath(rawPath, effectiveConfigDir);
         if (!pathCheck.valid || !pathCheck.resolvedPath) {
           warnings.push(pathCheck.error || `Rejected unsafe ${key} asset path "${rawPath}".`);

@@ -290,9 +290,9 @@ describe("linkGeneratorService", () => {
       expect(res.config?.preview?.view).toBe("split");
     });
 
-    it("prefers .playground/config.json over root playground.json and rejects invalid preferred config without falling back", async () => {
+    it("prefers _playground/config.json over root playground.json and rejects invalid preferred config without falling back", async () => {
       globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
-        if (url.includes(".playground/config.json")) {
+        if (url.includes("_playground/config.json")) {
           return {
             ok: true,
             status: 200,
@@ -317,12 +317,12 @@ describe("linkGeneratorService", () => {
       const res = await fetchRemotePlaygroundConfig("lubusIN", "gymie", "abc1234");
       expect(res.found).toBe(true);
       expect(res.valid).toBe(true);
-      expect(res.sourceFile).toBe(".playground/config.json");
-      expect(res.config?.branding?.logo).toBe(".playground/assets/logo.svg");
+      expect(res.sourceFile).toBe("_playground/config.json");
+      expect(res.config?.branding?.logo).toBe("_playground/assets/logo.svg");
 
-      // When .playground/config.json exists and is invalid, must report error without falling back to playground.json
+      // When _playground/config.json exists and is invalid, must report error without falling back to playground.json
       globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
-        if (url.includes(".playground/config.json")) {
+        if (url.includes("_playground/config.json")) {
           return { ok: true, status: 200, text: async () => "{ malformed" };
         }
         if (url.includes("/playground.json")) {
@@ -338,7 +338,7 @@ describe("linkGeneratorService", () => {
       const badRes = await fetchRemotePlaygroundConfig("lubusIN", "gymie", "abc1234");
       expect(badRes.found).toBe(true);
       expect(badRes.valid).toBe(false);
-      expect(badRes.sourceFile).toBe(".playground/config.json");
+      expect(badRes.sourceFile).toBe("_playground/config.json");
     });
 
     it("detects fallback .laravel-playground.json when playground.json is not found", async () => {
