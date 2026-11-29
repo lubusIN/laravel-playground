@@ -112,14 +112,14 @@ export async function resolveNetProxyDeploymentPolicy(env = {}, requestUrl = "")
     "";
   const envNetModeRaw = rawEnvNetMode.toLowerCase();
   const rawEnvNetApproved =
-    env?.VITE_PLAYGROUND_NETWORK_APPROVED ?? env?.VITE_PLAYGROUND_NETWORKING_APPROVED;
+    String(env?.VITE_PLAYGROUND_NETWORK_APPROVED ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_APPROVED;
   const hasExplicitEnvNet = Boolean(envNetModeRaw || rawEnvNetApproved);
   const envApproved = parseBooleanFlag(rawEnvNetApproved);
   const envAllowWrites = parseBooleanFlag(
-    env?.VITE_PLAYGROUND_NETWORK_ALLOW_WRITES ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES
+    String(env?.VITE_PLAYGROUND_NETWORK_ALLOW_WRITES ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES
   );
   const envAllowedOrigins = parseOriginsHeaderOrEnv(
-    env?.VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS
+    String(env?.VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS
   );
 
   if ((envMode === "dedicated" || envMode === "standard") && (hasExplicitEnvNet || envMode === "standard")) {

@@ -88,21 +88,12 @@ export function logProjectLifecycleDiagnostic(entry: ProjectLifecycleDiagnosticE
   }
 }
 export interface ZipImportResult {
-  ok: boolean;
   totalZipEntries: number;
   filesWritten: number;
   filesSkipped: number;
-  skippedReasons: Record<string, string>;
-  filesExtracted: string[];
-  workspaceFilesCount: number;
-  workspaceTopLevelEntries: string[];
-  hasComposerJson: boolean;
-  hasArtisan: boolean;
   prefixStripped: string | null;
-  targetPhpVersion: "8.3" | "8.4";
   projectId: string;
   sessionId: string;
-  error?: string;
 }
 
 export type LogEntry = {
@@ -473,12 +464,13 @@ async function create(): Promise<PlaygroundApi> {
   });
   (api as any).syncSwNetworkPolicy = (swPolicy: any) => {
     latestSwNetworkPolicy = swPolicy;
+    const policyScope = scopeValue;
     const postToTarget = (target: ServiceWorker | null | undefined) => {
-      if (!target) return;
+      if (!target || policyScope !== scopeValue || latestSwNetworkPolicy !== swPolicy) return;
       try {
         target.postMessage({
           type: "playground/config",
-          ...(scopeValue ? { scope: scopeValue } : {}),
+          ...(policyScope ? { scope: policyScope } : {}),
           networkPolicy: swPolicy,
         });
       } catch {

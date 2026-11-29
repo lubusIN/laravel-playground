@@ -151,14 +151,44 @@ describe("ProjectSyncService", () => {
   it("keeps the previous manifest when a referenced stylesheet was not published", async () => {
     const manifestPath = "/workspace/public/build/manifest.json";
     mockPhpFs.set(manifestPath, "previous manifest");
+    mockPhpFs.set("/workspace/public/build/assets/app.js", "previous asset");
     mockVfs.set("/project/public/build/manifest.json", JSON.stringify({
       "resources/js/app.js": { file: "assets/app.js", css: ["assets/missing.css"] },
     }));
     mockVfs.set("/project/public/build/assets/app.js", new TextEncoder().encode("console.log(1);"));
     const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
 
-    await expect(service.syncFromNode()).rejects.toThrow("Build did not publish asset");
+    await expect(service.syncFromNode()).rejects.toThrow("assets/missing.css");
     expect(mockPhpFs.get(manifestPath)).toBe("previous manifest");
+    expect(mockPhpFs.get("/workspace/public/build/assets/app.js")).toBe("previous asset");
+  });
+
+  it("restores the previous assets and both manifests when a manifest write fails", async () => {
+    const build = "/workspace/public/build";
+    mockPhpFs.set(build + "/assets/app.js", "previous asset");
+    mockPhpFs.set(build + "/manifest.json", "previous manifest");
+    mockPhpFs.set(build + "/.vite/manifest.json", "previous manifest");
+    mockVfs.set("/project/public/build/manifest.json", JSON.stringify({ app: { file: "assets/app.js" } }));
+    mockVfs.set("/project/public/build/assets/app.js", new TextEncoder().encode("new asset"));
+    vi.mocked(mockApi.writeText!).mockImplementationOnce(async (path, text) => { mockPhpFs.set(path, text); })
+      .mockRejectedValueOnce(new Error("manifest write failed"));
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+
+    await expect(service.syncFromNode()).rejects.toThrow("manifest write failed");
+    expect(mockPhpFs.get(build + "/assets/app.js")).toBe("previous asset");
+    expect(mockPhpFs.get(build + "/manifest.json")).toBe("previous manifest");
+    expect(mockPhpFs.get(build + "/.vite/manifest.json")).toBe("previous manifest");
+  });
+
+  it("returns the manifest published in a custom build directory", async () => {
+    const manifest = { app: { file: "assets/app.js" } };
+    mockVfs.set("/project/public/custom/.vite/manifest.json", JSON.stringify(manifest));
+    mockVfs.set("/project/public/custom/assets/app.js", new TextEncoder().encode("new asset"));
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+
+    const result = await service.build();
+    expect(result.success).toBe(true);
+    expect(result.manifest).toEqual(manifest);
   });
 
   it("syncFromNode copies manifest and assets to PHP-WASM and removes hot file", async () => {
@@ -254,12 +284,44 @@ describe("ProjectSyncService", () => {
     mockPhpFs.set("/workspace/tools/report.mjs", "console.log('report');");
     const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
 
-    await service.runCommand("node", ["tools/check.mjs"]);
+    await service.runCommand("node", ["--trace-warnings", "tools/check.mjs"]);
 
     expect(mockVfs.has("/project/tools/check.mjs")).toBe(true);
     expect(mockVfs.has("/project/tools/report.mjs")).toBe(true);
     expect(mockRuntime.spawn).toHaveBeenCalledTimes(1);
-    expect(mockRuntime.spawn).toHaveBeenCalledWith("node", ["tools/check.mjs"], { cwd: "/project" });
+    expect(mockRuntime.spawn).toHaveBeenCalledWith("node", ["--trace-warnings", "tools/check.mjs"], { cwd: "/project" });
+  });
+
+  it("retries checkpoint persistence after an install has already updated package.json", async () => {
+    mockApi.persistOverlayNow = vi.fn()
+      .mockResolvedValueOnce({ status: "failed", error: "quota" })
+      .mockResolvedValueOnce({ status: "persisted" });
+    vi.mocked(mockRuntime.spawn!).mockImplementation(async () => {
+      const pkg = JSON.parse(mockVfs.get("/project/package.json"));
+      pkg.dependencies = { dayjs: "^1.0.0" };
+      mockVfs.set("/project/package.json", JSON.stringify(pkg));
+      return { exitCode: 0, stdout: "", stderr: "", output: "" };
+    });
+    const run = () => new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager)
+      .runCommand("npm", ["install", "dayjs"]);
+
+    await expect(run()).rejects.toThrow("Could not save package changes");
+    await expect(run()).resolves.toMatchObject({ exitCode: 0 });
+    expect(mockApi.persistOverlayNow).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reuse a partial installation as the complete dependency tree", async () => {
+    vi.mocked(mockRuntime.spawn!).mockImplementation(async () => {
+      mockVfs.set("/project/node_modules", true);
+      return { exitCode: 0, stdout: "", stderr: "", output: "" };
+    });
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+
+    await expect(service.runCommand("npm", ["install", "--package-lock-only"])).rejects.toThrow("Lockfile-only");
+    await service.runCommand("npm", ["install", "--omit=dev"]);
+    await service.runCommand("npm", ["run", "test"]);
+    expect(vi.mocked(mockRuntime.spawn!).mock.calls.filter(([, args]) => args?.[0] === "install").map(([, args]) => args))
+      .toEqual([["install", "--omit=dev"], ["install"]]);
   });
 
   it("reuses installed dependencies across commands and refreshes them for an authored lockfile change", async () => {

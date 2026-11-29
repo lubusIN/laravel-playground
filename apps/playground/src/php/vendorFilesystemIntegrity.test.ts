@@ -39,7 +39,7 @@ describe("Vendor Filesystem Integrity and Self-Healing Recovery", () => {
     });
 
     it("ensures restoreDependencies guards vendor entries and sanitizes vendor directory state", () => {
-      expect(workerContent).toContain("restoreDependencies: (name) => restoreDependencies(name)");
+      expect(workerContent).toContain("restoreDependencies: name => runWorkspaceCommand(() => restoreDependencies(name))");
       expect(workerContent).toContain("sanitizeVendorDirectoryState();");
     });
 

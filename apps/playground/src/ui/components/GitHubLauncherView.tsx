@@ -761,7 +761,7 @@ export function GitHubLauncherView({
             })}
           </ol>
           {onUseSource && (
-            <button type="button" onClick={onUseSource} className="mt-4 text-xs text-zinc-300 underline hover:text-white">
+            <button type="button" onClick={onUseSource} className="mt-4 text-xs text-zinc-700 underline hover:text-zinc-950">
               Use source installation
             </button>
           )}

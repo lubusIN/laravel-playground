@@ -47,8 +47,9 @@ async function selectProject(tab, name) {
 
 async function expectBlockedSwitch(tab, name, message) {
   const dialog = tab.waitForEvent("dialog").then(async dialog => {
-    assert.match(dialog.message(), message);
+    const shown = dialog.message();
     await dialog.accept();
+    assert.match(shown, message);
   });
   await selectProject(tab, name);
   await dialog;
@@ -89,8 +90,9 @@ async function verifyDisplacedTab(original) {
   await page.getByRole("button", { name: "Copy unsaved edits" }).click();
   assert.match(await page.evaluate(() => navigator.clipboard.readText()), /unsaved-runtime-draft/);
   const blocked = page.waitForEvent("dialog").then(async dialog => {
-    assert.match(dialog.message(), /copy your unsaved edits before reopening/);
+    const shown = dialog.message();
     await dialog.accept();
+    assert.match(shown, /copy your unsaved edits before reopening/);
   });
   await page.getByRole("button", { name: "New", exact: true }).click();
   await page.getByRole("menuitem", { name: /^New Project/ }).click();
@@ -303,7 +305,11 @@ try {
         await page.waitForFunction(async () => (await window.__getPlaygroundApi()).isPhpBusy());
         await expectBlockedSwitch(page, original.name, /active PHP command/);
         await worker.evaluate(async () => {
-          while (!self.releaseComposerForTest) await new Promise(resolve => setTimeout(resolve, 10));
+          const deadline = performance.now() + 10000;
+          while (!self.releaseComposerForTest && performance.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          if (!self.releaseComposerForTest) throw new Error("Composer did not reach the test barrier.");
           self.releaseComposerForTest();
         });
         assert.equal((await composer).exitCode, 0);
@@ -360,7 +366,11 @@ try {
         });
         const pending = api(page, "persistOverlayNow", recoveryOwner);
         await worker.evaluate(async () => {
-          while (!self.releaseCheckpointForTest) await new Promise(resolve => setTimeout(resolve, 10));
+          const deadline = performance.now() + 10000;
+          while (!self.releaseCheckpointForTest && performance.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          if (!self.releaseCheckpointForTest) throw new Error("Checkpoint did not reach the test barrier.");
         });
         await selectProject(page, original.name);
         assert.equal((await api(page, "getOwnerProjectId")).projectId, second.id);

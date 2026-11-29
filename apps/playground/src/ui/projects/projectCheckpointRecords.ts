@@ -19,8 +19,8 @@ export async function reconcileProjectCheckpointRecords(): Promise<void> {
           if (!records.some(record => record.id === change.record.id)) {
             saveProjectRecords([change.record, ...records]);
           }
-          if (change.workspace) saveProjectWorkspaceState(change.record.id, change.workspace);
-          if (change.active && !getActiveProjectId()) setActiveProjectId(change.record.id);
+          if (change.workspace) saveProjectWorkspaceState(change.record.id, change.workspace, true);
+          if (change.active && !getActiveProjectId()) setActiveProjectId(change.record.id, true);
         }
       }
       await checkpointWrite((store, fail) => {

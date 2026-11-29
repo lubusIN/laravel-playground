@@ -13,6 +13,7 @@ import {
 } from "./networkPolicy";
 import { handleNetProxyRequest } from "../../../../functions/__net_proxy__.js";
 import { handleProxyRequest } from "../../../../functions/__composer_proxy__.js";
+import { handlePhpWorkerFetch } from "../php/phpNetworkingBridge";
 import type { DeploymentConfig } from "../setup/deploymentConfig";
 
 const STANDARD_DEPLOYMENT: DeploymentConfig = { mode: "standard" };
@@ -325,6 +326,39 @@ describe("Composer source proxy containment", () => {
 });
 
 describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
+  it("honors a disabled alias when the canonical proxy setting is blank", async () => {
+    const upstream = vi.fn();
+    const response = await handleNetProxyRequest(new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/data", {
+      headers: { "X-Playground-Net-Request": "1" },
+    }), {
+      ...RESTRICTED_PROXY_ENV,
+      VITE_PLAYGROUND_MODE: "dedicated",
+      VITE_PLAYGROUND_NETWORK_APPROVED: " ",
+      VITE_PLAYGROUND_NETWORKING_APPROVED: "false",
+    }, { fetchFn: upstream });
+
+    expect(response.status).toBe(403);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("does not resend a PHP write after a direct redirect failure", async () => {
+    const upstream = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      throw new TypeError("Redirect not allowed");
+    });
+    const policy = resolveEffectiveNetworkPolicy({
+      deploymentConfig: {
+        ...DEDICATED_PUBLIC_DEPLOYMENT,
+        networking: { mode: "public", approved: true, allowedOrigins: [], allowWriteMethods: true },
+      },
+      projectId: "write-once",
+    });
+    const response = await handlePhpWorkerFetch("https://public.example/action", { method: "POST", body: "test" },
+      upstream, "https://demo.pages.dev", { policy, emitEvent: () => {} });
+
+    expect(response.status).toBe(502);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(upstream.mock.calls[0]?.[0]).toBe("https://public.example/action");
+  });
   it("blocks direct browser calls missing X-Playground-Net-Request and cross-origin callers", async () => {
     const directNavReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://example.com", {
       method: "GET",

@@ -535,7 +535,7 @@ export class ProjectSetupOrchestrator {
     }
 
     if (importMode === "replace" && nodeRuntime && typeof nodeRuntime.cleanProject === "function") {
-      await nodeRuntime.cleanProject().catch(() => {});
+      await nodeRuntime.cleanProject();
     }
 
     const buffer = (fileBuffer instanceof ArrayBuffer ? fileBuffer : fileBuffer.buffer) as ArrayBuffer;

@@ -56,18 +56,10 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
         options?: Parameters<PlaygroundApi["importZip"]>[1],
       ): Promise<ZipImportResult> => {
         return {
-          ok: true,
           filesWritten: 5,
           filesSkipped: 0,
           totalZipEntries: 5,
           prefixStripped: null,
-          skippedReasons: {},
-          filesExtracted: ["artisan", "composer.json", "app/Marker.php"],
-          workspaceFilesCount: mockFs.size,
-          workspaceTopLevelEntries: ["artisan", "composer.json", "app"],
-          hasComposerJson: mockFs.has("/workspace/composer.json"),
-          hasArtisan: mockFs.has("/workspace/artisan"),
-          targetPhpVersion: "8.3",
           projectId: options?.context?.projectId || "test-project",
           sessionId: options?.context?.sessionId || "test-session",
         };

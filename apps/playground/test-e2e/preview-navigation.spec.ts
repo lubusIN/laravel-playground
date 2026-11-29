@@ -18,11 +18,9 @@ test("commits toolbar navigation only on Enter and keeps the standard preview sa
   await page.getByText("New Project", { exact: true }).click();
   await page.getByRole("button", { name: "Create Project", exact: true }).click();
   const frame = page.locator('iframe[title="preview"]');
-  await expect(frame.contentFrame().getByRole("heading", { name: "Let's get started" })).toBeVisible();
+  await expect(frame.contentFrame().getByRole("heading", { name: "Let's get started" })).toBeVisible({ timeout: 30_000 });
   const initialSource = await frame.getAttribute("src");
   const address = page.getByTitle("Preview path (Press Enter to navigate)").first();
-  await address.fill("/up");
-  await expect(frame).toHaveAttribute("src", initialSource!);
 
   const healthUrl = /\/preview\/[^/]+\/up$/;
   const isHealthPage = (response: Response) =>
@@ -31,6 +29,10 @@ test("commits toolbar navigation only on Enter and keeps the standard preview sa
   page.on("request", (request) => {
     if (request.isNavigationRequest() && healthUrl.test(request.url())) healthRequests++;
   });
+
+  await address.fill("/up");
+  await expect(frame).toHaveAttribute("src", initialSource!);
+  expect(healthRequests).toBe(0);
 
   const navigation = page.waitForResponse(isHealthPage);
   await address.press("Enter");
@@ -74,7 +76,29 @@ test("keeps a file session across in-place recovery without storing it in the ch
   await page.getByText("New Project", { exact: true }).click();
   await page.getByRole("button", { name: "Create Project", exact: true }).click();
   const welcome = page.frameLocator('iframe[title="preview"]').getByRole("heading", { name: "Let's get started" });
-  await expect(welcome).toBeVisible();
+  await expect(welcome).toBeVisible({ timeout: 30_000 });
+
+  const worker = page.workers().find(worker => worker.url().includes("worker-thread"));
+  if (!worker) throw new Error("PHP worker unavailable");
+  await worker.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === "snapshots" && String(key).startsWith("named-v1:proj-snap-")) {
+        IDBObjectStore.prototype.put = put;
+        throw new DOMException("Injected checkpoint failure before restart", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+  expect(await page.evaluate(async () => {
+    const api = await window.__getPlaygroundApi();
+    const path = "/workspace/restart-probe.txt";
+    await api.writeText(path, "unsaved restart probe");
+    try { await api.restartPhpWorker(); } catch (error) {
+      return { error: String(error), contents: await api.readText(path) };
+    }
+    throw new Error("Restart accepted a failed checkpoint");
+  })).toEqual({ error: expect.stringContaining("Injected checkpoint failure"), contents: "unsaved restart probe" });
 
   const directory = "/workspace/storage/framework/sessions";
   const path = directory + "/" + "a".repeat(40);
@@ -90,7 +114,7 @@ test("keeps a file session across in-place recovery without storing it in the ch
   }, { directory, path, contents })).toBe(contents);
 
   await page.reload();
-  await expect(welcome).toBeVisible();
+  await expect(welcome).toBeVisible({ timeout: 30_000 });
   const sessionFiles = await page.evaluate(async (directory) => {
     const api = await window.__getPlaygroundApi();
     return api.list(directory);

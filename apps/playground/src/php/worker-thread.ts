@@ -15,6 +15,7 @@ import { unpackProjectArchive } from "../setup/projectArchive";
 import { canActivatePreparedWorkspace, validatePreparedArchive, type PreparedWorkspace } from "../setup/prebuiltWorkspace";
 import { checkpointWrite, readCheckpointKeys, requireCheckpointWriter, ownerKey, writerKey,
   changeKey, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
+import type { ZipImportResult } from "./client";
 import type { EffectiveNetworkPolicy } from "../networking/networkPolicy";
 import {
   __private__dont__use,
@@ -245,7 +246,8 @@ async function idbPutSnapshot(
           if (overlayWriter?.sessionId === writer.sessionId && overlayWriter.projectId === writer.projectId) {
             store.put(stored, SNAPSHOT_KEY);
           }
-        } else if (!overlayWriter) {
+        } else {
+          if (overlayWriter) throw new CheckpointOwnershipError("Another tab owns the workspace overlay.");
           store.put(stored, SNAPSHOT_KEY);
         }
       });
@@ -1007,7 +1009,7 @@ type ExposedApi = {
   runTests(options?: TestRunOptions): Promise<TestExecutionResult>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<any>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<void>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<ZipImportResult>;
   stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void>;
   discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
   commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd): Promise<void>;
@@ -1096,7 +1098,7 @@ function requireIdlePhp(): void {
 
 // Track public calls only. Composer and Artisan can call other PHP routines internally.
 async function runWorkspaceCommand<T>(run: () => Promise<T>): Promise<T> {
-  if (changingPhpRuntime || snapshotRestoreInProgress ||
+  if (changingPhpRuntime || snapshotRestoreInProgress || projectSelectionInProgress ||
       ((isTransitioningProject || (currentOwnerProjectId && persistSuspended && workspaceRestored)) && !stagedPreparedWorkspace)) {
     throw new Error("Wait for the workspace to finish opening before running PHP commands.");
   }
@@ -1110,6 +1112,7 @@ async function runWorkspaceCommand<T>(run: () => Promise<T>): Promise<T> {
 
 async function changePhpRuntime<T>(change: () => Promise<T>, waitForPreview = true): Promise<T> {
   requireIdlePhp();
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
   changingPhpRuntime = true;
   try {
     if (waitForPreview) await Promise.allSettled(previewRequestsInFlight);
@@ -2417,6 +2420,7 @@ async function saveProjectDependencies(projectId?: string): Promise<{ ok: boolea
 
 async function beginProjectTransition(): Promise<void> {
   requireIdlePhp();
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
   persistenceEpoch++;
   isTransitioningProject = true;
   persistSuspended = true;
@@ -2761,12 +2765,11 @@ async function restartPhpRuntime(requests: Promise<unknown>[]): Promise<void> {
   const isSameWorkspace = () =>
     owner === currentOwnerProjectId && session === currentSessionId &&
     epoch === persistenceEpoch && !isTransitioningProject;
-  try {
-    if (php && !persistSuspended) {
-      await persistOverlayNow();
+  if (php && workspaceRestored) {
+    const checkpoint = await persistOverlayNow();
+    if (checkpoint.status !== "persisted") {
+      throw new Error(checkpoint.status === "failed" ? checkpoint.error : "Save the current workspace before restarting PHP.");
     }
-  } catch {
-    // ignore
   }
   // File session state belongs to the live project, outside its saved checkpoints.
   const sessionFiles = new Map<string, Uint8Array>();
@@ -3916,8 +3919,22 @@ async function listSnapshots(): Promise<Array<{ name: string; updatedAt: string;
   return await idbListNamedSnapshots();
 }
 
+let projectSelectionInProgress = false;
+
 async function setCurrentProject(
   projectId: string, snapshotName?: string, sessionId?: string, requireNew = false, staging = false,
+): Promise<void> {
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
+  projectSelectionInProgress = true;
+  try {
+    await selectProject(projectId, snapshotName, sessionId, requireNew, staging);
+  } finally {
+    projectSelectionInProgress = false;
+  }
+}
+
+async function selectProject(
+  projectId: string, snapshotName: string | undefined, sessionId: string | undefined, requireNew: boolean, staging: boolean,
 ): Promise<void> {
   requireIdlePhp();
   if (snapshotRestoreInProgress) throw new Error("Wait for snapshot restoration before changing projects.");
@@ -3988,6 +4005,7 @@ async function setCurrentProject(
 }
 
 async function endProjectTransition(context: ProjectResumeContext): Promise<void> {
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
   const name = sanitizeSnapshotName(context.snapshotName);
   const epoch = persistenceEpoch;
   const ownsWorkspace = (expectedEpoch: number) =>
@@ -4010,7 +4028,7 @@ async function endProjectTransition(context: ProjectResumeContext): Promise<void
   if (projectHasDependencyArchive || !restoredOverlayZip || !areByteArraysEqual(restoredOverlayZip, checkpointBytes)) {
     await applyCheckpoint(checkpoint, context.phpVersion);
   } else {
-    await setBaseline({ includeVendor: false }).catch(() => {});
+    await initializeMissingBaseline().catch(() => {});
   }
 
   const health = await verifyRuntimeIntegrity(context.phpVersion);
@@ -4079,7 +4097,7 @@ async function saveSnapshot(name: string, options?: { includeVendor?: boolean; m
 
 async function loadSnapshot(name: string): Promise<void> {
   requireIdlePhp();
-  if (snapshotRestoreInProgress) throw new Error("A snapshot is already being restored.");
+  if (snapshotRestoreInProgress || projectSelectionInProgress) throw new Error("Wait for the current workspace operation to finish.");
   snapshotRestoreInProgress = true;
   try {
     await Promise.allSettled(previewRequestsInFlight);
@@ -4212,7 +4230,7 @@ async function applyCheckpoint(
   if (!workspaceRestored || !restoredOverlayZip || !areByteArraysEqual(restoredOverlayZip, new Uint8Array(snap.zip))) {
     throw new Error("The workspace checkpoint could not be restored.");
   }
-  await setBaseline({ includeVendor: false }).catch(() => {});
+  await initializeMissingBaseline().catch(() => {});
 }
 
 async function deleteSnapshot(name: string): Promise<void> {
@@ -4817,6 +4835,10 @@ async function setBaseline(options?: { includeVendor?: boolean }): Promise<void>
   baselineUpdatedAt = updatedAt;
 }
 
+async function initializeMissingBaseline(): Promise<void> {
+  if (!await loadBaselineFromIdb()) await setBaseline({ includeVendor: false });
+}
+
 async function ensureBaseline(options: { includeVendor: boolean }): Promise<Record<string, Uint8Array>> {
   const existing = await getBaselineMap(options);
   if (existing) return existing;
@@ -4933,6 +4955,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
         if (!baselineSet.has(f)) {
           try {
             php.unlink(f);
+            if (isVendorCheckpointPath(f)) markVendorDirty();
           } catch {
             // ignore
           }
@@ -4944,6 +4967,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
         const dir = dst.slice(0, dst.lastIndexOf("/"));
         if (dir) php.mkdirTree(dir);
         php.writeFile(dst, baseline[rel]!);
+        if (isVendorCheckpointPath(dst)) markVendorDirty();
       }
 
       continue;
@@ -4962,6 +4986,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
       if (dir) php.mkdirTree(dir);
       php.writeFile(abs, baseBytes);
     }
+    if (isVendorCheckpointPath(abs)) markVendorDirty();
   }
 
   schedulePersistOverlay();
@@ -5201,7 +5226,7 @@ async function importZip(
   buffer: ArrayBuffer,
   options?: { mode?: "merge" | "replace"; persistVendor?: boolean; phpVersion?: "8.3" | "8.4" },
   preparedEntries?: Record<string, Uint8Array>,
-): Promise<void> {
+): Promise<ZipImportResult> {
   const mode = options?.mode === "replace" ? "replace" : "merge";
   const coldReplacement = mode === "replace" && !php && !initPromise;
 
@@ -5267,6 +5292,7 @@ async function importZip(
     await clearWorkspaceContents({ keepMarker: true });
   }
 
+  let filesWritten = 0;
   for (const [rawPath, data] of Object.entries(unzipped)) {
     const p = String(rawPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
     if (!p || p.endsWith("/")) continue;
@@ -5289,7 +5315,12 @@ async function importZip(
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir) php.mkdirTree(dir);
     php.writeFile(fullPath, data);
+    filesWritten++;
   }
+  const summary = {
+    totalZipEntries: keys.length, filesWritten, filesSkipped: keys.length - filesWritten,
+    prefixStripped: prefix || null, projectId: currentOwnerProjectId, sessionId: currentSessionId,
+  };
   sanitizeVendorDirectoryState();
 
   // Ensure env/db are in a usable state and status reflects the imported workspace.
@@ -5301,7 +5332,7 @@ async function importZip(
   }
   await ensureBootstrapped(ORIGIN);
   workspaceRestored = true;
-  if (preparedEntries) return;
+  if (preparedEntries) return summary;
   persistSuspended = false;
   isTransitioningProject = false;
 
@@ -5331,6 +5362,7 @@ async function importZip(
   } catch {
     // ignore
   }
+  return summary;
 }
 
 async function exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer> {
@@ -7086,7 +7118,7 @@ async function handlePreviewRequest(req: any) {
   const restart = phpRestartInFlight;
   const previousOwner = currentOwnerProjectId;
   const previousSession = currentSessionId;
-  if (restart) await restart;
+  if (restart) await restart.catch(error => { if (!requestHandler) throw error; });
   await (initPromise ?? init());
   const reqProjectId = req?.headers?.["x-playground-project-id"] || req?.headers?.["X-Playground-Project-Id"];
   const switchedDuringRestart = restart && (previousOwner !== currentOwnerProjectId || previousSession !== currentSessionId);
@@ -7341,7 +7373,7 @@ const api: ExposedApi = {
     const writer = activeCheckpointWriter();
     return !writer || await isCheckpointWriterCurrent(writer);
   },
-  isPhpBusy: async () => Boolean(activePhpCommands || changingPhpRuntime || phpRestartInFlight),
+  isPhpBusy: async () => Boolean(activePhpCommands || changingPhpRuntime || phpRestartInFlight || projectSelectionInProgress),
   list,
   allFiles,
   listVendorFrontendFiles,
@@ -7386,7 +7418,7 @@ const api: ExposedApi = {
   saveSetupState,
   clearSetupState,
   exportZip,
-  restoreDependencies: (name) => restoreDependencies(name),
+  restoreDependencies: name => runWorkspaceCommand(() => restoreDependencies(name)),
   saveProjectDependencies,
   persistOverlayNow,
   ensureAdminerTools,

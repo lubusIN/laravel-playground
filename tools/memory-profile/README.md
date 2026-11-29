@@ -48,7 +48,7 @@ node tools/memory-profile/profile.mjs --scenario gymie --runs 1 \
 
 Repeat in alternating build order with a different output directory for each repetition. Use the cold-and-reload command for the primary comparison.
 
-For a PHP-only comparison, use `--php-baseline` with the real saved Gymie profile. This records a blank-browser window, then samples 30, 60 and 120 seconds after the authenticated dashboard has initialized Livewire. The harness checks that Node stays inactive. Run A1, B1, A2, B2, A3 and B3 consecutively with fresh Chrome processes and identical copies of the saved profile. Use distinct directories and the same original origin for every run.
+For a PHP-only comparison, use `--php-baseline` with the real saved Gymie profile. This records a blank-browser window, then samples 30, 60 and 120 seconds after the authenticated dashboard has initialized Livewire. The harness checks that Node is inactive at preview readiness and after the final idle sample. Run A1, B1, A2, B2, A3 and B3 consecutively with fresh Chrome processes and identical copies of the saved profile. Use distinct directories and the same original origin for every run.
 
 ```sh
 node tools/memory-profile/profile.mjs --scenario gymie --runs 1 --php-baseline \

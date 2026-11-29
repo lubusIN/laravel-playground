@@ -377,12 +377,16 @@ export function Terminal({
   const [navigatedSuggestions, setNavigatedSuggestions] = useState(false);
 
   const outputRef = useRef<HTMLDivElement | null>(null);
+  const terminalSurface = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
     function cancelNodeCommand(event: KeyboardEvent) {
       const command = activeTerminalNodeCommand;
       if (!command || command.signal.aborted || event.key !== "c" ||
           (!event.ctrlKey && !event.metaKey) || window.getSelection()?.toString()) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || !terminalSurface.current?.contains(target)) return;
+      if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target.selectionStart !== target.selectionEnd) return;
       event.preventDefault();
       event.stopPropagation();
       command.abort();
@@ -797,6 +801,7 @@ export function Terminal({
     }
     const controller = new AbortController();
     activeTerminalNodeCommand = controller;
+    terminalSurface.current?.focus();
     setBusy(true);
     setActivePrompt(null);
     let pendingLine = "";
@@ -1283,7 +1288,9 @@ export function Terminal({
         /* One Continuous Terminal Console Surface (bg-[#F8F9FA]) */
         <div
           className="flex-1 min-h-0 flex flex-col bg-[#F8F9FA] font-mono text-[13px] leading-[20px] text-[#171717] cursor-text select-text relative"
-          onClick={() => inputRef.current?.focus()}
+          ref={terminalSurface}
+          tabIndex={-1}
+          onClick={() => inputRef.current?.disabled ? terminalSurface.current?.focus() : inputRef.current?.focus()}
         >
         {/* Scrollable output area */}
         <div

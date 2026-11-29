@@ -194,14 +194,14 @@ export function getActiveProjectId(): string | null {
 /**
  * Save active project ID to localStorage.
  */
-export function setActiveProjectId(id: string): void {
+export function setActiveProjectId(id: string, required = false): void {
   if (typeof window === "undefined" || !window.localStorage) {
     return;
   }
   try {
     window.localStorage.setItem(STORAGE_KEY_ACTIVE_PROJECT_ID, id);
-  } catch {
-    // ignore
+  } catch (error) {
+    if (required) throw error;
   }
 }
 
@@ -379,7 +379,7 @@ export function getProjectWorkspaceState(projectId: string): ProjectWorkspaceSta
 /**
  * Save project-specific workspace state to localStorage.
  */
-export function saveProjectWorkspaceState(projectId: string, state: ProjectWorkspaceState): void {
+export function saveProjectWorkspaceState(projectId: string, state: ProjectWorkspaceState, required = false): void {
   if (typeof window === "undefined" || !window.localStorage || !projectId) {
     return;
   }
@@ -388,8 +388,8 @@ export function saveProjectWorkspaceState(projectId: string, state: ProjectWorks
       `${STORAGE_KEY_PROJECT_WORKSPACE_PREFIX}${projectId}`,
       JSON.stringify(state)
     );
-  } catch {
-    // ignore
+  } catch (error) {
+    if (required) throw error;
   }
 }
 

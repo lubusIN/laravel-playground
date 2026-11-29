@@ -8,6 +8,7 @@ import GITIGNORE_LICENSE from "ignore/LICENSE-MIT?raw";
 
 export interface SyncFromNodeResult {
   manifestCopied: boolean;
+  manifest?: Record<string, ManifestEntry>;
   copiedAssets: string[];
   packageJsonUpdated: boolean;
   packageLockUpdated: boolean;
@@ -34,6 +35,31 @@ export interface BuildResult {
 }
 
 type CommandOptions = { onOutput?: (chunk: string) => void; signal?: AbortSignal };
+
+function nodeScriptPaths(args: string[]): string[] {
+  const scripts: string[] = [];
+  const preloadFlags = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader"]);
+  const valueFlags = new Set(["--env-file", "--env-file-if-exists", "--conditions", "-C", "--redirect-warnings"]);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      if (args[i + 1]) scripts.push(args[i + 1]);
+      break;
+    }
+    const flag = arg.split("=", 1)[0];
+    if (["-", "-e", "--eval", "-p", "--print"].includes(flag) || /^-[ep].+/.test(flag)) break;
+    if (preloadFlags.has(flag)) {
+      const script = arg.includes("=") ? arg.slice(flag.length + 1) : args[++i];
+      if (script) scripts.push(script);
+    } else if (valueFlags.has(flag) && !arg.includes("=")) {
+      i++;
+    } else if (!arg.startsWith("-")) {
+      scripts.push(arg);
+      break;
+    }
+  }
+  return scripts;
+}
 
 const installedInputs = new WeakMap<object, string>();
 const mirroredSources = new WeakMap<object, Set<string>>();
@@ -486,7 +512,7 @@ ${GITIGNORE_MATCHER}
 const createIgnoreMatcher = matcherModule.exports;
 const globToRegex = ${globToRegex.toString()};
 const dependencyDirectories = new Set(['.git', 'node_modules', 'vendor']);
-const ignoredFiles = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'composer.lock']);
+const ignoredFiles = new Set(['.gitignore', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'composer.lock']);
 const publicRoot = path.resolve('public');
 
 function isGeneratedDirectory(dir) {
@@ -546,7 +572,7 @@ class Scanner {
     for (const filePath of this._files) {
       try {
         const text = fs.readFileSync(filePath, 'utf8');
-        this._extractCandidates(text, candidates);
+        if (!text.slice(0, 512).includes(String.fromCharCode(0))) this._extractCandidates(text, candidates);
       } catch {
         // ignore unreadable
       }
@@ -657,7 +683,7 @@ class Scanner {
       if (entry.name === '.git') continue;
       if (automatic) {
         if (directory && (dependencyDirectories.has(entry.name) || isGeneratedDirectory(full))) continue;
-        if (!directory && (ignoredFiles.has(entry.name) || /\\.(?:css|scss|sass|less|styl)$/.test(entry.name) || !this._isScannable(entry.name))) continue;
+        if (!directory && (ignoredFiles.has(entry.name) || /\\.(?:css|scss|sass|less|styl)$/.test(entry.name) || /\\.(?:avif|bmp|gif|ico|jpe?g|png|webp|pdf|zip|gz|tar|wasm|woff2?|ttf|otf|eot|mp[34]|webm|sqlite3?|db)$/i.test(entry.name))) continue;
         if (!external && this._isIgnored(full, directory, rules)) continue;
       }
       if (directory) {
@@ -666,12 +692,6 @@ class Scanner {
         fileSet.add(full);
       }
     }
-  }
-
-  _isScannable(filename) {
-    const ext = path.extname(filename).toLowerCase();
-    return ext === '.php' || filename.endsWith('.blade.php') ||
-      ['.html', '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.vue', '.svelte', '.md', '.mdx', '.json', '.css'].includes(ext);
   }
 
   _extractCandidates(text, candidateSet) {
@@ -697,12 +717,9 @@ class Scanner {
 
       while (i < len) {
         const ch = text.charCodeAt(i);
-        if (
-          ch <= 32 || ch === 34 || ch === 39 || ch === 96 || ch === 60 || ch === 62 ||
-          ch === 61 || ch === 123 || ch === 125 || ch === 59
-        ) {
-          break;
-        }
+        if (ch <= 32 || (bracketDepth === 0 &&
+            (ch === 34 || ch === 39 || ch === 96 || ch === 60 || ch === 62 ||
+             ch === 61 || ch === 123 || ch === 125 || ch === 59))) break;
         if (ch === 91) {
           bracketDepth++;
         } else if (ch === 93) {
@@ -1040,7 +1057,7 @@ export class ProjectSyncService {
   /**
    * Synchronize project configuration and frontend source files from PHP-WASM to Vivari.
    */
-  async syncToNode(options?: { isInstall?: boolean; script?: string }): Promise<string | null> {
+  async syncToNode(options?: { isInstall?: boolean; script?: string; scripts?: string[] }): Promise<string | null> {
     const vivari = await this.nodeRuntime.ensureBooted();
     const fs = vivari.fs;
 
@@ -1144,8 +1161,7 @@ export class ProjectSyncService {
     const vendorFrontendFiles = vendorFiles ?? [];
 
     // 4. Dependency-aware reference resolution
-    const script = options?.script;
-    if (script) {
+    for (const script of options?.scripts ?? (options?.script ? [options.script] : [])) {
       const relative = script.replace(/^\/project\//, "").replace(/^\.\//, "");
       const path = resolveReferencePath(`./${relative}`, "/workspace/package.json");
       if (path && allProjectFiles.includes(path)) templateFiles.push(path);
@@ -1468,13 +1484,13 @@ export class ProjectSyncService {
       if (!entry.file) {
         throw new Error(`Manifest entry '${key}' is missing required 'file' property`);
       }
-      const assetPath = `${buildDir}/${entry.file}`;
-      if (!(await fs.exists(assetPath))) {
-        throw new Error(
-          `Manifest entry '${key}' references file '${entry.file}' which does not exist in build output`
-        );
-      }
       for (const path of [entry.file, ...(entry.css ?? []), ...(entry.assets ?? [])]) {
+        if (path.includes("\\") || path.split("/").some(part => !part || part === ".." || part === ".")) {
+          throw new Error(`Manifest entry '${key}' references an invalid build path: '${path}'`);
+        }
+        if (!(await fs.exists(`${buildDir}/${path}`))) {
+          throw new Error(`Manifest entry '${key}' references file '${path}' which does not exist in build output`);
+        }
         pendingAssets.add(`${wsBuildDir}/${path}`);
       }
     }
@@ -1484,6 +1500,17 @@ export class ProjectSyncService {
 
     // Recursively copy all files under buildDir to wsBuildDir
     const copiedAssets: string[] = [];
+    const previous = new Map<string, Uint8Array | null>();
+    const replaceOutput = async (path: string, bytes: Uint8Array | string | null) => {
+      const existing = await this.api.readBinary(path, owner);
+      const next = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
+      if (existing == null && next === null) return;
+      if (existing && next && existing.length === next.length && existing.every((byte, index) => byte === next[index])) return;
+      previous.set(path, existing ?? null);
+      if (next === null) await this.api.deletePath(path, owner);
+      else if (typeof bytes === "string") await this.api.writeText(path, bytes, owner);
+      else await this.api.writeBinary(path, next, owner);
+    };
 
     const copyBuildDir = async (vfsDir: string, wsDir: string) => {
       for (const entry of await fs.readdir(vfsDir)) {
@@ -1499,34 +1526,39 @@ export class ProjectSyncService {
           await this.api.mkdir(wsEntryPath, owner);
           await copyBuildDir(vfsEntryPath, wsEntryPath);
         } else if (bytes.length > 0) {
-          await this.api.writeBinary(wsEntryPath, bytes, owner);
+          await replaceOutput(wsEntryPath, bytes);
           pendingAssets.delete(wsEntryPath);
           copiedAssets.push(entry);
         }
       }
     };
 
-    await copyBuildDir(buildDir, wsBuildDir);
-    if (pendingAssets.size) throw new Error(`Build did not publish asset ${pendingAssets.values().next().value}`);
-    await this.api.writeText(`${wsBuildDir}/manifest.json`, manifestText, owner);
-    await this.api.writeText(`${wsBuildDir}/.vite/manifest.json`, manifestText, owner);
-
-    // 4. Remove /workspace/public/hot so Laravel does not attempt dev server routing
     try {
-      await this.api.deletePath("/workspace/public/hot", owner);
-    } catch {
-      // hot file was not present, which is normal
-    }
-
-    // 5. Persist build output durably into IndexedDB workspace overlay
-    const checkpoint = await this.api.persistOverlayNow?.(owner);
-    if (checkpoint && checkpoint.status !== "persisted") {
-      throw new Error("Could not save the build artifacts to the current workspace checkpoint.");
+      await copyBuildDir(buildDir, wsBuildDir);
+      if (pendingAssets.size) throw new Error(`Build did not publish asset ${pendingAssets.values().next().value}`);
+      await replaceOutput(`${wsBuildDir}/manifest.json`, manifestText);
+      await replaceOutput(`${wsBuildDir}/.vite/manifest.json`, manifestText);
+      await replaceOutput("/workspace/public/hot", null);
+      const checkpoint = await this.api.persistOverlayNow?.(owner);
+      if (checkpoint && checkpoint.status !== "persisted") {
+        throw new Error("Could not save the build artifacts to the current workspace checkpoint.");
+      }
+    } catch (error) {
+      for (const [path, bytes] of Array.from(previous).reverse()) {
+        try {
+          if (bytes === null) await this.api.deletePath(path, owner);
+          else await this.api.writeBinary(path, bytes, owner);
+        } catch (rollbackError) {
+          console.warn("Could not restore previous build output", path, rollbackError);
+        }
+      }
+      throw error;
     }
 
     profileNode("artifacts", { durationMs: performance.now() - started, copied: copiedAssets.length });
     return {
       manifestCopied: true,
+      manifest,
       copiedAssets,
       packageJsonUpdated,
       packageLockUpdated: false,
@@ -1558,11 +1590,16 @@ export class ProjectSyncService {
 
     return this.nodeRuntime.runProjectOperation(async () => {
       if (["npm", "pnpm", "yarn"].includes(command) && ["install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "upgrade", "up"].includes(action)) {
+        if (args.some(arg => /^--package-lock-only(?:=(?:true|1))?$/.test(arg))) {
+          throw new Error("Lockfile-only installs are unavailable in the browser. Update the lockfile in a local Node environment.");
+        }
         const owner = await this.api.getOwnerProjectId?.();
         const result = await this.install(command, args, options);
-        if (result.exitCode === 0 && await this.syncPackageJson(owner)) {
+        if (result.exitCode === 0 && !args.includes("--dry-run")) {
+          const manifestChanged = await this.syncPackageJson(owner);
           const checkpoint = await this.api.persistOverlayNow?.(owner);
           if (checkpoint && checkpoint.status !== "persisted") throw new Error("Could not save package changes to the current workspace checkpoint.");
+          if (!manifestChanged) return result;
           const packageJson = await this.api.readText("/workspace/package.json", owner);
           const packageLock = await this.api.readText("/workspace/package-lock.json", owner).catch(() => null);
           const fs = this.nodeRuntime.getFs();
@@ -1572,11 +1609,10 @@ export class ProjectSyncService {
         return result;
       }
 
-      const preload = command === "node" && ["-r", "--require", "--import", "--loader"].includes(action);
-      const entry = command === "node" && action && !action.startsWith("-") ? action : undefined;
-      const inputs = await this.syncToNode({ script: entry ?? (preload ? script : undefined) });
+      const scripts = command === "node" ? nodeScriptPaths(args) : [];
+      const inputs = await this.syncToNode({ scripts });
       const usesDependencies = command === "npx" ||
-        (command === "node" ? Boolean(entry || preload) :
+        (command === "node" ? scripts.length > 0 :
           ["run", "run-script", "test", "start", "exec", "ls", "list"].includes(action));
       if (usesDependencies) await this.ensureDependencies(inputs, options);
       return this.nodeRuntime.spawn(command, args, { ...options, cwd: "/project" });
@@ -1590,7 +1626,7 @@ export class ProjectSyncService {
   private async install(command: string, args: string[], options: CommandOptions, retryCache = false): Promise<NodeExecutionResult> {
     options.signal?.throwIfAborted();
     const installsFiles = !args.includes("--dry-run") && !args.includes("--package-lock-only");
-    const inputs = await this.syncToNode({ isInstall: installsFiles });
+    let inputs = await this.syncToNode({ isInstall: installsFiles });
     let fs = this.nodeRuntime.getFs();
     installedInputs.delete(fs);
     const spawnOptions = { ...options, cwd: "/project", env: { npm_config_prefer_offline: "false" } };
@@ -1601,7 +1637,7 @@ export class ProjectSyncService {
       options.onOutput?.("[npm] Cache corruption detected. Restarting the Node runtime before retrying.\n");
       await this.nodeRuntime.reboot();
       this.syncedFilesCache.clear();
-      await this.syncToNode({ isInstall: true });
+      inputs = await this.syncToNode({ isInstall: true });
       fs = this.nodeRuntime.getFs();
       await this.nodeRuntime.spawn("npm", ["cache", "clean", "--force"], spawnOptions).catch(() => {});
       result = await this.nodeRuntime.spawn(command, args, spawnOptions);
@@ -1617,7 +1653,8 @@ export class ProjectSyncService {
         if (!rollup.valid) throw new Error(rollup.error || "Rollup installation verification failed");
       }
       options.signal?.throwIfAborted();
-      if (inputs !== null) installedInputs.set(fs, inputs);
+      const partialInstall = args.some(arg => /^(?:--(?:omit|only|production|optional|no-optional|ignore-scripts|global|workspace|workspaces)(?:=|$)|-w$|-g$)/.test(arg));
+      if (!partialInstall && inputs !== null) installedInputs.set(fs, inputs);
     }
     return result;
   }
@@ -1659,9 +1696,7 @@ export class ProjectSyncService {
         }
         const synced = await this.syncFromNode({ owner });
         onOutput(`[build] Assets synchronized (${synced.copiedAssets.length} files).\n`);
-        const manifestText = await this.api.readText("/workspace/public/build/manifest.json")
-          .catch(() => this.api.readText("/workspace/public/build/.vite/manifest.json")).catch(() => "{}");
-        return { success: true, exitCode: 0, output, manifest: JSON.parse(manifestText) };
+        return { success: true, exitCode: 0, output, manifest: synced.manifest };
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

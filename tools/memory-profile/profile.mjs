@@ -53,7 +53,7 @@ if (!["welcome", "gymie"].includes(options.scenario) || !options.output ||
     (prepared && !options["fresh-setup"]) ||
     (!prepared && (options["prepared-bundle"] || options["prepared-handoff"] || options["prepared-release"])) ||
     (options["prepared-release"] && (!options["existing-preview"] || !/^playground-[a-f0-9]{40}-[1-9][0-9]{0,15}$/.test(options["prepared-release"]))) ||
-    (!Number.isFinite(networkKbps) || networkKbps < 0) ||
+    (!Number.isFinite(networkKbps) || networkKbps < 0 || (networkKbps > 0 && !options["fresh-setup"])) ||
     (options["php-baseline"] && (!cachedProfile || builds || options["node-probe"] || options["tooling-recovery"] || walkPlan)) ||
     (walkPlan && (!cachedProfile || !Array.isArray(walkPlan) || walkPlan.some(call => !["allFiles", "listVendorFrontendFiles"].includes(call.method)))) ||
     !Number.isInteger(builds) || builds < 0 ||
@@ -69,7 +69,7 @@ const preparedPage = new URL("/prebuilt-workspace.html", origin);
 if (options["prepared-release"]) preparedPage.searchParams.set("release", options["prepared-release"]);
 const appDir = resolve(options["app-dir"]);
 const out = resolve(options.output);
-await mkdir(out, { recursive: true });
+await mkdir(out, { recursive: true, mode: 0o700 });
 const helperDir = await mkdtemp(resolve(tmpdir(), "lp-footprint-"));
 const footprint = resolve(helperDir, "page-memory");
 const source = fileURLToPath(new URL("./page-memory.c", import.meta.url));
@@ -146,7 +146,7 @@ async function recordPhpDetails(cdp, page, path) {
   const worker = targetInfos.find(target => target.type === "worker" && target.url.includes("worker-thread"));
   if (!worker) throw new Error("The PHP worker is required for heap diagnostics");
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: worker.targetId, flatten: true });
-  await writeFile(path, "", { flag: "wx" });
+  await writeFile(path, "", { flag: "wx", mode: 0o600 });
   const unsubscribe = cdp.onEvent("HeapProfiler.addHeapSnapshotChunk", sessionId, ({ chunk }) => appendFileSync(path, chunk));
   try {
     await cdp.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false }, sessionId, 180000);
@@ -233,18 +233,19 @@ function startSampling(interval, sample) {
 
 async function profile(run) {
   const file = resolve(out, options.scenario + "-" + run + ".jsonl");
-  await writeFile(file, "", { flag: "wx" });
+  await writeFile(file, "", { flag: "wx", mode: 0o600 });
   const profileDir = await mkdtemp(resolve(tmpdir(), "lp-chrome-profile-"));
   const started = performance.now();
-  let phase = "blank", context, cdp;
+  let phase = "blank", context, cdp, completedAt;
   const stop = [];
   const emit = (kind, value = {}) => appendFileSync(file, JSON.stringify({
-    kind, phase, ms: Math.round(performance.now() - started), ...value,
+    ...value, kind, phase, ms: Math.round(performance.now() - started),
   }) + "\n");
   const mark = (next, value = {}) => { phase = next; emit("mark", value); };
   async function sample(kind, read) {
     const initiated = phase;
-    try { emit(kind, { observedPhase: initiated, ...(await read()) }); }
+    const observedMs = Math.round(performance.now() - started);
+    try { emit(kind, { ...(await read()), observedPhase: initiated, observedMs }); }
     catch (error) { emit("sample-error", { metric: kind, error: error.message }); }
   }
   try {
@@ -288,17 +289,17 @@ async function profile(run) {
         });
       });
     }
-    await page.exposeBinding("recordPhpRuntime", (_, value) => emit("runtime", value));
-    await page.exposeBinding("recordNodeRuntime", (_, value) => emit("node", value));
+    await page.exposeBinding("recordPhpRuntime", ({ frame }, value) => { if (frame === page.mainFrame()) emit("runtime", value); });
+    await page.exposeBinding("recordNodeRuntime", ({ frame }, value) => { if (frame === page.mainFrame()) emit("node", value); });
     if (prepared) {
-      await page.exposeBinding("recordPreparedWorkspace", (_, value) => emit("prepared", value));
+      await page.exposeBinding("recordPreparedWorkspace", ({ frame }, value) => { if (frame === page.mainFrame()) emit("prepared", value); });
       await page.addInitScript(() => {
         if (self !== top) return;
         addEventListener("lp:prepared-workspace", event => void window.recordPreparedWorkspace(event.detail));
       });
     }
     if (options["fresh-setup"]) {
-      await page.exposeBinding("recordComposerScript", (_, action) => emit("composer-script", { action }));
+      await page.exposeBinding("recordComposerScript", ({ frame }, action) => { if (frame === page.mainFrame()) emit("composer-script", { action }); });
       await page.addInitScript(() => {
         if (self !== top) return;
         const fragments = new Map();
@@ -344,6 +345,7 @@ async function profile(run) {
       await page.getByRole("heading", { name: "Get started.", exact: true }).waitFor({ timeout: 45000 });
       mark("welcome-idle");
       await delay(idle);
+      completedAt = Math.round(performance.now() - started);
       return;
     }
 
@@ -475,6 +477,7 @@ async function profile(run) {
         await terminal.press("Enter");
         const result = await page.getByText(/Process exited with code|Node runtime is not booted/).last().innerText({ timeout: 45000 });
         mark("first-node-command-end", { result });
+        if (!/Process exited with code 0(?:\s|$)/i.test(result)) throw new Error("Terminal npm --version failed: " + result);
       }
       for (let index = 1; index <= builds; index++) await build(`build-${index}`);
       if (builds) {
@@ -517,14 +520,21 @@ async function profile(run) {
         await build("node-restart");
       }
     }
+    completedAt = Math.round(performance.now() - started);
   } catch (error) {
     emit("failure", { error: error.message });
     throw error;
   } finally {
-    await Promise.all(stop.map(end => end()));
-    cdp?.close();
-    await context?.close();
-    await rm(profileDir, { recursive: true, force: true });
+    try {
+      try { await Promise.all(stop.map(end => end())); }
+      finally {
+        cdp?.close();
+        await context?.close();
+      }
+    } finally {
+      await rm(profileDir, { recursive: true, force: true });
+    }
+    if (completedAt !== undefined) emit("complete", { completedAt });
   }
 }
 
@@ -544,7 +554,7 @@ try {
   for (let attempt = 0; ; attempt++) {
     if ((server && server.exitCode !== null) || attempt === 80) throw new Error("Loopback preview is unavailable");
     if (options["existing-preview"] || previewOutput.includes(origin)) {
-      const response = await fetch(origin).catch(() => null);
+      const response = await fetch(origin, { signal: AbortSignal.timeout(1000) }).catch(() => null);
       if (response?.ok) break;
     }
     await delay(150);

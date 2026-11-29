@@ -26,7 +26,7 @@ export interface ImportZipModalProps {
   onImport?: (file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) => void;
   onImportOnly?: (file: File, options: { mode: "merge" | "replace"; persistVendor: boolean }) => void;
   onPrepareImport?: (file: File) => Promise<{ projectId: string; snapshotName?: string } | null>;
-  onSetupComplete?: (file?: File, projectId?: string) => void;
+  onSetupComplete?: (file?: File, projectId?: string) => void | Promise<void>;
 }
 
 export function ImportZipModal({
@@ -76,6 +76,7 @@ export function ImportZipModal({
   const logTerminalRef = useRef<HTMLDivElement | null>(null);
   const prevOpenRef = useRef(false);
   const importedProjectIdRef = useRef<string | null>(null);
+  const fileSelection = useRef(0);
 
   // Reset state only when transitioning from closed to open
   useEffect(() => {
@@ -109,6 +110,7 @@ export function ImportZipModal({
         setTimeout(() => inputRef.current?.focus(), 0);
       }
     }
+    if (!open) ++fileSelection.current;
     prevOpenRef.current = open;
   }, [open, initialFile, initialStage, initialAnalysis, initialSteps]);
 
@@ -127,10 +129,11 @@ export function ImportZipModal({
 
   // Handle file selection and analysis
   const handleFileChange = async (selectedFile: File | null) => {
+    const selection = ++fileSelection.current;
+    setFileBuffer(null);
+    setAnalysis(null);
     if (!selectedFile) {
       setFile(null);
-      setFileBuffer(null);
-      setAnalysis(null);
       setStage("select");
       return;
     }
@@ -144,8 +147,9 @@ export function ImportZipModal({
         throw new Error("Project ZIP exceeds the 64 MiB download limit.");
       }
       const buffer = await selectedFile.arrayBuffer();
-      setFileBuffer(buffer);
       const result = await analyzeZipArchive(buffer);
+      if (selection !== fileSelection.current) return;
+      setFileBuffer(buffer);
       setAnalysis(result);
       const shouldPreselectSeeders = Boolean(
         result.hasSeeders && !result.hasExistingDatabase && !result.isRemoteDatabase
@@ -158,6 +162,8 @@ export function ImportZipModal({
       }
       setStage("ready");
     } catch (err: any) {
+      if (selection !== fileSelection.current) return;
+      setFile(null);
       console.error("[ImportZipModal] Analysis failed:", err);
       setError(`Failed to inspect ZIP file: ${err?.message || String(err)}`);
       setStage("select");
@@ -285,8 +291,7 @@ export function ImportZipModal({
     try {
       const result = await orch.runAll();
       if (result.success) {
-        setStage("completed");
-        onSetupComplete?.(file, importedProjectId);
+        await finishSetup(file, importedProjectId);
       } else {
         setStage("failed");
         setError(result.error || "Setup failed");
@@ -298,19 +303,32 @@ export function ImportZipModal({
     }
   };
 
+  async function finishSetup(selectedFile?: File, projectId?: string) {
+    try {
+      await onSetupComplete?.(selectedFile, projectId);
+      setStage("completed");
+      return true;
+    } catch (error) {
+      setStage("failed");
+      setError(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
   // Retry a failed step
   const handleRetry = async () => {
     if (!orchestrator) return;
     const failedStep = steps.find((s) => s.status === "failed");
-    if (!failedStep) return;
-
     setError(null);
     setStage("running");
+    if (!failedStep) {
+      await finishSetup(file ?? undefined, importedProjectIdRef.current || undefined);
+      return;
+    }
 
     const result = await orchestrator.retryStep(failedStep.id);
     if (result.success) {
-      setStage("completed");
-      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
+      await finishSetup(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Step retry failed");
@@ -332,8 +350,7 @@ export function ImportZipModal({
 
     const result = await orchestrator.retryStep("database_seed");
     if (result.success) {
-      setStage("completed");
-      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
+      await finishSetup(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Seeder retry failed");
@@ -348,8 +365,7 @@ export function ImportZipModal({
 
     const result = await orchestrator.skipStep(stepId);
     if (result.success) {
-      setStage("completed");
-      onSetupComplete?.(file ?? undefined, importedProjectIdRef.current || undefined);
+      await finishSetup(file ?? undefined, importedProjectIdRef.current || undefined);
     } else {
       setStage("failed");
       setError(result.error || "Step skipped, but subsequent step failed");
@@ -1573,11 +1589,8 @@ export function ImportZipModal({
                   <button
                     type="button"
                     className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
-                    onClick={() => {
-                      if (file) {
-                        onSetupComplete?.(file, importedProjectIdRef.current || undefined);
-                      }
-                      onClose();
+                    onClick={async () => {
+                      if (file && await finishSetup(file, importedProjectIdRef.current || undefined)) onClose();
                     }}
                   >
                     Open Playground

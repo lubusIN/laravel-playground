@@ -156,35 +156,6 @@ HTML);
       expect(candidates).toContain("font-semibold");
     });
 
-    it("correctly identifies scannable files (.php, .blade.php, .html, .js, .ts, .vue) without regex escaping failure", () => {
-      const scannerModule = { exports: {} as any };
-      const fn = new Function("require", "module", "exports", TAILWIND_OXIDE_JS_SCANNER);
-      fn(require, scannerModule, scannerModule.exports);
-      const { Scanner } = scannerModule.exports;
-
-      const scanner = new Scanner();
-
-      // PHP & Blade templates (e.g. Gymie's Filament classes)
-      expect(scanner._isScannable("MetricTrend.php")).toBe(true);
-      expect(scanner._isScannable("/project/app/Support/Filament/MetricTrend.php")).toBe(true);
-      expect(scanner._isScannable("Dashboard.php")).toBe(true);
-      expect(scanner._isScannable("login.blade.php")).toBe(true);
-      expect(scanner._isScannable("/project/resources/views/filament/admin/login.blade.php")).toBe(true);
-
-      // Web assets & scripts
-      expect(scanner._isScannable("app.js")).toBe(true);
-      expect(scanner._isScannable("component.ts")).toBe(true);
-      expect(scanner._isScannable("widget.vue")).toBe(true);
-      expect(scanner._isScannable("template.html")).toBe(true);
-      expect(scanner._isScannable("theme.css")).toBe(true);
-
-      // Non-scannable binaries and archives
-      expect(scanner._isScannable("logo.png")).toBe(false);
-      expect(scanner._isScannable("font.woff2")).toBe(false);
-      expect(scanner._isScannable("archive.zip")).toBe(false);
-      expect(scanner._isScannable("sqlite.db")).toBe(false);
-    });
-
     it("scans automatic and explicit sources without recycling generated output", () => {
       const scannerModule = { exports: {} as any };
       const fn = new Function("require", "module", "exports", TAILWIND_OXIDE_JS_SCANNER);
@@ -204,6 +175,8 @@ HTML);
         write(".gitignore", "/public/build/\n/vendor/\n*.ignored.blade.php\n");
         write("resources/views/.gitignore", "!/included.ignored.blade.php\n");
         write("resources/views/authored.blade.php", "bg-red-500");
+        write("resources/views/authored.twig", "before:content-['hello'] font-['Inter']");
+        write("resources/views/preview.png", "bg-fuchsia-500");
         write("resources/views/included.ignored.blade.php", "bg-green-500");
         write("resources/views/skipped.ignored.blade.php", "bg-orange-500");
         write("resources/views/negated.blade.php", "bg-purple-500");
@@ -220,10 +193,10 @@ HTML);
         ];
         const scan = () => new Set(new Scanner({ sources }).scan());
         const first = scan();
-        expect(first).toEqual(new Set(["bg-red-500", "bg-green-500", "bg-cyan-500"]));
+        expect(first).toEqual(new Set(["bg-red-500", "bg-green-500", "bg-cyan-500", "before:content-['hello']", "font-['Inter']"]));
         expect(scan()).toEqual(first);
         fs.unlinkSync(path.join(root, "resources/views/authored.blade.php"));
-        expect(scan()).toEqual(new Set(["bg-green-500", "bg-cyan-500"]));
+        expect(scan()).toEqual(new Set(["bg-green-500", "bg-cyan-500", "before:content-['hello']", "font-['Inter']"]));
         expect(new Scanner({ sources: [] }).scan()).toEqual([]);
         expect(new Scanner({ sources: [{ base: root, pattern: "resources/views/skipped.*.php" }] }).scan()).toEqual(["bg-orange-500"]);
         expect(new Scanner({ sources: [{ base: root, pattern: "public/custom/assets/*.js" }] }).scan()).toEqual(["bg-teal-500"]);

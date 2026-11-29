@@ -17,18 +17,18 @@ const isDedicated = isDedicatedDeployment(deploymentValidation.config);
 const isGenerator = deploymentValidation.valid && !isDedicated && isLinkGeneratorRoute();
 
 const root = document.getElementById("root")!;
-const render = () => {
+const render = (checkpointRecovery = false) => {
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
-      {isGenerator ? <LinkGeneratorPage /> : <App />}
+      {isGenerator ? <LinkGeneratorPage /> : <App checkpointRecovery={checkpointRecovery} />}
     </React.StrictMode>
   );
 };
 if (isGenerator) {
   render();
 } else {
-  void reconcileProjectCheckpointRecords().then(render).catch(error => {
+  void reconcileProjectCheckpointRecords().then(() => render()).catch(error => {
     console.error("Could not recover project records:", error);
-    root.textContent = "Could not recover saved project records. Check browser storage access and reload.";
+    render(true);
   });
 }

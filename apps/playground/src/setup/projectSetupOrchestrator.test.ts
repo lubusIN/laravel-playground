@@ -20,18 +20,10 @@ describe("ProjectSetupOrchestrator", () => {
 
     mockApi = {
       importZip: vi.fn(async (): Promise<ZipImportResult> => ({
-        ok: true,
         totalZipEntries: mockFs.size,
         filesWritten: mockFs.size,
         filesSkipped: 0,
-        skippedReasons: {},
-        filesExtracted: [...mockFs.keys()],
-        workspaceFilesCount: mockFs.size,
-        workspaceTopLevelEntries: ["artisan", "composer.json"],
-        hasComposerJson: true,
-        hasArtisan: true,
         prefixStripped: null,
-        targetPhpVersion: "8.3",
         projectId: "test-project",
         sessionId: "test-session",
       })),

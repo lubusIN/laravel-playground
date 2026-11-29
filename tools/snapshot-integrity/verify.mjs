@@ -112,11 +112,11 @@ try {
       await page.getByRole("button", { name: "Restore prepared workspace" }).waitFor();
     };
     await start();
-    const spawned = page.waitForEvent("worker", { predicate: worker => /worker-thread/.test(worker.url()), timeout: 60000 });
-    await page.getByRole("button", { name: "Restore prepared workspace" }).click();
-    await spawned;
     const preparedId = "gh-lubusin-gymie-" + pin.slice(0, 10);
+    // Connect and arm the worker before the UI can send the archive.
+    await page.evaluate(async () => { await window.__getPlaygroundApi(); });
     await armWorkerFault(page, "put", "named-v1:proj-vendor-" + preparedId);
+    await page.getByRole("button", { name: "Restore prepared workspace" }).click();
     await page.getByText(/Injected snapshot-write failure/).waitFor({ timeout: 90000 });
     let found = (await keys(page)).filter(key => /^(overlay-v1$|named-v1:|checkpoint-)/.test(key));
     assert.deepEqual(found, []);
@@ -146,7 +146,9 @@ try {
     assert.equal((await projectRecords(page)).length, 1);
     assert.equal((await projectRecords(page))[0].id, preparedId);
     assert.ok(!(await keys(page)).includes("checkpoint-record:" + preparedId));
-    assert.ok((await runtime(page, "sqliteQuery", ["PRAGMA quick_check"])).ok);
+    const integrity = await runtime(page, "sqliteQuery", ["PRAGMA quick_check"]);
+    assert.ok(integrity.ok && integrity.kind === "rows");
+    assert.deepEqual(integrity.rows, [{ quick_check: "ok" }]);
     assert.equal((await runtime(page, "persistOverlayNow")).status, "persisted");
     await runtime(page, "beginProjectTransition");
     const source = await digest(page, "proj-snap-" + preparedId);

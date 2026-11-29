@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 
-const baseURL = process.env.PLAYGROUND_E2E_BASE_URL;
+const baseURL = process.env.PLAYGROUND_E2E_BASE_URL?.trim() || undefined;
 
 export default defineConfig({
   testDir: "./test-e2e",

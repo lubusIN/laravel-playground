@@ -211,7 +211,7 @@ import { nodeRuntime, profileNode, ProjectSyncService } from "../node";
 
 initMonacoEnvironment();
 
-export function App() {
+export function App({ checkpointRecovery = false }: { checkpointRecovery?: boolean } = {}) {
   const deploymentValidation = useMemo(() => getDeploymentConfigValidation(), []);
   const deploymentConfig = deploymentValidation.config;
   const isDedicatedMode = isDedicatedDeployment(deploymentConfig);
@@ -246,21 +246,22 @@ export function App() {
   const initialRecords = useMemo(() => loadProjectRecords(), []);
   const initialActiveId = useMemo(() => getActiveProjectId(), []);
   const initialLauncherParams = useMemo(() => {
+    if (checkpointRecovery) return null;
     if (!deploymentValidation.valid) return null;
     if (typeof window === "undefined") {
       return isDedicatedMode ? resolveEffectiveLauncherParams("", deploymentConfig) : null;
     }
     return resolveEffectiveLauncherParams(window.location.search, deploymentConfig);
-  }, [deploymentValidation.valid, isDedicatedMode, deploymentConfig]);
+  }, [deploymentValidation.valid, isDedicatedMode, deploymentConfig, checkpointRecovery]);
   const initialTargetProject = useMemo(() => {
-    if (isDedicatedMode || initialLauncherParams) return null;
+    if (checkpointRecovery || isDedicatedMode || initialLauncherParams) return null;
     return (
       (initialActiveId ? initialRecords.find((p) => p.id === initialActiveId) : null) ||
       (initialRecords.length > 0
         ? [...initialRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0]
         : null)
     );
-  }, [initialRecords, initialActiveId, initialLauncherParams, isDedicatedMode]);
+  }, [initialRecords, initialActiveId, initialLauncherParams, isDedicatedMode, checkpointRecovery]);
   const initialWsState = useMemo(() => {
     return initialTargetProject ? getProjectWorkspaceState(initialTargetProject.id) : null;
   }, [initialTargetProject]);
@@ -468,6 +469,7 @@ export function App() {
   useEffect(() => {
     if (startupAutoRestoreRef.current) return;
     startupAutoRestoreRef.current = true;
+    if (checkpointRecovery) return;
 
     if (!deploymentValidation.valid) {
       return;
@@ -519,7 +521,7 @@ export function App() {
     } else {
       setAppScreen("welcome");
     }
-  }, [initialLauncherParams]);
+  }, [initialLauncherParams, checkpointRecovery]);
 
   // Persist workspace state (open files, active file, preview path) when active project or workspace changes
   useEffect(() => {
@@ -557,6 +559,7 @@ export function App() {
   const lastPreviewInteractionRef = useRef<number>(0);
   const coordinatorRef = useRef<AutoRefreshCoordinator | null>(null);
   const isBuildingRef = useRef<boolean>(false);
+  const buildRequest = useRef(0);
   const composerActionInProgress = useRef(false);
   const fileLoadRequest = useRef(0);
   const [displacedSession, setDisplacedSession] = useState<string | null>(null);
@@ -2282,12 +2285,13 @@ export function App() {
     if (!api || appScreen !== "workspace" || isSwitchingProjectRef.current ||
         importOpen || snapshotsLoading || lostCheckpointOwnership) return false;
     const session = activeSessionIdRef.current;
-    const isCurrent = () => session === activeSessionIdRef.current;
-    if (isBuildingRef.current || buildState === "building" || buildState === "installing") {
+    if (isBuildingRef.current) {
       return false;
     }
 
     isBuildingRef.current = true;
+    const request = ++buildRequest.current;
+    const isCurrent = () => session === activeSessionIdRef.current && request === buildRequest.current;
     setBuildError(null);
     setBuildState("building");
 
@@ -2400,6 +2404,8 @@ export function App() {
     const prevSelected = canonicalizeWorkspacePath(selectedPathRef.current);
     const cached = fileBuffersRef.current[path];
     if (cached) {
+      ++fileLoadRequest.current;
+      setLoadingFile(false);
       if (prevSelected && prevSelected !== path) {
         const prevBuf = fileBuffersRef.current[prevSelected];
         updateFileBuffers((prev) => ({
@@ -2595,7 +2601,11 @@ export function App() {
   async function reset() {
     if (isDedicatedMode) return;
     if (!api) return;
-    await requireWorkspaceIdle(api);
+    try { await requireWorkspaceIdle(api); }
+    catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+      return;
+    }
     const installing = !!status && !status.installedLaravel && status.rootfsZipAvailable;
     const msg = installing
       ? "Install base image? This will reset the playground (clears filesystem + DB)."
@@ -2992,6 +3002,7 @@ export function App() {
         .catch(() => {});
     } catch (err) {
       console.warn("handleImportComplete error:", err);
+      throw err;
     }
   }
 
@@ -3249,13 +3260,15 @@ export function App() {
           setGitHubLauncherStages(returningStages);
           setGitHubLauncherStepMsg(prepared ? "Opening prepared workspace…" : "Restoring saved project...");
 
+          if (prepared && !await activeApi.hasCheckpointOwnership()) {
+            throw new Error("A newer tab opened the prepared workspace. Reopen the saved workspace.");
+          }
           // Clean workspace transition
           cancelPendingAutoSave();
           localFolderSync.detach();
           const nextSession = prepared?.context.sessionId ?? crypto.randomUUID();
           activeSessionIdRef.current = nextSession;
           if (prepared) {
-            if (!await activeApi.hasCheckpointOwnership()) throw new Error("A newer tab opened the prepared workspace. Reopen the saved workspace.");
             await activeApi.setBaseline({ includeVendor: false }).catch(() => {});
           } else {
             await activeApi.beginProjectTransition?.();
@@ -4562,7 +4575,10 @@ export function App() {
         return;
       }
     }
+    const editor = editorRef.current;
+    editor?.updateOptions({ readOnly: true });
     if (unsavedFiles().size) {
+      editor?.updateOptions({ readOnly: false });
       isSwitchingProjectRef.current = false;
       window.alert("Save the other unsaved files before switching projects.");
       return;
@@ -4878,6 +4894,8 @@ export function App() {
       setInitError(message);
     } finally {
       if (projectSwitchEpochRef.current === switchEpoch) {
+        editor?.updateOptions({ readOnly: false });
+        if (editorRef.current !== editor) editorRef.current?.updateOptions({ readOnly: false });
         isSwitchingProjectRef.current = false;
       }
     }
@@ -5011,8 +5029,8 @@ export function App() {
     if (!targetId) return;
     try {
       await handleDeleteProject(targetId);
-    } catch {
-      // Handled and displayed inline via deleteError state
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "Failed to delete project.");
     }
   }
 
@@ -5698,7 +5716,7 @@ export function App() {
       coordinator.destroy();
       coordinatorRef.current = null;
     };
-  }, [api, activeProjectId, autoRefreshEnabled, autoBuildEnabled]);
+  }, [api, activeProjectId, appScreen, autoRefreshEnabled, autoBuildEnabled, importOpen, snapshotsLoading, lostCheckpointOwnership]);
 
   function handleToggleAutoRefresh(enabled: boolean) {
     setAutoRefreshEnabled(enabled);
@@ -6160,6 +6178,10 @@ export function App() {
     (!import.meta.env.DEV || !swControllerUrl || swControllerUrl.endsWith("/sw-dev.js"));
   const swStale = import.meta.env.DEV && !!navigator.serviceWorker?.controller && !!swControllerUrl && !swControllerUrl.endsWith("/sw-dev.js");
 
+  useEffect(() => {
+    if (view === "code") setPreviewSourcePath(previewPath);
+  }, [view, previewPath]);
+
   const previewSource = swControlled ? toPreviewHref(previewSourcePath) : null;
 
   useEffect(() => {
@@ -6309,9 +6331,7 @@ export function App() {
             onPrepareImport={handlePrepareImport}
             onImport={(file, options) => importZip(file, options).catch(() => {})}
             onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-            onSetupComplete={(file, projectId) => {
-              handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-            }}
+            onSetupComplete={(file, projectId) => handleImportComplete(file?.name || importInitialFile?.name, projectId)}
           />
 
           <DuplicateProjectModal
@@ -6706,6 +6726,7 @@ export function App() {
                   value={text}
                   onMount={(editor, monaco) => {
                     editorRef.current = editor;
+                    if (isSwitchingProjectRef.current) editor.updateOptions({ readOnly: true });
                     monacoRef.current = monaco;
                     (window as any).__lpEditor = editor;
                     (window as any).__lpMonaco = monaco;
@@ -7500,9 +7521,7 @@ export function App() {
       onPrepareImport={handlePrepareImport}
       onImport={(file, options) => importZip(file, options).catch(() => {})}
       onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-      onSetupComplete={(file, projectId) => {
-        handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-      }}
+      onSetupComplete={(file, projectId) => handleImportComplete(file?.name || importInitialFile?.name, projectId)}
     />
   ) : null}
 </>
@@ -7511,7 +7530,13 @@ export function App() {
 
   return (
     <BrandingProvider branding={activeBranding} resolving={isResolvingBranding}>
-      {renderActiveScreen()}
+      {checkpointRecovery && (
+        <div role="alert" className="fixed inset-x-0 top-0 z-50 bg-amber-100 px-4 py-2 text-center text-sm text-amber-950">
+          A saved project update is pending. Check browser storage access, then{" "}
+          <button type="button" className="underline" onClick={() => window.location.reload()}>retry recovery</button>.
+        </div>
+      )}
+      {(!checkpointRecovery || !isDedicatedMode) && renderActiveScreen()}
     </BrandingProvider>
   );
 }

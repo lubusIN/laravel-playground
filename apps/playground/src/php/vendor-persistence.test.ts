@@ -67,7 +67,7 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
     });
 
     it("exposes restoreDependencies for durable local snapshot recovery", () => {
-      expect(workerContent).toContain("restoreDependencies: (name) => restoreDependencies(name)");
+      expect(workerContent).toContain("restoreDependencies: name => runWorkspaceCommand(() => restoreDependencies(name))");
     });
 
     it("triggers ensureBootstrapped after modifying composer operations", () => {
