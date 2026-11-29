@@ -113,10 +113,25 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package(root, output, repository, commit, platform, extra_sql):
+def configured_sanitizer(config, files):
+    relative = config.get("prebuilt", {}).get("sanitizeSql")
+    if relative is None:
+        return None
+    if not isinstance(relative, str) or not re.fullmatch(r"(?:[\w.-]+/)*[\w.-]+\.sql", relative) or any(
+        part in {".", ".."} for part in relative.split("/")
+    ):
+        raise ValueError("prebuilt.sanitizeSql must be a relative SQL file under _playground.")
+    path = files.get(f"_playground/{relative}")
+    if path is None:
+        raise ValueError("The configured prebuilt sanitizer was not found.")
+    return path
+
+
+def package(root, output, repository, commit, platform):
     files = workspace_files(root)
     validate_manifest(files)
-    runtime = json.loads(files["_playground/config.json"].read_text())["runtime"]
+    config = json.loads(files["_playground/config.json"].read_text())
+    runtime = config["runtime"]
     target = runtime["php"]
     extensions = sorted({name.lower() for name in runtime["extensions"]})
     if target not in {"8.3", "8.4"} or not 1 <= len(extensions) <= 32 or any(
@@ -134,7 +149,7 @@ def package(root, output, repository, commit, platform, extra_sql):
     with tempfile.TemporaryDirectory(dir=output) as staging:
         stage = Path(staging)
         clean = stage / "database.sqlite"
-        counts = sanitize_database(files[DATABASE], clean, extra_sql)
+        counts = sanitize_database(files[DATABASE], clean, configured_sanitizer(config, files))
         files[DATABASE] = clean
         internal = stage / "prebuilt.json"
         internal.write_text(json.dumps(metadata, separators=(",", ":")) + "\n")
@@ -177,6 +192,5 @@ def package(root, output, repository, commit, platform, extra_sql):
 
 
 if __name__ == "__main__":
-    root, output, repository, commit, platform, *extra_sql = sys.argv[1:]
-    package(Path(root).resolve(), Path(output).resolve(), repository, commit, json.loads(platform),
-            Path(extra_sql[0]) if extra_sql else None)
+    root, output, repository, commit, platform = sys.argv[1:]
+    package(Path(root).resolve(), Path(output).resolve(), repository, commit, json.loads(platform))

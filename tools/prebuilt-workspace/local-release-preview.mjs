@@ -20,7 +20,7 @@ const bundle = join(bundleDirectory, "workspace.zip");
 const source = preparedDescriptor(JSON.parse(await readFile(join(bundleDirectory, "workspace.json"), "utf8")));
 if ((await stat(bundle)).size !== source.archive.bytes) throw new Error("The fixture size differs from its descriptor.");
 const key = `playground-${source.commit}-1`;
-const release = { ...source, key, tag: key, releaseRepository: "fixture/playground", releaseId: 1, assetId: 1, filename: "workspace.zip" };
+const release = { ...source, key, tag: key, releaseRepository: source.repository, releaseId: 1, assetId: 1, filename: "workspace.zip" };
 const env = { PLAYGROUND_PREBUILT_RELEASES: JSON.stringify({ version: 1, active: key, previous: null, releases: [release] }) };
 const origin = `http://127.0.0.1:${port}`;
 const serveFixture = (url, options) => {

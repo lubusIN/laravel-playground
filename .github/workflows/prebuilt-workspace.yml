@@ -1,57 +1,93 @@
 name: Prepare Playground workspace
 
 on:
-  workflow_dispatch:
-    inputs:
-      recipe:
-        description: Reviewed application recipe
-        type: choice
-        options: [gymie]
-        default: gymie
+  workflow_call:
+    secrets:
+      PLAYGROUND_TOOLING_READ_TOKEN:
+        description: Optional Contents-read token for a private Playground tooling repository
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   bundle:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Require approval before producing artifacts in a non-private repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_DISTRIBUTION_APPROVED: ${{ vars.PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED }}
+        run: |
+          visibility="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
+          [[ "$visibility" == private || "$PUBLIC_DISTRIBUTION_APPROVED" == true ]] || {
+            echo "Bundle artifacts in non-private repositories require dependency and licensing approval." >&2
+            exit 1
+          }
+
+      - name: Check out the application
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .playground-app
+          persist-credentials: false
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
           persist-credentials: false
 
       - name: Prepare workspace in a clean Linux container
-        env:
-          RECIPE: ${{ inputs.recipe }}
+        shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/prebuilt"
-          docker build --tag playground-bundle:ci tools/prebuilt-workspace
+          test "$(git -C .playground-app rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/playground-source" "$RUNNER_TEMP/prebuilt"
+          git -C .playground-app archive "$GITHUB_SHA" | tar -xf - -C "$RUNNER_TEMP/playground-source"
+          docker build --tag playground-bundle:ci .playground-tools/tools/prebuilt-workspace
           docker run --rm --user "$(id -u):$(id -g)" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/tools/prebuilt-workspace,dst=/tools,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/.playground-tools/tools/prebuilt-workspace,dst=/tools,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/playground-source,dst=/source,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/prebuilt,dst=/output" \
-            playground-bundle:ci bash /tools/build-linux.sh "$RECIPE" /output
+            playground-bundle:ci bash /tools/build-linux.sh /source /output "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          for file in workspace.zip workspace.json inventory.json composer-audit.json npm-audit.json audit-status.json; do
+            path="$RUNNER_TEMP/prebuilt/$file"
+            test -f "$path" && test ! -L "$path" || exit 1
+          done
 
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '22.21.1'
 
-      - name: Verify Gymie in the production-shaped Playground build
-        if: inputs.recipe == 'gymie'
+      - name: Verify prepared application in the production-shaped Playground build
+        working-directory: .playground-tools
         env:
           VITE_PLAYGROUND_MODE: dedicated
-          VITE_PLAYGROUND_REPOSITORY: lubusIN/gymie
-          VITE_PLAYGROUND_REF: 41901d0aa47dc9fb66558a131e612ff86b0ce177
+          VITE_PLAYGROUND_REPOSITORY: ${{ github.repository }}
+          VITE_PLAYGROUND_REF: ${{ github.sha }}
           VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW: 'true'
           VITE_PLAYGROUND_PREBUILT_ACTIVATION: 'true'
-          VITE_PLAYGROUND_NETWORK_MODE: restricted
-          VITE_PLAYGROUND_NETWORK_APPROVED: 'true'
-          VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS: https://ui-avatars.com,https://fonts.bunny.net
           PLAYGROUND_ORIGIN: http://127.0.0.1:43980
         run: |
           corepack pnpm install --frozen-lockfile
           corepack pnpm -C apps/playground exec playwright install --with-deps chromium
-          corepack pnpm -C apps/playground exec vite build --outDir "$RUNNER_TEMP/playground-dist"
+          NODE_ENV=production corepack pnpm -C apps/playground exec vite build --outDir "$RUNNER_TEMP/playground-dist"
           corepack pnpm -C apps/playground exec vite preview \
             --host 127.0.0.1 --port 43979 --strictPort --outDir "$RUNNER_TEMP/playground-dist" &
           server=$!
@@ -62,12 +98,18 @@ jobs:
             "$PLAYGROUND_ORIGIN/__prebuilt_release__" > /dev/null
           curl --fail --silent --show-error --retry 30 --retry-delay 1 \
             "$PLAYGROUND_ORIGIN/" > /dev/null
-          node tools/prebuilt-workspace/verify.mjs --launcher
+          node tools/prebuilt-workspace/verify.mjs --prepared-smoke
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: workspace-${{ inputs.recipe }}
-          path: ${{ runner.temp }}/prebuilt/
+          name: playground-workspace
+          path: |
+            ${{ runner.temp }}/prebuilt/workspace.zip
+            ${{ runner.temp }}/prebuilt/workspace.json
+            ${{ runner.temp }}/prebuilt/inventory.json
+            ${{ runner.temp }}/prebuilt/composer-audit.json
+            ${{ runner.temp }}/prebuilt/npm-audit.json
+            ${{ runner.temp }}/prebuilt/audit-status.json
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

@@ -3,27 +3,25 @@ set -euo pipefail
 umask 022
 
 tools="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-recipe="${1:?Usage: build-linux.sh RECIPE OUTPUT_DIRECTORY}"
+source_dir="$(cd -- "${1:?Usage: build-linux.sh SOURCE_DIRECTORY OUTPUT_DIRECTORY REPOSITORY COMMIT}" && pwd)"
 output="$(cd -- "${2:?Supply an existing empty output directory}" && pwd)"
-[[ "$(uname -s)" == Linux && "$recipe" =~ ^[a-z0-9-]+$ && -f "$tools/recipes/$recipe.env" ]]
+APP_REPOSITORY="${3:?Supply the source repository}"
+APP_COMMIT="${4:?Supply the source commit}"
+[[ "$(uname -s)" == Linux ]]
 [[ -z "$(ls -A "$output")" ]] || { echo "Output directory must be empty." >&2; exit 1; }
 
-# The recipe ships with these tools. The application cannot select a command or revision.
-source "$tools/recipes/$recipe.env"
 [[ "$APP_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ && "$APP_REPOSITORY" != .* && "$APP_REPOSITORY" != */.* ]]
 [[ "$APP_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 
 work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
 export HOME="$work/home" COMPOSER_HOME="$work/composer" npm_config_cache="$work/npm"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 export TZ=UTC LC_ALL=C.UTF-8
 mkdir "$HOME" "$work/application"
 cd "$work/application"
-git init --quiet
-git -c protocol.file.allow=never fetch --quiet --no-tags --depth 1 \
-  "https://github.com/$APP_REPOSITORY.git" "$APP_COMMIT"
-[[ "$(git rev-parse FETCH_HEAD)" == "$APP_COMMIT" ]]
-git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+[[ ! -e "$source_dir/.git" && ! -L "$source_dir/.git" ]]
+cp -a "$source_dir/." .
 
 sha256sum composer.lock package-lock.json > "$work/locks"
 [[ ! -e .env && ! -L .env && ! -e database/database.sqlite && ! -L database/database.sqlite ]] || {
@@ -44,11 +42,7 @@ MAIL_MAILER=log
 ENV
 touch database/database.sqlite
 
-composer install --no-interaction --no-progress --prefer-dist
-composer check-platform-reqs
-bash "$tools/recipes/$recipe.sh"
-npm ci --no-audit --no-fund
-npm run build
+python3 "$tools/prepare-application.py"
 php artisan migrate:status --no-interaction --no-ansi
 sha256sum --check "$work/locks"
 
@@ -69,6 +63,4 @@ platform.update(zip(("node", "npm", "composer", "architecture"), sys.argv[2:]))
 print(json.dumps(platform))
 PY
 )"
-sanitizer=()
-if [[ -f "$tools/recipes/$recipe.sql" ]]; then sanitizer=("$tools/recipes/$recipe.sql"); fi
-python3 "$tools/pack-linux.py" "$PWD" "$output" "$APP_REPOSITORY" "$APP_COMMIT" "$platform" "${sanitizer[@]}"
+python3 "$tools/pack-linux.py" "$PWD" "$output" "$APP_REPOSITORY" "$APP_COMMIT" "$platform"

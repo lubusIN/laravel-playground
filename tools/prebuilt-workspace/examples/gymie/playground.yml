@@ -1,0 +1,13 @@
+# Copy to Gymie's .github/workflows/. Replace the repository and full SHA with
+# the approved, publicly accessible Playground tooling revision.
+name: Prepare Gymie Playground workspace
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  prepare:
+    permissions:
+      contents: read
+    uses: your-org/playground-tools/.github/workflows/prebuilt-workspace.yml@0000000000000000000000000000000000000000

@@ -1,23 +1,33 @@
 # Prebuilt workspace tools
 
-## Prepare a Linux bundle
+## Call from an application repository
 
-Use [Prepare Playground workspace](../../.github/workflows/prebuilt-workspace.yml) with a reviewed recipe. The manual run validates Gymie inside PHP-WASM and produces an Actions artifact containing `workspace.json`, `workspace.zip`, the file inventory and the exact-lockfile audit results. Use an authorized CI repository for artifacts while distribution review is pending.
+Copy the [Laravel caller workflow](examples/laravel/playground.yml) into your application's `.github/workflows/`. Its preparation and release jobs call the [shared build](../../.github/workflows/prebuilt-workspace.yml) and [release workflow](../../.github/workflows/prebuilt-release.yml) at the same reviewed full commit SHA. Use the **application's default branch** to dispatch either operation. The build uses the application commit selected by the dispatch. GitHub stores the `playground-workspace` artifact, releases and environment approvals in the application repository. The release tag is `playground-<app commit>-<preparation run ID>` and points to that application commit. Prepare again after updating the Playground pin.
 
-Run the same preparation steps locally from the repository root with Linux and Docker. Use a new output directory for each run. ARM64 matches the Gymie CI runner.
+GitHub must allow the caller to access the reusable workflows. Gymie is public and the current Playground repository is private, so Gymie and independent public apps need a reviewed, publicly accessible Playground tooling revision. The checkout and browser smoke require the Playground build source at that revision. Eligible private callers can use GitHub's private workflow sharing and explicitly forward an optional `PLAYGROUND_TOOLING_READ_TOKEN` with Contents read access to the tooling repository only. Forward the named secret under each applicable caller job's `secrets`. [GitHub workflow access rules](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#access-to-reusable-workflows)
+
+In Gymie, merge the [setup fragment](examples/gymie/_playground/config.fragment.json) into the existing `_playground/config.json` and add its [sanitizer](examples/gymie/_playground/sanitize.sql). The [minimal Gymie caller](examples/gymie/playground.yml) prepares a bundle. Use the full Laravel caller workflow in Gymie to also enable publication and retention. Other applications can start with the [Laravel setup example](examples/laravel/_playground/config.json).
+
+The preparation container runs the application's `setup.steps` in order, using locked Composer installation and `npm ci`. Setup is fail-closed, including any step marked `continueOnError` for browser setup. The app supplies a synthetic SQLite seed, committed Composer and npm lockfiles and a Vite manifest under `public/build`. An optional `prebuilt.sanitizeSql` names a committed SQL file relative to `_playground/`. It runs on a copy of the seeded database. The current Linux image targets PHP 8.4 and checks the application's declared extensions. The browser smoke verifies the approved bundle in PHP-WASM before upload. The artifact includes the descriptor, ZIP, file inventory and lockfile audits for review.
+
+The preparation job checks out source and tooling with credentials disabled after checkout. It exports the application without Git metadata and executes setup in a container with read-only source and tools and no GitHub credentials. Use dependencies the container can download without release credentials. Keep `PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED` unset while approval is pending. The gate covers Actions artifacts and release assets in non-private repositories because GitHub users with repository read access can download artifacts. [GitHub artifact access](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+
+## Prepare the same bundle locally
+
+From the Playground root, use Linux and Docker (ARM64 matches CI). Set `app_checkout` to your reviewed application checkout and `app_repository` to its GitHub `owner/repo`. The commands export the selected commit and ignore local changes.
 
 ```sh
+source_dir="$(mktemp -d)"
 bundle_dir="$(mktemp -d)"
+app_sha="$(git -C "$app_checkout" rev-parse HEAD)"
+git -C "$app_checkout" archive "$app_sha" | tar -xf - -C "$source_dir"
 docker build -t playground-prebuilt tools/prebuilt-workspace
 docker run --rm --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD/tools/prebuilt-workspace,dst=/tools,readonly" \
+  --mount "type=bind,src=$source_dir,dst=/source,readonly" \
   --mount "type=bind,src=$bundle_dir,dst=/output" \
-  playground-prebuilt bash /tools/build-linux.sh gymie /output
+  playground-prebuilt bash /tools/build-linux.sh /source /output "$app_repository" "$app_sha"
 ```
-
-A recipe pins a public repository and full commit in `recipes/<name>.env`. Its reviewed shell script initializes the Laravel demo and publishes application-specific assets. An optional SQL file removes app-specific demo runtime data. The generic runner performs the locked Composer install, `npm ci`, build, platform checks and packaging. Each app needs an explicitly reviewed synthetic database seed, committed Composer and npm locks, `_playground/config.json` with its PHP target, and a Vite manifest under `public/build`.
-
-The supplied preparation image targets PHP 8.4. A recipe targeting PHP 8.3 needs a separately pinned PHP 8.3 preparation image with its declared extensions.
 
 Set `PLAYGROUND_LOCAL_PREBUILT_DIR` to the absolute bundle directory in the local Vite process environment. Set `VITE_PLAYGROUND_PREBUILT_EXPERIMENT=true` and the existing localhost preview trust flag. The experiment reads only `workspace.json` and `workspace.zip` through its loopback endpoints. Open `/prebuilt-workspace.html` to restore, or run the browser harness below. `--smoke` verifies the fresh key, SQLite integrity, dashboard and normal workspace handoff.
 
@@ -59,19 +69,20 @@ To compare two prepared archives with the same local build, pass `--prepared-bun
 
 ## Rehearse release delivery
 
-Run the Function and retention checks with Node 22.
+Run the caller configuration, Function and retention checks with Python 3.11 and Node 22.
 
 ```sh
+python3 tools/prebuilt-workspace/prepare_application_test.py
 node --test tools/prebuilt-workspace/release-delivery.test.mjs tools/prebuilt-workspace/release-lifecycle.test.mjs
 ```
 
 ## Enable approved releases
 
-1. Run **Prepare Playground workspace** manually from the default branch. After reviewing the exact artifact and clearing dependency and redistribution concerns, enable immutable releases and protect the `playground-release` GitHub environment with required reviewers and default-branch access. In that environment set `PLAYGROUND_APPROVED_ARCHIVE_SHA256` to the reviewed digest and add `PLAYGROUND_IMMUTABILITY_READ_TOKEN` with repository Administration read permission. Leave `PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED` unset until public distribution is cleared.
-2. Run **Manage Playground bundle releases** with `operation=publish`, the successful preparation run ID and artifact name, the reviewed digest and `dry_run=false` when approved. Use the release entry printed by the workflow to configure delivery.
+1. In the **application repository**, enable immutable releases and protect the `playground-release` environment with required reviewers and default-branch access. Add the environment secret `PLAYGROUND_IMMUTABILITY_READ_TOKEN` with Administration read permission for the application repository. For a non-private application, set the repository variable `PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED=true` only after clearing dependency, licensing and redistribution review.
+2. Dispatch `operation=prepare` from the default branch. Review the exact artifact and its audit results, then set the environment variable `PLAYGROUND_APPROVED_ARCHIVE_SHA256` to that ZIP digest. When approved, dispatch `operation=publish` with the preparation run ID, the reviewed digest and `dry_run=false`. Use the printed release entry to configure delivery. Its `releaseRepository` is the application repository.
 3. In the dedicated Pages build set `VITE_PLAYGROUND_PREBUILT_ACTIVATION=true` alongside `VITE_PLAYGROUND_MODE=dedicated`, `VITE_PLAYGROUND_REPOSITORY`, the full `VITE_PLAYGROUND_REF` and the exact HTTPS `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN`. Preserve the existing networking policy. Set the separate Pages Function binding `PLAYGROUND_PREBUILT_RELEASES` to `{"version":1,"active":"<new key>","previous":null,"releases":[<printed release entry>]}`. Use the `enable_request_signal` compatibility flag and, for an access-controlled private release, the server-only `PLAYGROUND_RELEASE_READ_TOKEN` with Contents read permission. Keep the build flag and binding unset on the standard public Playground.
 4. Verify a fresh hosted launch and a saved reload on the intended origin. To roll back, promote the previous approved key to `active`, set `previous` to another known-working key or `null`, and retain supported entries. If the rollback targets a different commit, deploy the matching `VITE_PLAYGROUND_REF` as well. A saved workspace keeps priority.
-5. Keep `PLAYGROUND_RELEASE_CLEANUP_ENABLED` unset until every deployment reference is verified. Set repository variables `PLAYGROUND_DEPLOYMENT_ORIGINS` and `PLAYGROUND_PROTECTED_RELEASES` to complete JSON arrays, then run retention in dry-run mode with the verified active key. The default target is three releases per app, with all active, rollback and supported versions protected. Use `retain=0` to disable cleanup.
+5. Keep `PLAYGROUND_RELEASE_CLEANUP_ENABLED` unset until every deployment reference is verified. In the application repository, set `PLAYGROUND_DEPLOYMENT_ORIGINS` and `PLAYGROUND_PROTECTED_RELEASES` to complete JSON arrays, then dispatch `operation=retention` in dry-run mode with the verified active key. The default target is three releases, with all active, rollback and supported versions protected. Use `retain=0` to disable cleanup.
 
 The [delivery report](../../docs/refactoring/PREBUILT-WORKSPACE-DELIVERY-REPORT.md) records the Pages binding and protected workflow settings. For a local Wrangler rehearsal, set the binding explicitly to the approved public fixture and use `wrangler pages dev` with the built Playground assets. `measure-release.mjs` measures three transfers through a supplied Pages origin and release key with browser digest checks.
 

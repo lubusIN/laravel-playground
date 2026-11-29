@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "steps": [
+      { "type": "composer-install" },
+      { "type": "composer-script", "script": "setup-demo" },
+      { "type": "artisan", "command": "filament:assets" },
+      { "type": "npm-install" },
+      { "type": "npm-build" }
+    ]
+  },
+  "prebuilt": { "sanitizeSql": "sanitize.sql" }
+}

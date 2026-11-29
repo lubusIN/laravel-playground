@@ -1,12 +1,11 @@
 name: Manage Playground bundle releases
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       operation:
         description: Publish a reviewed build or check retention
-        type: choice
-        options: [retention, publish]
+        type: string
         default: retention
       dry_run:
         description: Report only without publishing or deleting
@@ -25,13 +24,13 @@ on:
       preparation_run:
         description: Successful build run ID (publish only)
         type: string
-      artifact:
-        description: Artifact name from the preparation run (publish only)
-        type: string
-        default: workspace-gymie
       archive_sha256:
         description: Reviewed archive digest (publish only)
         type: string
+    secrets:
+      PLAYGROUND_TOOLING_READ_TOKEN:
+        description: Optional Contents-read token for a private Playground tooling repository
+        required: false
 
 permissions: {}
 
@@ -41,14 +40,29 @@ concurrency:
 
 jobs:
   dry-run:
-    if: inputs.dry_run
+    if: inputs.dry_run && inputs.operation == 'retention'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
           persist-credentials: false
       - name: Report retained and eligible releases
         env:
@@ -57,10 +71,10 @@ jobs:
           RETAIN: ${{ inputs.retain }}
           PLAYGROUND_DEPLOYMENT_ORIGINS: ${{ vars.PLAYGROUND_DEPLOYMENT_ORIGINS }}
           PLAYGROUND_PROTECTED_RELEASES: ${{ vars.PLAYGROUND_PROTECTED_RELEASES }}
-        run: node tools/prebuilt-workspace/release-lifecycle.mjs plan
+        run: node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs plan
 
   publish:
-    if: "!inputs.dry_run && inputs.operation == 'publish' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    if: "!inputs.dry_run && inputs.operation == 'publish' && github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     runs-on: ubuntu-24.04
     environment: playground-release
     timeout-minutes: 10
@@ -68,44 +82,77 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
           persist-credentials: false
       - name: Verify the successful preparation run
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_RUN: ${{ inputs.preparation_run }}
-          ARTIFACT_NAME: ${{ inputs.artifact }}
-        run: node tools/prebuilt-workspace/release-lifecycle.mjs verify-run
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs verify-run
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.preparation_run }}
-          name: ${{ inputs.artifact }}
+          repository: ${{ github.repository }}
+          name: playground-workspace
           path: ${{ runner.temp }}/bundle
       - name: Publish the reviewed archive as an immutable prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_IMMUTABILITY_READ_TOKEN: ${{ secrets.PLAYGROUND_IMMUTABILITY_READ_TOKEN }}
           ARTIFACT_RUN: ${{ inputs.preparation_run }}
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
           ARTIFACT_DIR: ${{ runner.temp }}/bundle
           EXPECTED_SHA: ${{ inputs.archive_sha256 }}
           APPROVED_SHA: ${{ vars.PLAYGROUND_APPROVED_ARCHIVE_SHA256 }}
-          PRIVATE_RELEASE_REPOSITORY: ${{ github.event.repository.private }}
           PUBLIC_DISTRIBUTION_APPROVED: ${{ vars.PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED }}
           EXECUTE_RELEASE_CHANGE: 'true'
-        run: node tools/prebuilt-workspace/release-lifecycle.mjs publish
+        run: node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs publish
 
   cleanup:
-    if: "!inputs.dry_run && inputs.operation == 'retention' && inputs.retain > 0 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    if: "!inputs.dry_run && inputs.operation == 'retention' && inputs.retain > 0 && github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     runs-on: ubuntu-24.04
     environment: playground-release
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
           persist-credentials: false
       - name: Recheck activation and remove only approved retired releases
         env:
@@ -116,4 +163,4 @@ jobs:
           PLAYGROUND_DEPLOYMENT_ORIGINS: ${{ vars.PLAYGROUND_DEPLOYMENT_ORIGINS }}
           PLAYGROUND_PROTECTED_RELEASES: ${{ vars.PLAYGROUND_PROTECTED_RELEASES }}
           EXECUTE_RELEASE_CHANGE: ${{ vars.PLAYGROUND_RELEASE_CLEANUP_ENABLED }}
-        run: node tools/prebuilt-workspace/release-lifecycle.mjs cleanup
+        run: node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs cleanup
