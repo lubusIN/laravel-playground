@@ -2,6 +2,8 @@
 
 import { unzipSync, zipSync } from "fflate";
 import { loadWebRuntime } from "@php-wasm/web";
+import { journalFSEvents } from "@php-wasm/fs-journal";
+import { loadIcuData } from "virtual:php-wasm-icu-bytes";
 import {
   PHP_NET_PROXY_PREFIX,
   ensurePhpNetworkingCa,
@@ -10,6 +12,11 @@ import {
   setWorkerNetworkPolicy,
   writePhpNetworkingFiles,
 } from "./phpNetworkingBridge";
+import { unpackProjectArchive } from "../setup/projectArchive";
+import { canActivatePreparedWorkspace, validatePreparedArchive, type PreparedWorkspace } from "../setup/prebuiltWorkspace";
+import { checkpointWrite, readCheckpointKeys, requireCheckpointWriter, ownerKey, writerKey,
+  changeKey, hasReservedSnapshotPrefix, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
+import type { ZipImportResult } from "./client";
 import type { EffectiveNetworkPolicy } from "../networking/networkPolicy";
 import {
   __private__dont__use,
@@ -21,7 +28,8 @@ import {
   proxyFileSystem,
   sandboxedSpawnHandlerFactory,
   setPhpIniEntries,
-  withPHPIniValues
+  withPHPIniValues,
+  type PHPLoaderModule
 } from "@php-wasm/universal";
 import { createSpawnHandler } from "@php-wasm/util";
 import {
@@ -61,7 +69,7 @@ import {
   satisfiesPhpVersion,
   type ProjectPhpCompatibilityResult
 } from "./phpVersionCompatibility";
-import type { MemoryConfig, SetMemoryResult } from "./client";
+import type { MemoryConfig, OverlayPersistenceResult, ProjectResumeContext, SetMemoryResult } from "./client";
 
 type RootfsSample = { files: Record<string, string> };
 
@@ -69,6 +77,7 @@ type PersistedSnapshot = {
   version: 1;
   zip: ArrayBuffer;
   updatedAt: string;
+  projectId?: string;
 };
 
 type PersistedSettings = {
@@ -90,12 +99,9 @@ type NamedSnapshot = PersistedSnapshot & {
   name: string;
 };
 
-const SNAPSHOT_DB = "laravel-playground";
-const SNAPSHOT_STORE = "snapshots";
-const SNAPSHOT_KEY = "overlay-v1";
+const SNAPSHOT_KEY = OVERLAY_KEY;
 const SETTINGS_KEY = "settings-v1";
 const BASELINE_KEY = "baseline-v1";
-const NAMED_PREFIX = "named-v1:";
 const SETUP_STATE_KEY = "setup-state-v1";
 const COOKIES_PREFIX = "cookies-v1:";
 const LOGOUT_PREFIX = "logged-out-v1:";
@@ -167,18 +173,6 @@ function namedSnapshotKey(name: string): string {
   return `${NAMED_PREFIX}${sanitizeSnapshotName(name)}`;
 }
 
-function openSnapshotDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(SNAPSHOT_DB, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(SNAPSHOT_STORE)) db.createObjectStore(SNAPSHOT_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
-  });
-}
-
 async function idbGetSnapshot(): Promise<PersistedSnapshot | null> {
   const db = await openSnapshotDb();
   try {
@@ -194,46 +188,88 @@ async function idbGetSnapshot(): Promise<PersistedSnapshot | null> {
   }
 }
 
-async function idbPutSnapshot(snapshot: PersistedSnapshot): Promise<void> {
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(snapshot, SNAPSHOT_KEY);
-    });
-  } finally {
-    db.close();
+async function readRecoveryCheckpoint(): Promise<PersistedSnapshot | null> {
+  const writer = activeCheckpointWriter();
+  if (writer) {
+    const named = await idbGetNamedSnapshot(writer.snapshotName);
+    if (named && (!named.projectId || named.projectId === writer.projectId)) return named;
   }
+  const overlay = await idbGetSnapshot();
+  return (overlay?.projectId ?? "") === (writer?.projectId ?? "") ? overlay : null;
+}
+
+function activeCheckpointWriter(): CheckpointWriter | null {
+  if (!currentOwnerProjectId || !currentProjectSnapshotName) return null;
+  return { projectId: currentOwnerProjectId, sessionId: currentSessionId, snapshotName: currentProjectSnapshotName };
+}
+
+function assertCurrentCheckpoint(writer: CheckpointWriter | null, epoch: number): void {
+  if (epoch !== persistenceEpoch || (writer?.projectId ?? "") !== currentOwnerProjectId ||
+      (writer && (writer.sessionId !== currentSessionId || writer.snapshotName !== currentProjectSnapshotName))) {
+    throw new Error("Workspace changed before its checkpoint could be saved.");
+  }
+}
+
+async function claimCheckpointWriter(writer: CheckpointWriter, requireNew: boolean): Promise<void> {
+  await checkpointWrite((store, fail) => {
+    readCheckpointKeys(store, [writerKey(writer.projectId), ownerKey(writer.snapshotName), namedSnapshotKey(writer.snapshotName)], fail,
+      (previous, owner, snapshot) => {
+        if (requireNew && (previous || owner || snapshot)) {
+          throw new Error("A checkpoint already exists for this project. Reopen the saved workspace.");
+        }
+        if (previous?.retired || (previous?.snapshotName && previous.snapshotName !== writer.snapshotName) ||
+            (owner && owner !== writer.projectId) || (snapshot?.projectId && snapshot.projectId !== writer.projectId)) {
+          throw new Error("The checkpoint does not belong to this project.");
+        }
+        store.put(writer.projectId, ownerKey(writer.snapshotName));
+        store.put(writer, writerKey(writer.projectId));
+        store.put(writer, OVERLAY_WRITER_KEY);
+      });
+  });
+  notifyCheckpointWriterChange(writer.projectId);
+}
+
+async function idbPutSnapshot(
+  snapshot: PersistedSnapshot,
+  writer: CheckpointWriter | null,
+  epoch: number,
+  vendor?: NamedSnapshot | null,
+): Promise<void> {
+  await checkpointWrite((store, fail) => {
+    requireCheckpointWriter(store, writer, fail, () => {
+      readCheckpointKeys(store, [OVERLAY_WRITER_KEY], fail, (overlayWriter) => {
+        assertCurrentCheckpoint(writer, epoch);
+        const stored = writer ? { ...snapshot, projectId: writer.projectId } : snapshot;
+        if (writer) {
+          store.put({ ...stored, name: writer.snapshotName }, namedSnapshotKey(writer.snapshotName));
+          if (vendor) store.put({ ...vendor, projectId: writer.projectId }, namedSnapshotKey(vendor.name));
+          else if (vendor === null) store.delete(namedSnapshotKey(`proj-vendor-${writer.projectId}`));
+          if (overlayWriter?.sessionId === writer.sessionId && overlayWriter.projectId === writer.projectId) {
+            store.put(stored, SNAPSHOT_KEY);
+          }
+        } else {
+          if (overlayWriter) throw new CheckpointOwnershipError("Another tab owns the workspace overlay.");
+          store.put(stored, SNAPSHOT_KEY);
+        }
+      });
+    });
+  });
 }
 
 async function idbDeleteSnapshot(): Promise<void> {
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
-      tx.objectStore(SNAPSHOT_STORE).delete(SNAPSHOT_KEY);
+  const writer = activeCheckpointWriter();
+  const epoch = persistenceEpoch;
+  await checkpointWrite((store, fail) => {
+    requireCheckpointWriter(store, writer, fail, () => {
+      readCheckpointKeys(store, [SNAPSHOT_KEY, OVERLAY_WRITER_KEY], fail, (overlay, overlayWriter) => {
+        assertCurrentCheckpoint(writer, epoch);
+        if ((writer && overlay?.projectId === writer.projectId) ||
+            (!overlay?.projectId && (!overlayWriter || overlayWriter.projectId === writer?.projectId))) {
+          store.delete(SNAPSHOT_KEY);
+        }
+      });
     });
-  } finally {
-    db.close();
-  }
-}
-
-async function idbPutNamedSnapshot(snapshot: NamedSnapshot): Promise<void> {
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(snapshot, namedSnapshotKey(snapshot.name));
-    });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 async function idbGetNamedSnapshot(name: string): Promise<NamedSnapshot | null> {
@@ -247,23 +283,6 @@ async function idbGetNamedSnapshot(name: string): Promise<NamedSnapshot | null> 
       const req = store.get(key);
       req.onsuccess = () => resolve((req.result as NamedSnapshot) ?? null);
       req.onerror = () => reject(req.error ?? new Error("IndexedDB get failed"));
-    });
-  } finally {
-    db.close();
-  }
-}
-
-async function idbDeleteNamedSnapshot(name: string): Promise<void> {
-  const key = namedSnapshotKey(name);
-  if (!key || key === NAMED_PREFIX) return;
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
-      tx.objectStore(SNAPSHOT_STORE).delete(key);
-      tx.objectStore(SNAPSHOT_STORE).delete(`baseline:${name}`);
     });
   } finally {
     db.close();
@@ -413,32 +432,17 @@ async function idbGetBaseline(): Promise<PersistedBaseline | null> {
   }
 }
 
-async function idbPutBaseline(baseline: PersistedBaseline): Promise<void> {
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(baseline, getBaselineKey());
+async function writeBaseline(baseline?: PersistedBaseline): Promise<void> {
+  const writer = activeCheckpointWriter();
+  const epoch = persistenceEpoch;
+  const key = getBaselineKey();
+  await checkpointWrite((store, fail) => {
+    requireCheckpointWriter(store, writer, fail, () => {
+      assertCurrentCheckpoint(writer, epoch);
+      if (baseline) store.put(baseline, key);
+      else store.delete(key);
     });
-  } finally {
-    db.close();
-  }
-}
-
-async function idbDeleteBaseline(): Promise<void> {
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
-      tx.objectStore(SNAPSHOT_STORE).delete(getBaselineKey());
-    });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 function projectCookiesKey(projectId: string): string {
@@ -463,38 +467,25 @@ async function idbGetProjectCookies(projectId: string): Promise<Record<string, s
   }
 }
 
-async function idbPutProjectCookies(projectId: string, cookies: Record<string, string>): Promise<void> {
-  if (!projectId) return;
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(cookies, projectCookiesKey(projectId));
+async function writeProjectSession(projectId: string, key: string, value?: Record<string, string> | boolean): Promise<void> {
+  const writer = activeCheckpointWriter();
+  if (!writer || writer.projectId !== projectId) return;
+  const epoch = persistenceEpoch;
+  await checkpointWrite((store, fail) => {
+    requireCheckpointWriter(store, writer, fail, () => {
+      assertCurrentCheckpoint(writer, epoch);
+      if (value === undefined) store.delete(key);
+      else store.put(value, key);
     });
-  } catch {
-    // ignore
-  } finally {
-    db.close();
-  }
+  }).catch(() => {});
 }
 
-async function idbDeleteProjectCookies(projectId: string): Promise<void> {
-  if (!projectId) return;
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
-      tx.objectStore(SNAPSHOT_STORE).delete(projectCookiesKey(projectId));
-    });
-  } catch {
-    // ignore
-  } finally {
-    db.close();
-  }
+function idbPutProjectCookies(projectId: string, cookies: Record<string, string>): Promise<void> {
+  return writeProjectSession(projectId, projectCookiesKey(projectId), cookies);
+}
+
+function idbDeleteProjectCookies(projectId: string): Promise<void> {
+  return writeProjectSession(projectId, projectCookiesKey(projectId));
 }
 
 function projectLoggedOutKey(projectId: string): string {
@@ -519,21 +510,8 @@ async function idbGetProjectLoggedOut(projectId: string): Promise<boolean> {
   }
 }
 
-async function idbPutProjectLoggedOut(projectId: string, loggedOut: boolean): Promise<void> {
-  if (!projectId) return;
-  const db = await openSnapshotDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
-      tx.objectStore(SNAPSHOT_STORE).put(loggedOut, projectLoggedOutKey(projectId));
-    });
-  } catch {
-    // ignore
-  } finally {
-    db.close();
-  }
+function idbPutProjectLoggedOut(projectId: string, loggedOut: boolean): Promise<void> {
+  return writeProjectSession(projectId, projectLoggedOutKey(projectId), loggedOut);
 }
 
 function generateAppKey(): string {
@@ -780,12 +758,16 @@ function createRequestHandler(): PHPRequestHandler {
 
 async function rotatePhpRuntime(reason: string): Promise<void> {
   if (!php || !phpLoaderModule) return;
-  const rotate = (php as any).rotateRuntime;
-  const enable = (php as any).enableRuntimeRotation;
+  const instance = php;
+  const rotate = (instance as any).rotateRuntime;
+  const enable = (instance as any).enableRuntimeRotation;
   if (typeof rotate !== "function" || typeof enable !== "function") return;
+  const started = profilingPhp ? performance.now() : 0;
+  const previousId = profilingPhp ? profiledRuntimeIds.get(trackedRuntime(php)) : undefined;
+  profilePhpEvent("rotation-start", reason, { previousId });
   try {
-    enable.call(php, {
-      recreateRuntime: async () => createPhpRuntime(),
+    enable.call(instance, {
+      recreateRuntime: async () => createPhpRuntime(undefined, profilingPhp && profiledExplicitRotations.has(instance) ? reason : "automatic-rotation"),
       maxRequests: 200
     });
     // Critical: purge /internal from the old runtime before rotation so copyMEMFSNodes
@@ -798,7 +780,12 @@ async function rotatePhpRuntime(reason: string): Promise<void> {
     } catch {
       // ignore
     }
-    await rotate.call(php);
+    if (profilingPhp) profiledExplicitRotations.add(instance);
+    try {
+      await rotate.call(instance);
+    } finally {
+      if (profilingPhp) profiledExplicitRotations.delete(instance);
+    }
     cachedRuntimePhpVersion = activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30";
     try {
       const verRes = await php.run({ code: "<?php echo PHP_VERSION;" });
@@ -814,6 +801,14 @@ async function rotatePhpRuntime(reason: string): Promise<void> {
       emitWorkerLog("warn", "Failed to re-attach spawn handler after rotation", { error: String(err) });
     }
     emitWorkerLog("info", "PHP runtime rotated", { reason, version: cachedRuntimePhpVersion });
+    if (profilingPhp) {
+      const current = trackedRuntime(php);
+      profilePhpEvent("rotated", reason, {
+        id: profiledRuntimeIds.get(current), previousId,
+        version: cachedRuntimePhpVersion, durationMs: performance.now() - started,
+        capacity: current?.HEAPU8?.buffer?.byteLength, previousDetached: previousId !== profiledRuntimeIds.get(current),
+      });
+    }
   } catch (e) {
     emitWorkerLog("warn", "PHP runtime rotation failed (continuing)", { reason, error: String(e) });
   }
@@ -1015,7 +1010,10 @@ type ExposedApi = {
   runTests(options?: TestRunOptions): Promise<TestExecutionResult>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<any>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<void>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<ZipImportResult>;
+  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void>;
+  discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
+  commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -1027,15 +1025,18 @@ type ExposedApi = {
   revertPaths(paths: string[], options?: { includeVendor?: boolean }): Promise<void>;
   getDiffTexts(path: string, options?: { includeVendor?: boolean }): Promise<{ baseline: string | null; current: string | null; note?: string }>;
   listSnapshots(): Promise<Array<{ name: string; updatedAt: string; bytes: number }>>;
-  saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void>;
+  saveSnapshot(name: string, options?: { includeVendor?: boolean; manual?: boolean }): Promise<void>;
   loadSnapshot(name: string): Promise<void>;
   deleteSnapshot(name: string): Promise<void>;
   renameSnapshot(oldName: string, newName: string): Promise<void>;
   duplicateSnapshot(sourceName: string, targetName: string): Promise<void>;
+  duplicateProjectCheckpoint(source: { projectId: string; snapshotName: string; sessionId?: string }, change: ProjectCheckpointAdd): Promise<void>;
+  deleteProjectCheckpoints(projectId: string, names: string[]): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
-  setCurrentProject(projectId: string, snapshotName?: string, sessionId?: string): Promise<void>;
+  setCurrentProject(projectId: string, snapshotName?: string, sessionId?: string, requireNew?: boolean): Promise<void>;
   getOwnerProjectId(): Promise<{ projectId: string; sessionId: string }>;
   beginProjectTransition(): Promise<void>;
+  endProjectTransition(context: ProjectResumeContext): Promise<void>;
   reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void>;
   getSetupState(): Promise<any | null>;
   saveSetupState(state: any): Promise<void>;
@@ -1043,12 +1044,14 @@ type ExposedApi = {
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
   saveProjectDependencies(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string }>;
-  persistOverlayNow(): Promise<void>;
+  persistOverlayNow(context?: FsOperationContext): Promise<OverlayPersistenceResult>;
   request: (req: any) => Promise<any>;
   ensureAdminerTools(): Promise<boolean>;
   submitTerminalInput(promptId: string, value: any): Promise<void>;
   cancelTerminalInput(promptId?: string): Promise<void>;
   setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; version: string; error?: string }>;
+  hasCheckpointOwnership(): Promise<boolean>;
+  isPhpBusy(): Promise<boolean>;
   setSessionCookie(name: string, value: string): Promise<void>;
   getSessionCookies(): Promise<Record<string, string>>;
   clearSessionCookies(): Promise<void>;
@@ -1062,16 +1065,14 @@ const textEncoder = new TextEncoder();
 
 const PHP_VERSION = "8.3";
 let cachedRuntimePhpVersion = "8.3.30";
-const SCOPE = crypto.randomUUID();
+let SCOPE = crypto.randomUUID();
 const ORIGIN = self.location.origin;
-const BASE_URL = `${ORIGIN.replace(/\/+$/, "")}/preview/${SCOPE}`;
-const ABSOLUTE_URL = `${BASE_URL}/`;
+let BASE_URL = `${ORIGIN.replace(/\/+$/, "")}/preview/${SCOPE}`;
+let ABSOLUTE_URL = `${BASE_URL}/`;
 const PHP_ABSOLUTE_URL = `${ORIGIN.replace(/\/+$/, "")}/`;
 
 installPhpWorkerFetchGuard(ORIGIN);
 
-// Let the UI know the scope immediately (so it can wire the SW bridge).
-self.postMessage({ type: "playground/scope", scope: SCOPE, baseUrl: BASE_URL });
 
 let php: any | null = null;
 let requestHandler: PHPRequestHandler | null = null;
@@ -1080,14 +1081,52 @@ let baseUrl: string | null = null;
 let absoluteUrl: string | null = null;
 let initPromise: Promise<void> | null = null;
 let persistTimer: number | null = null;
-let persistInFlight: Promise<void> | null = null;
+let persistInFlight: Promise<OverlayPersistenceResult> | null = null;
 let persistVendor = false;
 let dependenciesInstalledOnce = false;
 let playgroundMemoryLimit = DEFAULT_PHP_MEMORY_LIMIT;
 let persistSuspended = false;
 let persistenceEpoch = 0;
 let isTransitioningProject = false;
+let activePhpCommands = 0;
+let changingPhpRuntime = false;
+
+function requireIdlePhp(): void {
+  if (activePhpCommands || changingPhpRuntime || phpRestartInFlight) {
+    throw new Error("Wait for the active PHP command or runtime change to finish.");
+  }
+}
+
+// Track public calls only. Composer and Artisan can call other PHP routines internally.
+async function runWorkspaceCommand<T>(run: () => Promise<T>): Promise<T> {
+  if (changingPhpRuntime || snapshotRestoreInProgress || projectSelectionInProgress ||
+      ((isTransitioningProject || (currentOwnerProjectId && persistSuspended && workspaceRestored)) && !stagedPreparedWorkspace)) {
+    throw new Error("Wait for the workspace to finish opening before running PHP commands.");
+  }
+  activePhpCommands++;
+  try {
+    return await run();
+  } finally {
+    activePhpCommands--;
+  }
+}
+
+async function changePhpRuntime<T>(change: () => Promise<T>, waitForPreview = true): Promise<T> {
+  requireIdlePhp();
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
+  changingPhpRuntime = true;
+  try {
+    if (waitForPreview) await Promise.allSettled(previewRequestsInFlight);
+    return await change();
+  } finally {
+    changingPhpRuntime = false;
+  }
+}
+let snapshotRestoreInProgress = false;
+const previewRequestsInFlight = new Set<Promise<unknown>>();
 let workspaceRestored = false;
+let restoredOverlayZip: Uint8Array | null = null;
+let projectHasDependencyArchive = false;
 let boot: BootstrapStatus["boot"] | undefined = undefined;
 let phpLoaderModule: any | null = null;
 let missingViewHealAttempted = false;
@@ -1095,36 +1134,157 @@ let missingMethodHealAttempted = false;
 
 let activePhpTargetVersion: "8.3" | "8.4" = "8.3";
 
-async function createPhpRuntime(version?: "8.3" | "8.4"): Promise<number> {
-  const target = version || activePhpTargetVersion || "8.3";
-  activePhpTargetVersion = target;
-  cachedRuntimePhpVersion = target === "8.4" ? "8.4.17" : "8.3.30";
+const profilingPhp = import.meta.env.VITE_PLAYGROUND_PROFILE_PHP === "true";
+const profiledRuntimeIds = new WeakMap<object, number>();
+const profiledRuntimes = new Map<number, WeakRef<{ HEAPU8?: Uint8Array }>>();
+const profiledExplicitRotations = new WeakSet<PHP>();
+const trackedRuntime = (instance: PHP | null) => (instance as any)?.[__private__dont__use];
+
+function profilePhpEvent(event: string, reason: string, data: Record<string, unknown>) {
+  if (!profilingPhp) return;
+  emitWorkerLog("info", "PHP runtime profile", {
+    event, reason, scope: SCOPE, projectId: currentOwnerProjectId, sessionId: currentSessionId, ...data
+  });
+}
+
+function trackPhpRuntime(id: number, module: any, version: string, reason: string, started: number) {
+  if (!profilingPhp || !module) return;
+  profiledRuntimeIds.set(module, id);
+  profiledRuntimes.set(id, new WeakRef(module));
+  const observed = samplePhpRuntimes();
+  profilePhpEvent("initialized", reason, {
+    id, version, capacity: module.HEAPU8?.buffer?.byteLength, durationMs: performance.now() - started,
+    observedRuntimeCount: observed.length,
+    observedCapacity: observed.reduce((bytes, runtime) => bytes + (runtime.capacity ?? 0), 0),
+  });
+}
+
+function samplePhpRuntimes() {
+  const runtimes: { id: number; capacity?: number }[] = [];
+  for (const [id, reference] of profiledRuntimes) {
+    const module = reference.deref();
+    if (module) runtimes.push({ id, capacity: module.HEAPU8?.buffer?.byteLength });
+    else profiledRuntimes.delete(id);
+  }
+  return runtimes;
+}
+
+if (profilingPhp) {
+  (self as any).__lpPhpSample = samplePhpRuntimes;
+  // PHP-WASM uses this internal method for request limits and runtime recovery.
+  const prototype = PHP.prototype as unknown as {
+    rotateRuntime(this: PHP): Promise<void>;
+    hotSwapPHPRuntime(this: PHP, runtimeId: number): Promise<void>;
+  };
+  const hotSwap = prototype.hotSwapPHPRuntime;
+  if (typeof hotSwap === "function") {
+    prototype.hotSwapPHPRuntime = async function (runtimeId) {
+      const previous = trackedRuntime(this);
+      const previousId = previous ? profiledRuntimeIds.get(previous) : undefined;
+      const started = performance.now();
+      await hotSwap.call(this, runtimeId);
+      const current = trackedRuntime(this);
+      profilePhpEvent("filesystem-transfer", "library-hot-swap", {
+        previousId, id: runtimeId, durationMs: performance.now() - started,
+        previousCapacity: previous?.HEAPU8?.buffer?.byteLength,
+        capacity: current?.HEAPU8?.buffer?.byteLength,
+      });
+    };
+  }
+  const rotate = prototype.rotateRuntime;
+  if (typeof rotate === "function") {
+    prototype.rotateRuntime = async function () {
+      if (profiledExplicitRotations.has(this)) return rotate.call(this);
+      const previous = trackedRuntime(this);
+      const previousId = previous ? profiledRuntimeIds.get(previous) : undefined;
+      const started = performance.now();
+      let completed = false;
+      try {
+        await rotate.call(this);
+        completed = true;
+      } finally {
+        const current = trackedRuntime(this);
+        profilePhpEvent(completed ? "rotated" : "rotation-failed", "automatic-rotation", {
+          id: current ? profiledRuntimeIds.get(current) : undefined, previousId,
+          version: cachedRuntimePhpVersion, durationMs: performance.now() - started,
+          capacity: current?.HEAPU8?.buffer?.byteLength, previousDetached: previous !== current,
+        });
+      }
+    };
+  }
+  const exit = PHP.prototype.exit;
+  PHP.prototype.exit = function (code?: number) {
+    const module = trackedRuntime(this);
+    const id = module ? profiledRuntimeIds.get(module) : undefined;
+    const capacity = module?.HEAPU8?.buffer?.byteLength;
+    const started = performance.now();
+    try {
+      return exit.call(this, code);
+    } finally {
+      if (id !== undefined) {
+        const disposed = trackedRuntime(this) !== module;
+        profilePhpEvent("exit", "library-exit", { id, capacity, disposed, durationMs: performance.now() - started });
+      }
+    }
+  };
+}
+
+async function loadPhpRuntime(
+  target: "8.3" | "8.4",
+  reason: string,
+  onPhpLoaderModuleLoaded?: (loader: PHPLoaderModule) => void
+): Promise<number> {
+  const started = profilingPhp ? performance.now() : 0;
+  let profiledModule: any;
   const { caRoot, caPem } = await ensurePhpNetworkingCa();
-  return await loadWebRuntime(target, {
-    withIntl: true,
+  const { getIntlExtensionPath } = target === "8.4"
+    ? await import("@php-wasm/web-8-4")
+    : await import("@php-wasm/web-8-3");
+  let intlAssets: [ArrayBuffer, ArrayBuffer] | null = await Promise.all([
+    loadIcuData(),
+    getIntlExtensionPath().then(async url => {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`PHP ${target} Intl asset returned HTTP ${response.status}.`);
+      return response.arrayBuffer();
+    }),
+  ]);
+  const id = await loadWebRuntime(target, {
     tcpOverFetch: {
       CAroot: caRoot,
       corsProxyUrl: PHP_NET_PROXY_PREFIX,
     },
-    onPhpLoaderModuleLoaded: (loader) => {
-      phpLoaderModule = loader;
-    },
+    onPhpLoaderModuleLoaded,
     emscriptenOptions: {
+      ENV: {
+        PHP_INI_SCAN_DIR: "/internal/shared/extensions",
+        ICU_DATA: "/internal/shared",
+      },
       onRuntimeInitialized: (module: any) => {
+        if (!intlAssets) return;
+        const [icu, extension] = intlAssets;
+        // The SDK retains this callback with the runtime. Keep only the live MEMFS copies.
+        intlAssets = null;
+        if (profilingPhp) profiledModule = module;
         writePhpNetworkingFiles(module, caPem);
-        try {
-          if (module?.FS && typeof module.FS.unlink === "function") {
-            const intlPath = "/internal/shared/extensions/intl.so";
-            if (module.FS.analyzePath?.(intlPath)?.exists) {
-              module.FS.unlink(intlPath);
-            }
-          }
-        } catch {
-          // ignore
-        }
+        const fs = module.FS;
+        const directory = "/internal/shared/extensions";
+        const intlPath = `${directory}/intl.so`;
+        fs.mkdirTree(directory);
+        fs.writeFile(intlPath, new Uint8Array(extension));
+        fs.writeFile(`${directory}/intl.ini`, `extension=${intlPath}\n`);
+        fs.writeFile("/internal/shared/icudt74l.dat", new Uint8Array(icu));
       }
     }
   });
+  trackPhpRuntime(id, profiledModule, target, reason, started);
+  return id;
+}
+
+async function createPhpRuntime(version?: "8.3" | "8.4", reason = "bootstrap"): Promise<number> {
+  const target = version || activePhpTargetVersion || "8.3";
+  activePhpTargetVersion = target;
+  cachedRuntimePhpVersion = target === "8.4" ? "8.4.17" : "8.3.30";
+  return loadPhpRuntime(target, reason, loader => { phpLoaderModule = loader; });
 }
 
 async function verifyRuntimeIntegrity(expectedVersion?: "8.3" | "8.4"): Promise<{
@@ -1265,7 +1425,6 @@ const ROOTFS_ZIP_URL = "/rootfs.zip";
 const ROOTFS_ZIP_13_URL = "/rootfs-13.x.zip";
 
 const cachedZipBytesByUrl = new Map<string, Uint8Array>();
-const cachedUnzippedEntriesByBytes = new WeakMap<Uint8Array, Array<[string, Uint8Array]>>();
 
 let activeLaravelTargetVersion: "12.x" | "13.x" = "12.x";
 let requestedTargetLaravelVersion: "12.x" | "13.x" | null = null;
@@ -1345,12 +1504,15 @@ async function fetchRootfsSample(): Promise<RootfsSample> {
 
 async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: boolean }): Promise<void> {
   setBoot({ phase: "installing-rootfs", message: "Unpacking base image…", progress: null });
-  let entries = cachedUnzippedEntriesByBytes.get(zipBytes);
-  if (!entries) {
-    const unzipped = unzipSync(zipBytes);
-    entries = Object.entries(unzipped).filter(([p]) => p && !p.endsWith("/"));
-    cachedUnzippedEntriesByBytes.set(zipBytes, entries);
-  }
+  const entries = Object.entries(unzipSync(zipBytes, {
+    filter: ({ name }) => {
+      const path = name.replace(/^\/+/, "");
+      if (!path || path.endsWith("/")) return false;
+      if (options?.skipVendor && path.startsWith("vendor/")) return false;
+      if (path.startsWith("bootstrap/cache/") && path.endsWith(".php")) return false;
+      return !path.startsWith("public/build/") && path !== "public/hot";
+    },
+  }));
 
   const total = entries.length || 1;
   let i = 0;
@@ -1359,7 +1521,6 @@ async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: b
   const createdDirs = new Set<string>();
 
   for (const [path, data] of entries) {
-    if (path.endsWith("/")) continue;
     const cleanPath = path.replace(/^\/+/, "");
     // NEVER write /workspace/vendor as a regular file if encountered as a directory entry
     if (cleanPath === "vendor") {
@@ -1368,20 +1529,6 @@ async function installRootfsZip(zipBytes: Uint8Array, options?: { skipVendor?: b
       }
       continue;
     }
-    // NEVER write cached bootstrap files from rootfs.zip
-    if (cleanPath.startsWith("bootstrap/cache/") && cleanPath.endsWith(".php")) {
-      continue;
-    }
-    // If the project already has an active persistent vendor layer,
-    // do not overwrite /workspace/vendor/ with base starter files
-    if (options?.skipVendor && cleanPath.startsWith("vendor/")) {
-      continue;
-    }
-    // Base starter rootfs.zip must never install or overwrite public/build or public/hot
-    if (cleanPath.startsWith("public/build/") || cleanPath === "public/hot") {
-      continue;
-    }
-
     const fullPath = ensureWorkspacePath(`${WORKSPACE_ROOT}/${cleanPath}`);
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir && !createdDirs.has(dir)) {
@@ -1808,6 +1955,7 @@ async function ensureBootstrapped(
     emitReady?: boolean;
     skipRootfsVendor?: boolean;
     skipAutoRestore?: boolean;
+    pristineRuntime?: boolean;
     targetLaravelVersion?: "12.x" | "13.x";
   }
 ): Promise<void> {
@@ -1976,7 +2124,7 @@ if (file_exists(__DIR__.'/../bootstrap/app.php')) {
   let depCheck = validateDependenciesInstalled();
   if (!depCheck.complete && (dependenciesInstalledOnce || Boolean(currentOwnerProjectId)) && options?.emitReady !== false && !options?.skipAutoRestore && !isRestoringDependencies) {
     try {
-      const autoRes = await restoreDependencies();
+      const autoRes = await restoreDependencies(undefined, options?.pristineRuntime);
       if (autoRes.ok) {
         depCheck = validateDependenciesInstalled();
       }
@@ -2184,11 +2332,50 @@ function exportVendorZipBytes(): { zip: Uint8Array; count: number } {
 }
 
 let vendorDirty = false;
+let vendorRevision = 0;
+
+function markVendorDirty(): void {
+  vendorDirty = true;
+  vendorRevision++;
+}
+
+function isVendorCheckpointPath(path: string): boolean {
+  return path === "/workspace/vendor" || path.startsWith("/workspace/vendor/");
+}
+
+function observeVendorWrites(runtime: PHP): void {
+  journalFSEvents(runtime, "/", entry => {
+    if (php !== runtime || !workspaceRestored || persistSuspended || isTransitioningProject) return;
+    const absolute = (path: string) => normalizePosixPath(
+      path.startsWith("/") ? path : `${runtime[__private__dont__use].FS.cwd()}/${path}`,
+    );
+    if (isVendorCheckpointPath(absolute(entry.path)) ||
+        (entry.operation === "RENAME" && isVendorCheckpointPath(absolute(entry.toPath)))) {
+      markVendorDirty();
+    }
+  });
+}
+
+function recordVendorCheckpoint(vendor: NamedSnapshot | null | undefined, revision: number): void {
+  if (vendor === undefined) return;
+  projectHasDependencyArchive = Boolean(vendor);
+  if (revision === vendorRevision) vendorDirty = false;
+}
+
+function snapshotVendor(writer: CheckpointWriter | null, updatedAt: string): NamedSnapshot | null | undefined {
+  if (!writer || (!vendorDirty && projectHasDependencyArchive)) return;
+  if (!safeIsFile("/workspace/vendor/autoload.php")) return vendorDirty && projectHasDependencyArchive ? null : undefined;
+  const { zip, count } = exportVendorZipBytes();
+  if (!count) throw new Error("Could not export the project dependencies.");
+  return { version: 1, name: `proj-vendor-${writer.projectId}`, zip: new Uint8Array(zip).buffer, updatedAt };
+}
 
 async function saveProjectDependencies(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string; skipped?: boolean }> {
   await init();
   const targetId = projectId || currentOwnerProjectId;
-  if (!targetId) {
+  const writer = activeCheckpointWriter();
+  const epoch = persistenceEpoch;
+  if (!targetId || !writer) {
     return { ok: false, error: "No target project ID specified." };
   }
   if (projectId && currentOwnerProjectId && projectId !== currentOwnerProjectId) {
@@ -2217,19 +2404,23 @@ async function saveProjectDependencies(projectId?: string): Promise<{ ok: boolea
   }
 
   try {
+    await checkpointSqlite();
+    assertCurrentCheckpoint(writer, epoch);
+    const revision = vendorRevision;
+    const sourceSnapshot = snapshotSource(false);
+    profilePhpEvent("archive-start", "split-vendor", {});
     const { zip, count } = exportVendorZipBytes();
     if (count === 0) {
       return { ok: false, error: "No vendor files found to save." };
     }
     const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
     emitWorkerLog("info", `saveProjectDependencies: saving "${vendorSnapName}" (${buf.byteLength} bytes, ${count} files)`);
-    await idbPutNamedSnapshot({
-      version: 1,
-      zip: buf,
-      updatedAt: new Date().toISOString(),
-      name: vendorSnapName
+    await idbPutSnapshot(sourceSnapshot, writer, epoch, {
+      version: 1, zip: buf, updatedAt: sourceSnapshot.updatedAt, name: vendorSnapName
     });
-    vendorDirty = false;
+    projectHasDependencyArchive = true;
+    if (revision === vendorRevision) vendorDirty = false;
+    profilePhpEvent("archive-end", "split-vendor", { bytes: buf.byteLength, count });
     return { ok: true, count };
   } catch (err: any) {
     const isQuota = err?.name === "QuotaExceededError" || String(err).includes("quota");
@@ -2242,6 +2433,8 @@ async function saveProjectDependencies(projectId?: string): Promise<{ ok: boolea
 }
 
 async function beginProjectTransition(): Promise<void> {
+  requireIdlePhp();
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
   persistenceEpoch++;
   isTransitioningProject = true;
   persistSuspended = true;
@@ -2256,80 +2449,75 @@ async function beginProjectTransition(): Promise<void> {
       // ignore
     }
   }
+  // Let requests that already entered Laravel finish before replacing the workspace filesystem.
+  await Promise.allSettled(previewRequestsInFlight);
   emitWorkerLog("info", `Project transition begun: persistence suspended, epoch=${persistenceEpoch}`);
 }
 
-async function persistOverlayNow(): Promise<void> {
-  if (persistSuspended || isTransitioningProject || !workspaceRestored) return;
-  if (!php) return;
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-  if (persistInFlight) {
-    try {
-      await persistInFlight;
-    } catch {
-      // ignore
-    }
-  }
-
-  // Capture immutable context at the start of persistence
+async function persistOverlayNow(context?: FsOperationContext): Promise<OverlayPersistenceResult> {
   const capturedEpoch = persistenceEpoch;
   const capturedOwnerProjectId = currentOwnerProjectId;
   const capturedSessionId = currentSessionId;
   const capturedSnapshotName = currentProjectSnapshotName;
+  const writer = activeCheckpointWriter();
 
-  persistInFlight = (async () => {
+  if (persistSuspended || isTransitioningProject) return { status: "skipped", reason: "transition" };
+  if (!workspaceRestored || !php || (context?.projectId && !capturedSnapshotName)) {
+    return { status: "skipped", reason: "unavailable" };
+  }
+
+  while (persistInFlight) await persistInFlight;
+  if (persistSuspended || isTransitioningProject) return { status: "skipped", reason: "transition" };
+  if (
+    persistenceEpoch !== capturedEpoch ||
+    currentOwnerProjectId !== capturedOwnerProjectId ||
+    currentSessionId !== capturedSessionId ||
+    currentProjectSnapshotName !== capturedSnapshotName ||
+    (context?.projectId && context.projectId !== capturedOwnerProjectId) ||
+    (context?.sessionId && context.sessionId !== capturedSessionId)
+  ) {
+    return { status: "skipped", reason: "stale" };
+  }
+  if (!workspaceRestored || !php) return { status: "skipped", reason: "unavailable" };
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+
+  persistInFlight = (async (): Promise<OverlayPersistenceResult> => {
     try {
-      if (persistSuspended || isTransitioningProject || persistenceEpoch !== capturedEpoch) {
-        return;
-      }
-      const zip = exportOverlayZipBytes({ includeVendor: false });
-      if (!zip || zip.byteLength === 0) return;
-      const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
-
-      // Recheck before saving active overlay
-      if (persistSuspended || isTransitioningProject || persistenceEpoch !== capturedEpoch) {
-        return;
-      }
-      await idbPutSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString() });
-
-      // Recheck before saving to named snapshot: MUST match captured context and NOT be transitioning
-      if (
-        capturedSnapshotName &&
-        !persistSuspended &&
-        !isTransitioningProject &&
-        persistenceEpoch === capturedEpoch &&
-        currentOwnerProjectId === capturedOwnerProjectId &&
-        currentSessionId === capturedSessionId
-      ) {
-        try {
-          await idbPutNamedSnapshot({
-            version: 1,
-            zip: buf,
-            updatedAt: new Date().toISOString(),
-            name: capturedSnapshotName
-          });
-        } catch {
-          // ignore named snapshot sync error during background persist
-        }
-      }
-    } catch (err: any) {
-      if (err?.name === "QuotaExceededError" || String(err).includes("quota")) {
-        emitWorkerLog("error", "Storage quota exceeded while persisting workspace overlay", { error: String(err) });
-        console.warn("[Worker Persistence] Storage quota exceeded while persisting overlay:", err);
-      } else {
-        emitWorkerLog("error", "Failed to persist workspace overlay", { error: String(err) });
-        console.warn("[Worker Persistence] Failed to persist overlay:", err);
-      }
+      await checkpointSqlite();
+      assertCurrentCheckpoint(writer, capturedEpoch);
+      const source = snapshotSource(false);
+      const revision = vendorRevision;
+      const vendor = snapshotVendor(writer, source.updatedAt);
+      await idbPutSnapshot(source, writer, capturedEpoch, vendor);
+      recordVendorCheckpoint(vendor, revision);
+      return { status: "persisted" };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      emitWorkerLog("error", "Failed to persist workspace overlay", { error });
+      return { status: "failed", error, ...(err instanceof CheckpointOwnershipError ? { reason: "ownership" as const } : {}) };
     }
   })();
   try {
-    await persistInFlight;
+    return await persistInFlight;
   } finally {
     persistInFlight = null;
   }
+}
+
+async function checkpointSqlite(): Promise<void> {
+  if (!safeIsFile("/workspace/database/database.sqlite-wal")) return;
+  const result = await sqliteQuery("PRAGMA wal_checkpoint(TRUNCATE);");
+  if (!result.ok || result.kind !== "rows" || Number(result.rows[0]?.busy ?? 0) !== 0) {
+    throw new Error("SQLite could not finish its WAL checkpoint.");
+  }
+}
+
+function snapshotSource(includeVendor: boolean): PersistedSnapshot {
+  const zip = exportOverlayZipBytes({ includeVendor });
+  return { version: 1, zip: new Uint8Array(zip).buffer, updatedAt: new Date().toISOString() };
 }
 
 function schedulePersistOverlay(): void {
@@ -2341,8 +2529,9 @@ function schedulePersistOverlay(): void {
   }, 800);
 }
 
-async function restoreOverlayFromIdb(): Promise<boolean> {
-  const snap = await idbGetSnapshot();
+async function restoreOverlayFromIdb(checkpoint?: PersistedSnapshot | null): Promise<boolean> {
+  restoredOverlayZip = null;
+  const snap = checkpoint === undefined ? await readRecoveryCheckpoint() : checkpoint;
   if (!snap || snap.version !== 1) return false;
   const rawBytes = snap.zip instanceof ArrayBuffer
     ? new Uint8Array(snap.zip)
@@ -2366,6 +2555,7 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   const hasApp = entries.some(([p]) => p.includes("Illuminate/Foundation/Application.php"));
   const total = entries.length || 1;
   let i = 0;
+  let restoredAllEntries = true;
   const createdDirs = new Set<string>();
   for (const [rel, data] of entries) {
     if (!rel || rel.endsWith("/")) continue;
@@ -2387,6 +2577,7 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
       }
       php.writeFile(abs, data);
     } catch (err) {
+      restoredAllEntries = false;
       console.warn(`[Worker Persistence] Failed writing ${abs}:`, err);
       emitWorkerLog("warn", `Failed writing ${abs}`, { error: String(err) });
     }
@@ -2400,6 +2591,7 @@ async function restoreOverlayFromIdb(): Promise<boolean> {
   sanitizeComposerAutoloader();
   clearLaravelBootstrapCachePhp();
   ensurePlaygroundEarlyExceptionGuard();
+  if (restoredAllEntries) restoredOverlayZip = rawBytes;
   return true;
 }
 
@@ -2457,6 +2649,11 @@ async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; ver
     activePhpTargetVersion = version;
     cachedRuntimePhpVersion = version === "8.4" ? "8.4.17" : "8.3.30";
     await setSettingsPhpVersion(version);
+    await restartPhpWorker();
+    const postHealth = await verifyRuntimeIntegrity(version);
+    if (!postHealth.ok) {
+      throw new Error(`PHP ${version} runtime failed extension verification after switch: ${postHealth.missingExtensions.join(", ")}`);
+    }
     if (safeIsFile("/workspace/composer.json")) {
       try {
         const compJson = JSON.parse(php.readFileAsText("/workspace/composer.json"));
@@ -2466,11 +2663,7 @@ async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; ver
         }
       } catch {}
     }
-    await restartPhpWorker();
-    const postHealth = await verifyRuntimeIntegrity(version);
-    if (!postHealth.ok) {
-      throw new Error(`PHP ${version} runtime failed extension verification after switch: ${postHealth.missingExtensions.join(", ")}`);
-    }
+    schedulePersistOverlay();
     return { ok: true, version: postHealth.version || cachedRuntimePhpVersion || (version === "8.4" ? "8.4.17" : "8.3.30") };
   } catch (err) {
     emitWorkerLog("error", `Failed to switch PHP runtime to PHP ${version}`, { error: String(err) });
@@ -2478,15 +2671,6 @@ async function setPhpVersion(version: "8.3" | "8.4"): Promise<{ ok: boolean; ver
       activePhpTargetVersion = prevActive;
       cachedRuntimePhpVersion = prevCached;
       await setSettingsPhpVersion(prevActive);
-      if (safeIsFile("/workspace/composer.json")) {
-        try {
-          const compJson = JSON.parse(php.readFileAsText("/workspace/composer.json"));
-          if (compJson?.config?.platform?.php) {
-            compJson.config.platform.php = prevActive === "8.4" ? "8.4.17" : "8.3.30";
-            php.writeFile("/workspace/composer.json", textEncoder.encode(JSON.stringify(compJson, null, 4)));
-          }
-        } catch {}
-      }
       await restartPhpWorker();
     } catch {}
     return {
@@ -2573,21 +2757,63 @@ async function getMemoryConfig(): Promise<MemoryConfig> {
   };
 }
 
-async function restartPhpWorker(): Promise<void> {
+const LARAVEL_SESSION_DIRECTORY = "/workspace/storage/framework/sessions";
+let phpRestartInFlight: Promise<void> | null = null;
+
+function restartPhpWorker(): Promise<void> {
+  if (!phpRestartInFlight) {
+    phpRestartInFlight = restartPhpRuntime([...previewRequestsInFlight]).finally(() => {
+      phpRestartInFlight = null;
+    });
+  }
+  return phpRestartInFlight;
+}
+
+async function restartPhpRuntime(requests: Promise<unknown>[]): Promise<void> {
+  await Promise.allSettled(requests);
   emitWorkerLog("info", "Restarting PHP-WASM worker runtime...");
   cancelActiveChildProcesses();
-  try {
-    if (php && !persistSuspended) {
-      await persistOverlayNow();
+  const owner = currentOwnerProjectId;
+  const session = currentSessionId;
+  const epoch = persistenceEpoch;
+  const isSameWorkspace = () =>
+    owner === currentOwnerProjectId && session === currentSessionId &&
+    epoch === persistenceEpoch && !isTransitioningProject;
+  if (php && workspaceRestored) {
+    const checkpoint = await persistOverlayNow();
+    if (checkpoint.status !== "persisted") {
+      throw new Error(checkpoint.status === "failed" ? checkpoint.error : "Save the current workspace before restarting PHP.");
     }
-  } catch {
-    // ignore
+  }
+  // File session state belongs to the live project, outside its saved checkpoints.
+  const sessionFiles = new Map<string, Uint8Array>();
+  if (owner && isSameWorkspace() && safeIsDir(LARAVEL_SESSION_DIRECTORY)) {
+    try {
+      for (const name of php.listFiles(LARAVEL_SESSION_DIRECTORY)) {
+        if (!/^[A-Za-z0-9]{40}$/.test(name)) continue;
+        const path = LARAVEL_SESSION_DIRECTORY + "/" + name;
+        if (safeIsFile(path)) sessionFiles.set(path, php.readFileAsBuffer(path));
+      }
+    } catch {
+      emitWorkerLog("warn", "Could not read all Laravel file sessions before PHP recovery.");
+    }
+  }
+  if (profilingPhp && php) {
+    profilePhpEvent("reference-dropped", "restart", { id: profiledRuntimeIds.get(trackedRuntime(php)), disposed: false });
   }
   php = null;
   requestHandler = null;
   status = null;
   initPromise = null;
   await init();
+  if (sessionFiles.size && isSameWorkspace()) {
+    try {
+      php.mkdirTree(LARAVEL_SESSION_DIRECTORY);
+      for (const [path, bytes] of sessionFiles) php.writeFile(path, bytes);
+    } catch {
+      emitWorkerLog("warn", "Could not restore all Laravel file sessions after PHP recovery.");
+    }
+  }
   emitWorkerLog("info", "PHP-WASM worker runtime restarted successfully");
 }
 
@@ -2595,12 +2821,18 @@ async function rebootWorkspace({
   clearOverlay,
   clearSettings,
   targetLaravelVersion,
-  targetPhpVersion
+  targetPhpVersion,
+  checkpoint,
+  keepTransitionSuspended = false,
+  rebuildRuntime = false,
 }: {
   clearOverlay: boolean;
   clearSettings: boolean;
   targetLaravelVersion?: "12.x" | "13.x";
   targetPhpVersion?: "8.3" | "8.4";
+  checkpoint?: PersistedSnapshot;
+  keepTransitionSuspended?: boolean;
+  rebuildRuntime?: boolean;
 }): Promise<void> {
   if (targetLaravelVersion) {
     requestedTargetLaravelVersion = targetLaravelVersion;
@@ -2639,7 +2871,7 @@ async function rebootWorkspace({
   }
 
   if (clearOverlay) await idbDeleteSnapshot();
-  if (clearOverlay) await idbDeleteBaseline();
+  if (clearOverlay) await writeBaseline();
   if (clearOverlay) {
     baselineInMemory = null;
     baselineUpdatedAt = null;
@@ -2653,6 +2885,19 @@ async function rebootWorkspace({
     dependenciesInstalledOnce = false;
     if (targetPhpVersion || targetLaravelVersion) {
       await setSettingsPhpVersion(activePhpTargetVersion);
+    }
+  }
+
+  if (rebuildRuntime) {
+    // A failed restore may have left stale code or filesystem state in the PHP instance.
+    const discarded = php;
+    php = null;
+    requestHandler = null;
+    workspaceRestored = false;
+    try {
+      discarded?.exit();
+    } catch (error) {
+      emitWorkerLog("warn", "Failed to dispose the PHP runtime after a checkpoint rollback", { error: String(error) });
     }
   }
 
@@ -2712,6 +2957,9 @@ async function rebootWorkspace({
   const phpHealthy = php ? (await verifyRuntimeIntegrity(activePhpTargetVersion)).ok : false;
   if (!php || clearSettings || phpVersionNeedsChange || !phpHealthy) {
     // Reinstall base on next init.
+    if (profilingPhp && php) {
+      profilePhpEvent("reference-dropped", "workspace-reboot", { id: profiledRuntimeIds.get(trackedRuntime(php)), disposed: false });
+    }
     php = null;
     requestHandler = null;
     status = null;
@@ -2727,8 +2975,8 @@ async function rebootWorkspace({
     }
     persistTimer = null;
     persistInFlight = null;
-    await init();
-    persistSuspended = false;
+    await init(undefined, clearOverlay ? null : checkpoint);
+    persistSuspended = keepTransitionSuspended;
   } else {
     // Fast in-place reset: keep PHP runtime alive, restore workspace overlay
     cookieStore = new HttpCookieStore();
@@ -2752,7 +3000,7 @@ async function rebootWorkspace({
     const targetLaravel = requestedTargetLaravelVersion || detectedLaravelTargetVersion || activeLaravelTargetVersion || "12.x";
     let hasVendorInIdb = persistVendor;
     try {
-      const snap = await idbGetSnapshot();
+      const snap = clearOverlay ? null : checkpoint ?? await readRecoveryCheckpoint();
       if (snap?.zip) {
         const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
         if (rawBytes && rawBytes.byteLength > 0) {
@@ -2774,7 +3022,7 @@ async function rebootWorkspace({
     }
 
     await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb, targetLaravelVersion: targetLaravel });
-    await restoreOverlayFromIdb();
+    await restoreOverlayFromIdb(clearOverlay ? null : checkpoint);
     sanitizeVendorDirectoryState();
     clearLaravelBootstrapCachePhp();
     sanitizeComposerAutoloader();
@@ -2786,7 +3034,7 @@ async function rebootWorkspace({
     ensurePlaygroundEarlyExceptionGuard();
     await ensureBootstrapped(ORIGIN, { emitReady: true });
     workspaceRestored = true;
-    persistSuspended = false;
+    persistSuspended = keepTransitionSuspended;
   }
 }
 
@@ -2863,6 +3111,14 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
       let childPhp: PHP | null = null;
       let timer: any = null;
       let isTerminated = false;
+      const childStarted = profilingPhp ? performance.now() : 0;
+      const parsed = profilingPhp ? parsePhpCliArgs(tokens.slice(1)) : undefined;
+      const action = parsed?.commandType === "artisan"
+        ? "php artisan " + (parsed.artisanArgs?.[0] ?? "")
+        : parsed?.commandType === "run" ? "php -r" : "php script";
+      const parentId = profilingPhp ? profiledRuntimeIds.get(trackedRuntime(targetPhp)) : undefined;
+      let childRuntimeId: number | undefined;
+      profilePhpEvent("child-start", "composer-child", { action, parentId, activeChildren: activeChildPhpInstances.size });
 
       const cleanup = () => {
         if (timer) {
@@ -2887,29 +3143,8 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
       });
 
       try {
-        const { caRoot, caPem } = await ensurePhpNetworkingCa();
-        const childRuntimeId = await loadWebRuntime(activePhpTargetVersion, {
-          withIntl: true,
-          tcpOverFetch: {
-            CAroot: caRoot,
-            corsProxyUrl: PHP_NET_PROXY_PREFIX,
-          },
-          emscriptenOptions: {
-            onRuntimeInitialized: (module: any) => {
-              writePhpNetworkingFiles(module, caPem);
-              try {
-                if (module?.FS && typeof module.FS.unlink === "function") {
-                  const intlPath = "/internal/shared/extensions/intl.so";
-                  if (module.FS.analyzePath?.(intlPath)?.exists) {
-                    module.FS.unlink(intlPath);
-                  }
-                }
-              } catch {
-                // ignore
-              }
-            }
-          }
-        });
+        const childVersion = activePhpTargetVersion;
+        childRuntimeId = await loadPhpRuntime(childVersion, "composer-child");
         childPhp = new PHP(childRuntimeId);
         activeChildPhpInstances.add(childPhp);
         registerPhpBridge(childPhp);
@@ -3037,6 +3272,10 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
         }
       } finally {
         cleanup();
+        profilePhpEvent("child-end", "composer-child", {
+          action, parentId, id: childRuntimeId, durationMs: performance.now() - childStarted,
+          activeChildren: activeChildPhpInstances.size,
+        });
       }
     }
   );
@@ -3044,7 +3283,7 @@ async function attachPlaygroundSpawnHandler(targetPhp: PHP): Promise<void> {
   await targetPhp.setSpawnHandler(handler);
 }
 
-async function init(): Promise<void> {
+async function init(importRuntime?: { phpVersion?: "8.3" | "8.4" }, suppliedCheckpoint?: PersistedSnapshot | null): Promise<void> {
   if (php) return;
   if (initPromise) return initPromise;
 
@@ -3065,14 +3304,17 @@ async function init(): Promise<void> {
         baseUrl
       });
 
-      // Inspect IDB settings and snapshot to determine target PHP & Laravel runtime versions before loading
+      // A replacement archive has its own workspace and cannot inherit the previous overlay.
       await loadSettingsFromIdb();
+      const checkpoint = importRuntime ? null :
+        suppliedCheckpoint === undefined ? await readRecoveryCheckpoint() : suppliedCheckpoint;
+      if (importRuntime?.phpVersion) activePhpTargetVersion = importRuntime.phpVersion;
       try {
-        const snap = await idbGetSnapshot();
+        const snap = checkpoint;
         if (snap?.zip) {
           const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
           if (rawBytes && rawBytes.byteLength > 0) {
-            const unzipped = unzipSync(rawBytes);
+            const unzipped = unzipSync(rawBytes, { filter: ({ name }) => /^\/*composer\.(json|lock)$/.test(name) });
             const composerEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.json");
             if (composerEntry) {
               const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
@@ -3119,7 +3361,7 @@ async function init(): Promise<void> {
         }
       } catch {}
 
-      if (detectedLaravelTargetVersion === "13.x" || requestedTargetLaravelVersion === "13.x") {
+      if (!importRuntime && (detectedLaravelTargetVersion === "13.x" || requestedTargetLaravelVersion === "13.x")) {
         if (activePhpTargetVersion !== "8.4") {
           activePhpTargetVersion = "8.4";
           await setSettingsPhpVersion("8.4");
@@ -3129,6 +3371,7 @@ async function init(): Promise<void> {
       await yieldToEvents();
       const runtimeId = await createPhpRuntime(activePhpTargetVersion);
       php = new PHP(runtimeId);
+      observeVendorWrites(php);
       registerPhpBridge(php);
 
       // Dynamically detect active runtime PHP version
@@ -3166,13 +3409,12 @@ async function init(): Promise<void> {
       // Verify runtime extension integrity upon startup
       const startupHealth = await verifyRuntimeIntegrity(activePhpTargetVersion);
       if (!startupHealth.ok) {
-        emitWorkerLog("warn", `PHP runtime started with missing extensions or version mismatch: ${startupHealth.missingExtensions.join(", ")}`, startupHealth);
-      } else {
-        emitWorkerLog("info", `PHP ${startupHealth.version} runtime initialized with ext-intl & sqlite`, { extensions: ["intl", "pdo_sqlite"] });
+        throw new Error(`PHP ${activePhpTargetVersion} failed startup verification (reported ${startupHealth.version || "unknown"}, missing ${startupHealth.missingExtensions.join(", ") || "none"}).`);
       }
+      emitWorkerLog("info", `PHP ${startupHealth.version} runtime initialized with ext-intl & sqlite`, { extensions: ["intl", "pdo_sqlite"] });
       try {
         (php as any).enableRuntimeRotation?.({
-          recreateRuntime: async () => createPhpRuntime(),
+          recreateRuntime: async () => createPhpRuntime(undefined, "automatic-rotation"),
           maxRequests: 200
         });
       } catch {
@@ -3181,7 +3423,6 @@ async function init(): Promise<void> {
       missingViewHealAttempted = false;
 
       setBoot({ phase: "booting-runtime", message: "Preparing workspace…", progress: null });
-      await loadSettingsFromIdb();
       if (playgroundMemoryLimit !== DEFAULT_PHP_MEMORY_LIMIT) {
         try {
           await setPhpIniEntries(php, { memory_limit: playgroundMemoryLimit });
@@ -3189,21 +3430,29 @@ async function init(): Promise<void> {
           // ignore
         }
       }
+      if (importRuntime) {
+        php.mkdirTree("/workspace");
+        return;
+      }
       const targetLaravel = requestedTargetLaravelVersion || detectedLaravelTargetVersion || activeLaravelTargetVersion || "12.x";
       // Check if persistent vendor or build assets exist in IDB overlay before base unpack
       let hasVendorInIdb = persistVendor;
-      let hasBuildInIdb = false;
       try {
-        const snap = await idbGetSnapshot();
+        const snap = checkpoint;
         if (snap?.zip) {
           const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
           if (rawBytes && rawBytes.byteLength > 0) {
-            const unzipped = unzipSync(rawBytes);
-            const vendorKeys = Object.keys(unzipped).filter((p) => p.replace(/^\/+/, "").startsWith("vendor/"));
-            if (vendorKeys.length > 0) {
+            const middlewarePath = "vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php";
+            let hasOverlayVendor = false;
+            const unzipped = unzipSync(rawBytes, { filter: ({ name }) => {
+              const rel = name.replace(/^\/+/, "");
+              if (rel.startsWith("vendor/")) hasOverlayVendor = true;
+              return targetLaravel === "13.x" && rel === middlewarePath;
+            } });
+            if (hasOverlayVendor) {
               let vendorMatchesTarget = true;
               if (targetLaravel === "13.x") {
-                const mwKey = Object.keys(unzipped).find((p) => p.replace(/^\/+/, "") === "vendor/laravel/framework/src/Illuminate/Foundation/Configuration/Middleware.php");
+                const mwKey = Object.keys(unzipped)[0];
                 if (mwKey && unzipped[mwKey]) {
                   const mwText = new TextDecoder("utf-8").decode(unzipped[mwKey]);
                   if (!mwText.includes("preventRequestForgery")) {
@@ -3215,7 +3464,6 @@ async function init(): Promise<void> {
                 hasVendorInIdb = true;
               }
             }
-            hasBuildInIdb = Object.keys(unzipped).some((p) => p.replace(/^\/+/, "").startsWith("public/build/"));
           }
         }
       } catch {
@@ -3236,7 +3484,7 @@ async function init(): Promise<void> {
 
       await ensureBootstrapped(ORIGIN, { emitReady: false, skipRootfsVendor: hasVendorInIdb, targetLaravelVersion: targetLaravel });
       // Apply persisted overlay after base image install.
-      await restoreOverlayFromIdb();
+      await restoreOverlayFromIdb(checkpoint);
       sanitizeVendorDirectoryState();
       clearLaravelBootstrapCachePhp();
       sanitizeComposerAutoloader();
@@ -3249,20 +3497,31 @@ async function init(): Promise<void> {
       }
       ensurePlaygroundEarlyExceptionGuard();
       // Recompute status and emit ready after overlay restore.
-      await ensureBootstrapped(ORIGIN, { emitReady: true });
+      await ensureBootstrapped(ORIGIN, {
+        emitReady: true,
+        pristineRuntime: isTransitioningProject && !workspaceRestored,
+      });
       workspaceRestored = true;
     } catch (e) {
       emitWorkerLog("error", "PHP runtime boot failed", { error: String(e), stack: (e as any)?.stack });
+      const failedRuntime = php;
+      php = null;
+      requestHandler = null;
+      workspaceRestored = false;
+      try {
+        failedRuntime?.exit();
+      } catch {}
       throw e;
     } finally {
-      persistSuspended = false;
+      persistSuspended = isTransitioningProject;
     }
   })();
 
   try {
     await initPromise;
-  } finally {
-    // Keep initPromise around if init failed; callers will see the rejection.
+  } catch (error) {
+    initPromise = null;
+    throw error;
   }
 }
 
@@ -3271,6 +3530,7 @@ async function list(path: string, context?: FsOperationContext): Promise<Array<{
     return [];
   }
   await init();
+  verifyFsWriteAccess("list", path, context);
   const safePath = ensureWorkspacePath(path);
   const names: string[] = php.listFiles(safePath);
   const out: Array<{ name: string; path: string; type: "file" | "dir" }> = [];
@@ -3596,6 +3856,7 @@ async function searchText(
 async function mkdir(path: string, context?: FsOperationContext): Promise<void> {
   verifyFsWriteAccess("mkdir", path, context);
   await init();
+  verifyFsWriteAccess("mkdir", path, context);
   php.mkdirTree(ensureWorkspacePath(path));
   schedulePersistOverlay();
 }
@@ -3621,10 +3882,9 @@ function removeRecursive(abs: string): void {
 async function deletePath(path: string, context?: FsOperationContext): Promise<void> {
   verifyFsWriteAccess("deletePath", path, context);
   await init();
+  verifyFsWriteAccess("deletePath", path, context);
   const abs = ensureWorkspacePath(path);
-  if (abs.includes("/vendor/")) {
-    vendorDirty = true;
-  }
+  if (isVendorCheckpointPath(abs)) markVendorDirty();
   removeRecursive(abs);
   schedulePersistOverlay();
 }
@@ -3649,6 +3909,7 @@ function copyRecursive(fromPath: string, toPath: string): void {
 async function renamePath(fromPath: string, toPath: string, context?: FsOperationContext): Promise<void> {
   verifyFsWriteAccess("renamePath", fromPath, context);
   await init();
+  verifyFsWriteAccess("renamePath", fromPath, context);
   const absFrom = ensureWorkspacePath(fromPath);
   const absTo = ensureWorkspacePath(toPath);
   const toDir = absTo.slice(0, absTo.lastIndexOf("/"));
@@ -3665,27 +3926,73 @@ async function renamePath(fromPath: string, toPath: string, context?: FsOperatio
     copyRecursive(absFrom, absTo);
     await deletePath(absFrom, context);
   }
+  if (isVendorCheckpointPath(absFrom) || isVendorCheckpointPath(absTo)) markVendorDirty();
   schedulePersistOverlay();
 }
 
 async function listSnapshots(): Promise<Array<{ name: string; updatedAt: string; bytes: number }>> {
-  await init();
   return await idbListNamedSnapshots();
 }
 
-async function setCurrentProject(projectId: string, snapshotName?: string, sessionId?: string): Promise<void> {
-  await init();
-  persistenceEpoch++;
+let projectSelectionInProgress = false;
+
+async function setCurrentProject(
+  projectId: string, snapshotName?: string, sessionId?: string, requireNew = false, staging = false,
+): Promise<void> {
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
+  projectSelectionInProgress = true;
+  try {
+    await selectProject(projectId, snapshotName, sessionId, requireNew, staging);
+  } finally {
+    projectSelectionInProgress = false;
+  }
+}
+
+async function selectProject(
+  projectId: string, snapshotName: string | undefined, sessionId: string | undefined, requireNew: boolean, staging: boolean,
+): Promise<void> {
+  requireIdlePhp();
+  if (snapshotRestoreInProgress) throw new Error("Wait for snapshot restoration before changing projects.");
+  if (initPromise) await initPromise;
+  requireIdlePhp();
+  if (!requireNew && projectId === currentOwnerProjectId && sessionId && sessionId === currentSessionId &&
+      sanitizeSnapshotName(snapshotName || `proj-snap-${projectId}`) === currentProjectSnapshotName) return;
+  const transitionEpoch = ++persistenceEpoch;
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  const n = projectId ? sanitizeSnapshotName(snapshotName || `proj-snap-${projectId}`) : "";
+  const nextSessionId = sessionId || crypto.randomUUID();
+  const wasSuspended = persistSuspended;
+  persistSuspended = true;
+  try {
+    await Promise.allSettled(previewRequestsInFlight);
+    requireIdlePhp();
+    if (!staging && projectId && n) {
+      await claimCheckpointWriter({ projectId, sessionId: nextSessionId, snapshotName: n }, requireNew);
+    }
+  } catch (error) {
+    if (transitionEpoch === persistenceEpoch) {
+      persistSuspended = wasSuspended;
+      schedulePersistOverlay();
+    }
+    throw error;
+  }
+  if (transitionEpoch !== persistenceEpoch) throw new Error("Workspace changed during project ownership setup.");
+  if (projectId !== currentOwnerProjectId || nextSessionId !== currentSessionId) {
+    SCOPE = crypto.randomUUID();
+    BASE_URL = `${ORIGIN.replace(/\/+$/, "")}/preview/${SCOPE}`;
+    ABSOLUTE_URL = `${BASE_URL}/`;
+    baseUrl = BASE_URL;
+    absoluteUrl = ABSOLUTE_URL;
+    self.postMessage({ type: "playground/scope", scope: SCOPE, baseUrl: BASE_URL });
+  }
   currentOwnerProjectId = projectId;
+  currentProjectSnapshotName = n || null;
+  currentSessionId = nextSessionId;
   // Reset active worker networking policy on project switch so permissions remain isolated per project
   setWorkerNetworkPolicy(null, projectId || "default");
-  if (sessionId) {
-    currentSessionId = sessionId;
-  }
   if (projectId) {
     const savedCookies = await idbGetProjectCookies(projectId);
     cookieStore = new HttpCookieStore();
@@ -3696,20 +4003,58 @@ async function setCurrentProject(projectId: string, snapshotName?: string, sessi
       requestHandler = createRequestHandler();
     }
   }
+  projectHasDependencyArchive = false;
   try {
     const vSnap = await idbGetNamedSnapshot(`proj-vendor-${projectId}`);
     if (vSnap?.zip) {
+      projectHasDependencyArchive = true;
       dependenciesInstalledOnce = true;
     }
   } catch {}
-  const n = snapshotName ? sanitizeSnapshotName(snapshotName) : sanitizeSnapshotName(`proj-snap-${projectId}`);
-  currentProjectSnapshotName = n || null;
   baselineInMemory = null;
   baselineUpdatedAt = null;
   vendorDirty = false;
   // Suspend persistence during project context transition until workspace load/reboot completes
   persistSuspended = true;
   emitWorkerLog("info", `Project context active: ownerProjectId="${currentOwnerProjectId}", snapshotName="${currentProjectSnapshotName}", sessionId="${currentSessionId}", epoch=${persistenceEpoch}`);
+}
+
+async function endProjectTransition(context: ProjectResumeContext): Promise<void> {
+  if (projectSelectionInProgress) throw new Error("Wait for the current project selection to finish.");
+  const name = sanitizeSnapshotName(context.snapshotName);
+  const epoch = persistenceEpoch;
+  const ownsWorkspace = (expectedEpoch: number) =>
+    persistenceEpoch === expectedEpoch &&
+    context.projectId === currentOwnerProjectId &&
+    context.sessionId === currentSessionId &&
+    name === currentProjectSnapshotName;
+
+  if (!name || !isTransitioningProject || !ownsWorkspace(epoch)) {
+    throw new Error("The workspace changed before project activation.");
+  }
+
+  const checkpoint = await idbGetNamedSnapshot(name);
+  if (!checkpoint || checkpoint.version !== 1 || !checkpoint.zip?.byteLength) {
+    throw new Error(`Saved workspace checkpoint "${name}" is missing or invalid.`);
+  }
+  if (!ownsWorkspace(epoch)) throw new Error("The workspace changed during project activation.");
+
+  const checkpointBytes = new Uint8Array(checkpoint.zip);
+  if (projectHasDependencyArchive || !restoredOverlayZip || !areByteArraysEqual(restoredOverlayZip, checkpointBytes)) {
+    await applyCheckpoint(checkpoint, context.phpVersion);
+  } else {
+    await initializeMissingBaseline().catch(() => {});
+  }
+
+  const health = await verifyRuntimeIntegrity(context.phpVersion);
+  if (!ownsWorkspace(epoch) || !workspaceRestored || !restoredOverlayZip ||
+      !areByteArraysEqual(restoredOverlayZip, checkpointBytes) || !health.ok) {
+    throw new Error("The saved workspace could not be verified for this project.");
+  }
+
+  restoredOverlayZip = null;
+  isTransitioningProject = false;
+  persistSuspended = false;
 }
 
 async function getOwnerProjectId(): Promise<{ projectId: string; sessionId: string }> {
@@ -3719,72 +4064,137 @@ async function getOwnerProjectId(): Promise<{ projectId: string; sessionId: stri
   };
 }
 
-async function saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void> {
-  await init();
+function assertManualCheckpoint(name: string, owner?: string, snapshot?: NamedSnapshot): void {
+  if (hasReservedSnapshotPrefix(name) ||
+      owner || snapshot?.projectId || name === currentProjectSnapshotName) {
+    throw new Error("This checkpoint belongs to a project. Use the project controls to manage it.");
+  }
+}
+
+async function saveSnapshot(name: string, options?: { includeVendor?: boolean; manual?: boolean }): Promise<void> {
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
-  currentProjectSnapshotName = n;
+  const writer = activeCheckpointWriter();
+  const epoch = persistenceEpoch;
+  await init();
+  await checkpointSqlite();
+  assertCurrentCheckpoint(writer, epoch);
 
-  // Coordinate SQLite: Checkpoint WAL so database.sqlite is fully written and consistent
+  const projectSave = writer?.snapshotName === n && !options?.manual;
+  const includeVendor = options?.includeVendor ?? !projectSave;
+  if (includeVendor) profilePhpEvent("archive-start", "named-with-vendor", {});
+  const source = snapshotSource(includeVendor);
   try {
-    const dbPath = "/workspace/database/database.sqlite";
-    if (safeIsFile(dbPath)) {
-      await sqliteQuery("PRAGMA wal_checkpoint(TRUNCATE);");
+    if (projectSave) {
+      const revision = vendorRevision;
+      const vendor = includeVendor && !projectHasDependencyArchive ? undefined : snapshotVendor(writer, source.updatedAt);
+      await idbPutSnapshot(source, writer, epoch, vendor);
+      recordVendorCheckpoint(vendor, revision);
+    } else {
+      await checkpointWrite((store, fail) => {
+        requireCheckpointWriter(store, writer, fail, () => {
+          readCheckpointKeys(store, [ownerKey(n), namedSnapshotKey(n)], fail, (owner, existing) => {
+            assertCurrentCheckpoint(writer, epoch);
+            assertManualCheckpoint(n, owner, existing);
+            store.put({ ...source, name: n }, namedSnapshotKey(n));
+          });
+        });
+      });
     }
-  } catch {
-    // ignore
-  }
-
-  const shouldIncludeVendor = options?.includeVendor !== undefined
-    ? options.includeVendor
-    : (n.startsWith("proj-snap-") ? false : undefined);
-  const zip = exportOverlayZipBytes({ includeVendor: shouldIncludeVendor });
-  const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
-  emitWorkerLog("info", `saveSnapshot: "${n}" byteLength=${buf.byteLength} (includeVendor=${shouldIncludeVendor})`);
-
-  try {
-    await idbPutNamedSnapshot({ version: 1, zip: buf, updatedAt: new Date().toISOString(), name: n });
-  } catch (err: any) {
-    if (err?.name === "QuotaExceededError" || String(err).includes("quota")) {
-      emitWorkerLog("error", `saveSnapshot QuotaExceededError for "${n}" (${buf.byteLength} bytes)`);
+    if (includeVendor) profilePhpEvent("archive-end", "named-with-vendor", { bytes: source.zip.byteLength });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "QuotaExceededError") {
       throw new Error("Not enough browser storage is available.");
     }
-    throw err;
+    throw error;
   }
 }
 
 async function loadSnapshot(name: string): Promise<void> {
-  await init();
+  requireIdlePhp();
+  if (snapshotRestoreInProgress || projectSelectionInProgress) throw new Error("Wait for the current workspace operation to finish.");
+  snapshotRestoreInProgress = true;
+  try {
+    await Promise.allSettled(previewRequestsInFlight);
+    await restoreManualCheckpoint(name);
+  } finally {
+    snapshotRestoreInProgress = false;
+  }
+}
+
+async function restoreManualCheckpoint(name: string): Promise<void> {
+  if (initPromise) await initPromise;
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
-
-  // Invalidate any background persist that might still be queued
-  persistenceEpoch++;
-  persistSuspended = true;
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-  if (persistInFlight) {
+  const writer = activeCheckpointWriter();
+  const epoch = persistenceEpoch;
+  const previousPhp = activePhpTargetVersion;
+  const snap = await idbGetNamedSnapshot(n);
+  if (!snap || snap.version !== 1 || !snap.zip?.byteLength) throw new Error(`Snapshot not found: ${n}`);
+  if (writer?.snapshotName !== n) {
+    const db = await openSnapshotDb();
     try {
-      await persistInFlight;
-    } catch {}
+      await new Promise<void>((resolve, reject) => {
+        const request = db.transaction(SNAPSHOT_STORE).objectStore(SNAPSHOT_STORE).get(ownerKey(n));
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          try { assertManualCheckpoint(n, request.result, snap); resolve(); }
+          catch (error) { reject(error); }
+        };
+      });
+    } finally { db.close(); }
   }
+  let includesVendor = false;
+  unzipSync(new Uint8Array(snap.zip), { filter: ({ name }) => {
+    if (name.replace(/^\/+/, "") === "vendor/autoload.php") includesVendor = true;
+    return false;
+  } });
+  assertCurrentCheckpoint(writer, epoch);
+  const saved = await persistOverlayNow();
+  if (saved.status === "failed" || (writer && saved.status !== "persisted")) {
+    throw new Error(saved.status === "failed" ? saved.error : "Could not checkpoint the current workspace before restoring.");
+  }
+  const previous = await readRecoveryCheckpoint();
+  assertCurrentCheckpoint(writer, epoch);
+  await beginProjectTransition();
+  const restoreEpoch = persistenceEpoch;
+  try {
+    await applyCheckpoint(snap);
+    assertCurrentCheckpoint(writer, restoreEpoch);
+    if (includesVendor) markVendorDirty();
+    isTransitioningProject = false;
+    persistSuspended = false;
+    const restored = await persistOverlayNow();
+    if (restored.status !== "persisted") throw new Error(
+      restored.status === "failed" ? restored.error : "Could not persist the restored workspace."
+    );
+    restoredOverlayZip = null;
+  } catch (error) {
+    assertCurrentCheckpoint(writer, restoreEpoch);
+    await beginProjectTransition();
+    if (previous) {
+      await applyCheckpoint(previous, previousPhp, true);
+      restoredOverlayZip = null;
+      vendorDirty = false;
+      isTransitioningProject = false;
+      persistSuspended = false;
+    }
+    throw error;
+  }
+}
 
-  currentProjectSnapshotName = n;
+async function applyCheckpoint(
+  snap: PersistedSnapshot, preferredPhp?: "8.3" | "8.4", rebuildRuntime = false,
+): Promise<void> {
   baselineInMemory = null;
   baselineUpdatedAt = null;
-  vendorDirty = false;
-  const snap = await idbGetNamedSnapshot(n);
-  if (!snap) throw new Error(`Snapshot not found: ${n}`);
-
   // Inspect snapshot composer.json & composer.lock for PHP and Laravel version requirement
   let snapLaravelVersion: "12.x" | "13.x" | undefined;
-  let snapPhpVersion: "8.3" | "8.4" | undefined;
+  let snapPhpVersion = preferredPhp;
   try {
     const rawBytes = snap.zip instanceof ArrayBuffer ? new Uint8Array(snap.zip) : (snap.zip as Uint8Array);
     if (rawBytes && rawBytes.byteLength > 0) {
-      const unzipped = unzipSync(rawBytes);
+      const unzipped = unzipSync(rawBytes, { filter: ({ name }) => /^\/*composer\.(json|lock)$/.test(name) });
       const composerEntry = Object.entries(unzipped).find(([p]) => p.replace(/^\/+/, "") === "composer.json");
       if (composerEntry) {
         const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
@@ -3792,12 +4202,9 @@ async function loadSnapshot(name: string): Promise<void> {
         const phpReq = parsed?.require?.php;
         if (phpReq) {
           const target = resolveTargetPhpVersion(phpReq);
-          if (target.supported && target.recommendedVersion) {
+          const preferredPatch = preferredPhp === "8.4" ? "8.4.17" : "8.3.30";
+          if (target.supported && target.recommendedVersion && (!preferredPhp || !satisfiesPhpVersion(preferredPatch, phpReq))) {
             snapPhpVersion = target.recommendedVersion;
-            if (activePhpTargetVersion !== target.recommendedVersion) {
-              activePhpTargetVersion = target.recommendedVersion;
-              await setSettingsPhpVersion(target.recommendedVersion);
-            }
           }
         }
         const laravelReq = parsed?.require?.["laravel/framework"];
@@ -3824,73 +4231,145 @@ async function loadSnapshot(name: string): Promise<void> {
     }
   } catch {}
 
-  // Load snapshot into the active overlay slot, then reboot so it gets applied after base install.
-  await idbPutSnapshot({ version: 1, zip: snap.zip, updatedAt: new Date().toISOString() });
+  if (snapPhpVersion) await setSettingsPhpVersion(snapPhpVersion);
   await rebootWorkspace({
     clearOverlay: false,
     clearSettings: false,
     targetLaravelVersion: snapLaravelVersion,
-    targetPhpVersion: snapPhpVersion || activePhpTargetVersion
+    targetPhpVersion: snapPhpVersion || activePhpTargetVersion,
+    checkpoint: snap,
+    keepTransitionSuspended: true,
+    rebuildRuntime,
   });
   sanitizeVendorDirectoryState();
-  try {
-    await setBaseline({ includeVendor: false });
-  } catch {}
-  isTransitioningProject = false;
-  persistSuspended = false;
+  if (!workspaceRestored || !restoredOverlayZip || !areByteArraysEqual(restoredOverlayZip, new Uint8Array(snap.zip))) {
+    throw new Error("The workspace checkpoint could not be restored.");
+  }
+  await initializeMissingBaseline().catch(() => {});
 }
 
 async function deleteSnapshot(name: string): Promise<void> {
-  await init();
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
-  await idbDeleteNamedSnapshot(n);
-}
-
-async function renameSnapshot(oldName: string, newName: string): Promise<void> {
-  await init();
-  const oldSanitized = sanitizeSnapshotName(oldName);
-  const newSanitized = sanitizeSnapshotName(newName);
-  if (!oldSanitized) throw new Error("Current snapshot name is required");
-  if (!newSanitized) throw new Error("New snapshot name is required");
-  if (oldSanitized === newSanitized) return;
-
-  const snap = await idbGetNamedSnapshot(oldSanitized);
-  if (!snap) throw new Error(`Snapshot not found: ${oldSanitized}`);
-
-  const existing = await idbGetNamedSnapshot(newSanitized);
-  if (existing) throw new Error(`A snapshot named "${newSanitized}" already exists`);
-
-  await idbDeleteNamedSnapshot(oldSanitized);
-  await idbPutNamedSnapshot({
-    version: 1,
-    zip: snap.zip,
-    updatedAt: snap.updatedAt || new Date().toISOString(),
-    name: newSanitized
+  await checkpointWrite((store, fail) => {
+    readCheckpointKeys(store, [ownerKey(n), namedSnapshotKey(n)], fail, (owner, snapshot) => {
+      assertManualCheckpoint(n, owner, snapshot);
+      store.delete(namedSnapshotKey(n));
+      store.delete(`baseline:${n}`);
+    });
   });
 }
 
-async function duplicateSnapshot(sourceName: string, targetName: string): Promise<void> {
-  await init();
-  const srcSanitized = sanitizeSnapshotName(sourceName);
-  const tgtSanitized = sanitizeSnapshotName(targetName);
-  if (!srcSanitized) throw new Error("Source snapshot name is required");
-  if (!tgtSanitized) throw new Error("Target snapshot name is required");
-
-  const snap = await idbGetNamedSnapshot(srcSanitized);
-  if (!snap) throw new Error(`Snapshot not found: ${srcSanitized}`);
-
-  const copyZip = snap.zip.slice(0);
-  await idbPutNamedSnapshot({
-    version: 1,
-    zip: copyZip,
-    updatedAt: new Date().toISOString(),
-    name: tgtSanitized
+async function copyManualSnapshot(sourceName: string, targetName: string, move: boolean): Promise<void> {
+  const source = sanitizeSnapshotName(sourceName);
+  const target = sanitizeSnapshotName(targetName);
+  if (!source || !target) throw new Error("Source and destination snapshot names are required.");
+  if (source === target && move) return;
+  await checkpointWrite((store, fail) => {
+    readCheckpointKeys(store, [ownerKey(source), namedSnapshotKey(source), ownerKey(target), namedSnapshotKey(target), `baseline:${source}`],
+      fail, (sourceOwner, snapshot, targetOwner, existing, baseline) => {
+        assertManualCheckpoint(source, sourceOwner, snapshot);
+        assertManualCheckpoint(target, targetOwner, existing);
+        if (!snapshot) throw new Error(`Snapshot not found: ${source}`);
+        if (existing) throw new Error(`A snapshot named "${target}" already exists.`);
+        store.put({ ...snapshot, name: target }, namedSnapshotKey(target));
+        if (baseline) store.put(baseline, `baseline:${target}`);
+        if (move) {
+          store.delete(namedSnapshotKey(source));
+          store.delete(`baseline:${source}`);
+        }
+      });
   });
+}
+
+async function renameSnapshot(source: string, target: string): Promise<void> {
+  await copyManualSnapshot(source, target, true);
+}
+
+function duplicateSnapshot(source: string, target: string): Promise<void> {
+  return copyManualSnapshot(source, target, false);
+}
+
+type ProjectCheckpointAdd = Extract<ProjectCheckpointChange, { kind: "add" }>;
+
+async function duplicateProjectCheckpoint(
+  source: { projectId: string; snapshotName: string; sessionId?: string }, change: ProjectCheckpointAdd,
+): Promise<void> {
+  const { id, snapshotName: target } = change.record;
+  const name = sanitizeSnapshotName(source.snapshotName);
+  if (!id || id === source.projectId || !name || target !== `proj-snap-${id}`) {
+    throw new Error("Invalid project duplication destination.");
+  }
+  if (source.sessionId) {
+    const saved = await persistOverlayNow(source);
+    if (saved.status !== "persisted") throw new Error(saved.status === "failed" ? saved.error : "Could not save the source project.");
+  }
+  const sourceVendor = `proj-vendor-${source.projectId}`;
+  const targetVendor = `proj-vendor-${id}`;
+  await checkpointWrite((store, fail) => {
+    if (source.sessionId) requireCheckpointWriter(store, { ...source, snapshotName: name, sessionId: source.sessionId }, fail, copy);
+    else copy();
+    function copy() {
+      readCheckpointKeys(store, [
+        namedSnapshotKey(name), ownerKey(name), writerKey(source.projectId), namedSnapshotKey(sourceVendor),
+        writerKey(id), ownerKey(target!), namedSnapshotKey(target!), namedSnapshotKey(targetVendor), `baseline:${name}`,
+      ], fail, (snapshot, owner, writer, dependencies, targetWriter, targetOwner, existing, existingVendor, baseline) => {
+        if (!snapshot?.zip?.byteLength || writer?.retired || (owner && owner !== source.projectId) ||
+            (snapshot.projectId && snapshot.projectId !== source.projectId) ||
+            (dependencies?.projectId && dependencies.projectId !== source.projectId)) {
+          throw new Error("The source project has no usable checkpoint of its own.");
+        }
+        if (targetWriter || targetOwner || existing || existingVendor) throw new Error("The destination checkpoint already exists.");
+        const updatedAt = new Date().toISOString();
+        store.put({ ...snapshot, projectId: id, name: target, updatedAt }, namedSnapshotKey(target!));
+        if (dependencies) {
+          store.put({ ...dependencies, projectId: id, name: targetVendor, updatedAt }, namedSnapshotKey(targetVendor));
+        }
+        if (baseline) store.put(baseline, `baseline:${target}`);
+        store.put(id, ownerKey(target!));
+        store.put(change, changeKey(change));
+      });
+    }
+  });
+}
+
+async function deleteProjectCheckpoints(projectId: string, names: string[]): Promise<void> {
+  if (!projectId) throw new Error("Project ID is required.");
+  const sourceNames = [...new Set(names.map(sanitizeSnapshotName).filter(Boolean))];
+  const vendor = `proj-vendor-${projectId}`;
+  const change: ProjectCheckpointChange = { kind: "delete", id: crypto.randomUUID(), projectId };
+  await checkpointWrite((store, fail) => {
+    readCheckpointKeys(store, [
+      SNAPSHOT_KEY, OVERLAY_WRITER_KEY, writerKey(projectId), namedSnapshotKey(vendor),
+      ...sourceNames.flatMap(name => [ownerKey(name), namedSnapshotKey(name)]),
+    ], fail, (overlay, overlayWriter, writer, dependencies, ...claims) => {
+      if (writer?.snapshotName && !sourceNames.includes(writer.snapshotName)) {
+        throw new Error("The project checkpoint changed. Reopen the project before deleting it.");
+      }
+      if (dependencies?.projectId && dependencies.projectId !== projectId) throw new Error("The dependencies belong to another project.");
+      sourceNames.forEach((name, index) => {
+        const owner = claims[index * 2];
+        const snapshot = claims[index * 2 + 1];
+        if ((owner && owner !== projectId) || (snapshot?.projectId && snapshot.projectId !== projectId)) {
+          throw new Error("A checkpoint belongs to another project.");
+        }
+        store.delete(namedSnapshotKey(name));
+        store.delete(`baseline:${name}`);
+        store.put(projectId, ownerKey(name));
+      });
+      store.delete(namedSnapshotKey(vendor));
+      store.delete(projectCookiesKey(projectId));
+      store.delete(projectLoggedOutKey(projectId));
+      if (overlay?.projectId === projectId || (!overlay?.projectId && overlayWriter?.projectId === projectId)) store.delete(SNAPSHOT_KEY);
+      if (overlayWriter?.projectId === projectId) store.delete(OVERLAY_WRITER_KEY);
+      store.put({ retired: true }, writerKey(projectId));
+      store.put(change, changeKey(change));
+    });
+  });
+  notifyCheckpointWriterChange(projectId);
 }
 
 async function exportSnapshot(name: string): Promise<ArrayBuffer> {
-  await init();
   const n = sanitizeSnapshotName(name);
   if (!n) throw new Error("Snapshot name is required");
   const snap = await idbGetNamedSnapshot(n);
@@ -3900,7 +4379,7 @@ async function exportSnapshot(name: string): Promise<ArrayBuffer> {
 
 let isRestoringDependencies = false;
 
-async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean; error?: string }> {
+async function restoreDependencies(snapshotName?: string, pristineRuntime = false): Promise<{ ok: boolean; error?: string }> {
   if (isRestoringDependencies) {
     return { ok: false, error: "Dependency restoration is already in progress." };
   }
@@ -3940,7 +4419,9 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
     if (snapshotName) {
       const sName = sanitizeSnapshotName(snapshotName);
       if (sName) {
-        currentProjectSnapshotName = sName;
+        if (currentOwnerProjectId && sName !== currentProjectSnapshotName) {
+          throw new Error("A different checkpoint cannot supply dependencies for this project.");
+        }
         const snap = await idbGetNamedSnapshot(sName);
         if (snap?.zip) candidates.push({ name: sName, zip: snap.zip });
       }
@@ -4118,7 +4599,12 @@ async function restoreDependencies(snapshotName?: string): Promise<{ ok: boolean
           if (!persistSuspended && workspaceRestored) {
             await persistOverlayNow();
           }
-          await rotatePhpRuntime("dependencies-restored");
+          if (pristineRuntime && candidate.name === `proj-vendor-${currentOwnerProjectId}`) {
+            // The new runtime has only run platform checks. It has no old vendor code to invalidate.
+            profilePhpEvent("rotation-skipped", "cold-vendor-restore", { version: cachedRuntimePhpVersion });
+          } else {
+            await rotatePhpRuntime("dependencies-restored");
+          }
           await ensureBootstrapped(ORIGIN, { emitReady: true, skipAutoRestore: true });
           emitWorkerLog("info", `Successfully restored dependencies from "${candidate.name}"`);
           return { ok: true };
@@ -4235,7 +4721,6 @@ async function reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpV
 }
 
 async function getSetupState(): Promise<any | null> {
-  await init();
   return await idbGetSetupState();
 }
 
@@ -4360,9 +4845,13 @@ async function setBaseline(options?: { includeVendor?: boolean }): Promise<void>
   const zip = exportWorkspaceZipBytes({ includeVendor });
   const buf = zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.byteLength) as ArrayBuffer;
   const updatedAt = new Date().toISOString();
-  await idbPutBaseline({ version: 1, zip: buf, updatedAt });
+  await writeBaseline({ version: 1, zip: buf, updatedAt });
   baselineInMemory = null;
   baselineUpdatedAt = updatedAt;
+}
+
+async function initializeMissingBaseline(): Promise<void> {
+  if (!await loadBaselineFromIdb()) await setBaseline({ includeVendor: false });
 }
 
 async function ensureBaseline(options: { includeVendor: boolean }): Promise<Record<string, Uint8Array>> {
@@ -4481,6 +4970,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
         if (!baselineSet.has(f)) {
           try {
             php.unlink(f);
+            if (isVendorCheckpointPath(f)) markVendorDirty();
           } catch {
             // ignore
           }
@@ -4492,6 +4982,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
         const dir = dst.slice(0, dst.lastIndexOf("/"));
         if (dir) php.mkdirTree(dir);
         php.writeFile(dst, baseline[rel]!);
+        if (isVendorCheckpointPath(dst)) markVendorDirty();
       }
 
       continue;
@@ -4510,6 +5001,7 @@ async function revertPaths(paths: string[], options?: { includeVendor?: boolean 
       if (dir) php.mkdirTree(dir);
       php.writeFile(abs, baseBytes);
     }
+    if (isVendorCheckpointPath(abs)) markVendorDirty();
   }
 
   schedulePersistOverlay();
@@ -4630,41 +5122,170 @@ async function clearWorkspaceContents({ keepMarker }: { keepMarker: boolean }): 
   }
 }
 
-async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean }): Promise<void> {
-  await init();
-  const mode = options?.mode === "replace" ? "replace" : "merge";
+let stagedPreparedWorkspace: ProjectResumeContext | null = null;
 
-  const unzipped = unzipSync(new Uint8Array(buffer));
+async function assertEmptyPreparedWorkspaceStorage(): Promise<void> {
+  if (await idbGetSnapshot() || (await idbListNamedSnapshots()).length || await idbGetSetupState()) {
+    throw new Error("Existing Playground data takes priority. Open the normal project launcher.");
+  }
+}
+
+async function stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void> {
+  const experiment = import.meta.env.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(self.location.hostname);
+  const [owner, repo] = expected.repository.split("/");
+  if (!experiment && !canActivatePreparedWorkspace({ owner, repo, commitSha: expected.commit }, new URL(ORIGIN))) {
+    throw new Error("The prepared workspace does not match the deployment configuration.");
+  }
+  if (php || initPromise || currentOwnerProjectId) throw new Error("Start the experiment in a fresh browser profile.");
+  await assertEmptyPreparedWorkspaceStorage();
+  if (php || initPromise || currentOwnerProjectId || stagedPreparedWorkspace) throw new Error("The worker is already in use.");
+  const start = performance.now();
+  const entries = unpackProjectArchive(new Uint8Array(buffer));
+  validatePreparedArchive(entries, expected);
+  profilePhpEvent("prepared-archive", "extract-and-validate", { durationMs: performance.now() - start });
+  stagedPreparedWorkspace = context;
+  await beginProjectTransition();
+  await setCurrentProject(context.projectId, context.snapshotName, context.sessionId, false, true);
+  await importZip(buffer, { mode: "replace", persistVendor: true, phpVersion: expected.php }, entries);
+  const platform = await getPhpPlatform();
+  const extensions = new Set(platform.extensions.map(name => name.toLowerCase()));
+  if (!platform.version.startsWith(expected.php + ".") || expected.extensions.some(name => !extensions.has(name.toLowerCase()))) {
+    throw new Error("The PHP runtime does not satisfy the prepared workspace descriptor.");
+  }
+}
+
+async function discardPreparedWorkspace(context: ProjectResumeContext): Promise<void> {
+  if (!stagedPreparedWorkspace) {
+    if (currentOwnerProjectId === context.projectId && currentSessionId === context.sessionId) {
+      throw new Error("The prepared workspace may already be saved. Reopen it before retrying.");
+    }
+    return;
+  }
+  if (context.sessionId !== stagedPreparedWorkspace.sessionId || context.projectId !== stagedPreparedWorkspace.projectId ||
+      (currentOwnerProjectId && (currentOwnerProjectId !== context.projectId || currentSessionId !== context.sessionId))) {
+    throw new Error("The worker has changed project ownership.");
+  }
+  requireIdlePhp();
+  const discarded = php;
+  php = null;
+  requestHandler = null;
+  initPromise = null;
+  status = null;
+  workspaceRestored = false;
+  dependenciesInstalledOnce = false;
+  cookieStore = new HttpCookieStore();
+  primedSessionCookies.clear();
+  try {
+    discarded?.exit();
+  } catch (error) {
+    emitWorkerLog("warn", "Could not dispose the rejected prepared runtime", { error: String(error) });
+  }
+  await setCurrentProject("", undefined, undefined, false, true);
+  stagedPreparedWorkspace = null;
+  isTransitioningProject = false;
+  persistSuspended = false;
+}
+
+async function commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd): Promise<void> {
+  if (!stagedPreparedWorkspace || !isTransitioningProject ||
+      stagedPreparedWorkspace.projectId !== context.projectId || currentOwnerProjectId !== context.projectId ||
+      currentSessionId !== context.sessionId || stagedPreparedWorkspace.sessionId !== context.sessionId ||
+      currentProjectSnapshotName !== context.snapshotName || change.record.id !== context.projectId ||
+      change.record.snapshotName !== context.snapshotName) {
+    throw new Error("The prepared workspace lost its project ownership.");
+  }
+  const updatedAt = new Date().toISOString();
+  profilePhpEvent("archive-start", "prepared-checkpoint", {});
+  const vendor = exportVendorZipBytes();
+  if (!vendor.count) throw new Error("No prepared dependencies to save.");
+  const source = exportOverlayZipBytes({ includeVendor: false });
+  const writer: CheckpointWriter = context;
+  const epoch = persistenceEpoch;
+  const installed = { version: 1, updatedAt, projectId: writer.projectId };
+  const snapshot = { ...installed, zip: new Uint8Array(source).buffer };
+  const vendorName = `proj-vendor-${writer.projectId}`;
+  await checkpointWrite((store, fail) => {
+    const named = store.getKey(IDBKeyRange.bound(NAMED_PREFIX, NAMED_PREFIX + "\uffff"));
+    named.onsuccess = () => {
+      try {
+        readCheckpointKeys(store, [SNAPSHOT_KEY, SETUP_STATE_KEY, OVERLAY_WRITER_KEY, writerKey(writer.projectId), ownerKey(writer.snapshotName)],
+          fail, (overlay, setup, overlayWriter, previous, owner) => {
+            assertCurrentCheckpoint(writer, epoch);
+            if (named.result || overlay || setup || overlayWriter || previous || owner) {
+              throw new Error("Existing Playground data takes priority. Open the normal project launcher.");
+            }
+            store.put(snapshot, SNAPSHOT_KEY);
+            store.put({ ...snapshot, name: writer.snapshotName }, namedSnapshotKey(writer.snapshotName));
+            store.put({ ...installed, zip: new Uint8Array(vendor.zip).buffer, name: vendorName }, namedSnapshotKey(vendorName));
+            store.put(writer, writerKey(writer.projectId));
+            store.put(writer, OVERLAY_WRITER_KEY);
+            store.put(writer.projectId, ownerKey(writer.snapshotName));
+            store.put(cookieStore.cookies, projectCookiesKey(writer.projectId));
+            store.put(change, changeKey(change));
+          });
+      } catch (error) { fail(error); }
+    };
+  });
+  notifyCheckpointWriterChange(context.projectId);
+  profilePhpEvent("archive-end", "prepared-checkpoint", { sourceBytes: source.byteLength, vendorBytes: vendor.zip.byteLength });
+  vendorDirty = false;
+  projectHasDependencyArchive = true;
+  await setPersistVendor(true, true).catch(error => emitWorkerLog("warn", String(error)));
+  stagedPreparedWorkspace = null;
+  persistSuspended = false;
+  isTransitioningProject = false;
+}
+
+async function importZip(
+  buffer: ArrayBuffer,
+  options?: { mode?: "merge" | "replace"; persistVendor?: boolean; phpVersion?: "8.3" | "8.4" },
+  preparedEntries?: Record<string, Uint8Array>,
+): Promise<ZipImportResult> {
+  const mode = options?.mode === "replace" ? "replace" : "merge";
+  const coldReplacement = mode === "replace" && !php && !initPromise;
+
+  const unzipped = preparedEntries ?? unpackProjectArchive(new Uint8Array(buffer));
   const keys = Object.keys(unzipped);
   const prefix = isProbablyTopDirArchive(keys);
 
-  let versionChanged = false;
   // Inspect composer.json for PHP runtime requirement
   const composerEntry = Object.entries(unzipped).find(([p]) => {
     const clean = String(p ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
     const rel = prefix && clean.startsWith(prefix + "/") ? clean.slice(prefix.length + 1) : clean;
     return rel === "composer.json";
   });
+  let phpRequirement: string | undefined;
   if (composerEntry) {
     try {
       const composerText = new TextDecoder("utf-8").decode(composerEntry[1]);
       const parsed = JSON.parse(composerText);
-      const phpReq = parsed?.require?.php;
-      if (phpReq) {
-        const satisfiesCurrent = activePhpTargetVersion === "8.4"
-          ? satisfiesPhpVersion("8.4.17", phpReq)
-          : satisfiesPhpVersion("8.3.30", phpReq);
-        if (!satisfiesCurrent) {
-          const target = resolveTargetPhpVersion(phpReq);
-          if (target.supported && target.recommendedVersion && target.recommendedVersion !== activePhpTargetVersion) {
-            emitWorkerLog("info", `Imported project requires PHP ${parsed?.require?.php}; switching runtime to ${target.recommendedVersion}…`);
-            activePhpTargetVersion = target.recommendedVersion;
-            await setSettingsPhpVersion(target.recommendedVersion);
-            versionChanged = true;
-          }
-        }
-      }
+      if (typeof parsed?.require?.php === "string") phpRequirement = parsed.require.php;
     } catch {}
+  }
+  if (preparedEntries && phpRequirement && !satisfiesPhpVersion(options?.phpVersion === "8.4" ? "8.4.17" : "8.3.30", phpRequirement)) {
+    throw new Error("The prepared PHP version does not satisfy composer.json.");
+  }
+  if (coldReplacement) {
+    const configured = options?.phpVersion;
+    const configuredPatch = configured === "8.4" ? "8.4.17" : "8.3.30";
+    const fallback = phpRequirement ? resolveTargetPhpVersion(phpRequirement).recommendedVersion : undefined;
+    const phpVersion = configured && (!phpRequirement || satisfiesPhpVersion(configuredPatch, phpRequirement)) ? configured : fallback;
+    await init({ phpVersion });
+  } else {
+    await init();
+  }
+
+  let versionChanged = false;
+  const activePatch = activePhpTargetVersion === "8.4" ? "8.4.17" : "8.3.30";
+  if (phpRequirement && !satisfiesPhpVersion(activePatch, phpRequirement)) {
+    const target = resolveTargetPhpVersion(phpRequirement);
+    if (target.supported && target.recommendedVersion && target.recommendedVersion !== activePhpTargetVersion) {
+      emitWorkerLog("info", `Imported project requires PHP ${phpRequirement}; switching runtime to ${target.recommendedVersion}…`);
+      activePhpTargetVersion = target.recommendedVersion;
+      await setSettingsPhpVersion(target.recommendedVersion);
+      versionChanged = true;
+    }
   }
 
   const hasVendorInZip = keys.some((raw) => {
@@ -4678,16 +5299,15 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     : hasVendorInZip;
 
   dependenciesInstalledOnce = hasVendorInZip;
-  if (hasVendorInZip) {
-    vendorDirty = true;
-  }
+  if (hasVendorInZip || (mode === "replace" && projectHasDependencyArchive)) markVendorDirty();
   // Update settings first so persistence behavior matches the imported workspace.
-  await setPersistVendor(shouldPersistVendor, dependenciesInstalledOnce);
+  if (!preparedEntries) await setPersistVendor(shouldPersistVendor, dependenciesInstalledOnce);
   if (mode === "replace") {
-    await idbDeleteSnapshot();
+    if (!preparedEntries) await idbDeleteSnapshot();
     await clearWorkspaceContents({ keepMarker: true });
   }
 
+  let filesWritten = 0;
   for (const [rawPath, data] of Object.entries(unzipped)) {
     const p = String(rawPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
     if (!p || p.endsWith("/")) continue;
@@ -4710,7 +5330,12 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
     const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
     if (dir) php.mkdirTree(dir);
     php.writeFile(fullPath, data);
+    filesWritten++;
   }
+  const summary = {
+    totalZipEntries: keys.length, filesWritten, filesSkipped: keys.length - filesWritten,
+    prefixStripped: prefix || null, projectId: currentOwnerProjectId, sessionId: currentSessionId,
+  };
   sanitizeVendorDirectoryState();
 
   // Ensure env/db are in a usable state and status reflects the imported workspace.
@@ -4722,20 +5347,19 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
   }
   await ensureBootstrapped(ORIGIN);
   workspaceRestored = true;
+  if (preparedEntries) return summary;
   persistSuspended = false;
   isTransitioningProject = false;
 
-  // Persist imported project overlay snapshot explicitly into IDB so that runtime re-initialization
-  // or worker restarts guarantee 100% file restoration and data integrity.
+  // Save source and any installed dependencies together before restarting PHP.
   try {
-    const overlayZip = exportOverlayZipBytes({ includeVendor: shouldPersistVendor });
-    if (overlayZip && overlayZip.byteLength > 0) {
-      const overlayBuf = overlayZip.buffer.slice(overlayZip.byteOffset, overlayZip.byteOffset + overlayZip.byteLength) as ArrayBuffer;
-      await idbPutSnapshot({ version: 1, zip: overlayBuf, updatedAt: new Date().toISOString() });
-      if (currentProjectSnapshotName) {
-        await idbPutNamedSnapshot({ version: 1, zip: overlayBuf, updatedAt: new Date().toISOString(), name: currentProjectSnapshotName });
-      }
-    }
+    const writer = activeCheckpointWriter();
+    const epoch = persistenceEpoch;
+    const source = snapshotSource(shouldPersistVendor);
+    const revision = vendorRevision;
+    const vendor = shouldPersistVendor && !projectHasDependencyArchive ? undefined : snapshotVendor(writer, source.updatedAt);
+    await idbPutSnapshot(source, writer, epoch, vendor);
+    recordVendorCheckpoint(vendor, revision);
   } catch (err) {
     emitWorkerLog("warn", "Failed to persist explicit overlay snapshot in importZip", { error: String(err) });
   }
@@ -4743,14 +5367,17 @@ async function importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "repl
   if (versionChanged) {
     emitWorkerLog("info", `Restarting PHP-WASM worker runtime for PHP ${activePhpTargetVersion} after import…`);
     await restartPhpWorker();
-  } else {
+  } else if (!coldReplacement) {
     await rotatePhpRuntime(`importZip:${mode}`);
+  } else {
+    profilePhpEvent("rotation-skipped", "cold-import", { version: cachedRuntimePhpVersion });
   }
   try {
     await setBaseline({ includeVendor: shouldPersistVendor });
   } catch {
     // ignore
   }
+  return summary;
 }
 
 async function exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer> {
@@ -6092,6 +6719,8 @@ try {
     try {
       let stdout = "";
       let stderr = "";
+      const action = command === "run-script" ? `${command} ${cleanArgs[1] ?? ""}` : command;
+      profilePhpEvent("composer-start", "composer", { action });
       const exitCode = await withPHPIniValues(php, effectiveIni, async () => {
         const streamedResponse = await php.runStream({ code });
         const decoder = new TextDecoder();
@@ -6138,6 +6767,7 @@ try {
 
         return await streamedResponse.exitCode;
       });
+      profilePhpEvent("composer-end", "composer", { action, exitCode });
 
       if (exitCode === 0 && isModifyingCommand) {
         clearLaravelBootstrapCachePhp();
@@ -6176,7 +6806,7 @@ try {
 
         dependenciesInstalledOnce = true;
         await setPersistVendor(true, true);
-        vendorDirty = true;
+        markVendorDirty();
         await persistOverlayNow();
         if (currentOwnerProjectId) {
           try {
@@ -6334,6 +6964,7 @@ async function readText(path: string, context?: FsOperationContext): Promise<str
     throw new Error(`[ProjectIsolation] Read rejected: Operation "readText" on "${path}" belongs to project "${context.projectId}", but active workspace is owned by "${currentOwnerProjectId}".`);
   }
   await init();
+  verifyFsWriteAccess("readText", path, context);
   return php.readFileAsText(ensureWorkspacePath(path));
 }
 
@@ -6342,6 +6973,7 @@ async function readBinary(path: string, context?: FsOperationContext): Promise<U
     throw new Error(`[ProjectIsolation] Read rejected: Operation "readBinary" on "${path}" belongs to project "${context.projectId}", but active workspace is owned by "${currentOwnerProjectId}".`);
   }
   await init();
+  verifyFsWriteAccess("readBinary", path, context);
   const abs = ensureWorkspacePath(path);
   if (!php.isFile(abs)) return null;
   return php.readFileAsBuffer(abs) as Uint8Array;
@@ -6350,8 +6982,9 @@ async function readBinary(path: string, context?: FsOperationContext): Promise<U
 async function writeText(path: string, text: string, context?: FsOperationContext): Promise<void> {
   verifyFsWriteAccess("writeText", path, context);
   await init();
+  verifyFsWriteAccess("writeText", path, context);
   const abs = ensureWorkspacePath(path);
-  if (abs.includes("/vendor/")) vendorDirty = true;
+  if (isVendorCheckpointPath(abs)) markVendorDirty();
   const dir = abs.slice(0, abs.lastIndexOf("/"));
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, textEncoder.encode(text));
@@ -6372,8 +7005,9 @@ async function writeText(path: string, text: string, context?: FsOperationContex
 async function writeBinary(path: string, bytes: Uint8Array, context?: FsOperationContext): Promise<void> {
   verifyFsWriteAccess("writeBinary", path, context);
   await init();
+  verifyFsWriteAccess("writeBinary", path, context);
   const abs = ensureWorkspacePath(path);
-  if (abs.includes("/vendor/")) vendorDirty = true;
+  if (isVendorCheckpointPath(abs)) markVendorDirty();
   const dir = abs.slice(0, abs.lastIndexOf("/"));
   if (dir) php.mkdirTree(dir);
   php.writeFile(abs, bytes);
@@ -6464,7 +7098,7 @@ async function setSessionCookie(name: string, value: string): Promise<void> {
   if (!name) return;
   cookieStore.cookies[name] = value;
   primedSessionCookies.add(name);
-  if (currentOwnerProjectId) {
+  if (currentOwnerProjectId && !stagedPreparedWorkspace) {
     await idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies);
     // Setting an active session cookie clears the logged out flag
     await idbPutProjectLoggedOut(currentOwnerProjectId, false);
@@ -6495,138 +7129,142 @@ async function setProjectLoggedOut(loggedOut: boolean): Promise<void> {
   }
 }
 
-const api: ExposedApi = {
-  async request(req: any) {
-    await init();
-    const reqProjectId = req?.headers?.["x-playground-project-id"] || req?.headers?.["X-Playground-Project-Id"];
-    if (reqProjectId && currentOwnerProjectId && reqProjectId !== currentOwnerProjectId) {
-      emitWorkerLog("warn", `Preview request rejected: request project is "${reqProjectId}", active workspace owner is "${currentOwnerProjectId}".`);
+async function handlePreviewRequest(req: any) {
+  const restart = phpRestartInFlight;
+  const previousOwner = currentOwnerProjectId;
+  const previousSession = currentSessionId;
+  if (restart) await restart.catch(error => { if (!requestHandler) throw error; });
+  await (initPromise ?? init());
+  const reqProjectId = req?.headers?.["x-playground-project-id"] || req?.headers?.["X-Playground-Project-Id"];
+  const switchedDuringRestart = restart && (previousOwner !== currentOwnerProjectId || previousSession !== currentSessionId);
+  if (switchedDuringRestart || (reqProjectId && currentOwnerProjectId && reqProjectId !== currentOwnerProjectId)) {
+    emitWorkerLog("warn", `Preview request rejected: request project is "${reqProjectId || previousOwner}", active workspace owner is "${currentOwnerProjectId}".`);
+    return {
+      httpStatusCode: 409,
+      headers: {
+        "content-type": ["text/plain; charset=utf-8"],
+        "cache-control": ["no-cache, no-store"],
+        "access-control-allow-origin": ["*"]
+      },
+      bytes: textEncoder.encode("Preview request belongs to inactive project"),
+      errors: "Preview project mismatch"
+    };
+  }
+  const url = typeof req?.url === "string" ? req.url : "";
+  let u: URL;
+  try {
+    u = new URL(url);
+    if (u.origin !== ORIGIN) throw new Error("Cross-origin requests are not allowed");
+  } catch {
+    throw new Error("Invalid request URL");
+  }
+
+  const pathname = decodeURIComponent(u.pathname);
+  const isGetOrHead = !req?.method || req.method === "GET" || req.method === "HEAD";
+  const isStaticAsset = /\.(?:js|mjs|cjs|css|map|json|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|wasm|mp4|webm|mp3|wav|txt|xml)$/i.test(pathname);
+  if (isStaticAsset && isGetOrHead) {
+    const safeFsPath = normalizePosixPath(`/workspace/public${pathname}`);
+    if (!safeFsPath.startsWith("/workspace/public/") && safeFsPath !== "/workspace/public") {
       return {
-        httpStatusCode: 409,
-        headers: {
-          "content-type": ["text/plain; charset=utf-8"],
-          "cache-control": ["no-cache, no-store"],
-          "access-control-allow-origin": ["*"]
-        },
-        bytes: textEncoder.encode("Preview request belongs to inactive project"),
-        errors: "Preview project mismatch"
-      };
-    }
-    const url = typeof req?.url === "string" ? req.url : "";
-    let u: URL;
-    try {
-      u = new URL(url);
-      if (u.origin !== ORIGIN) throw new Error("Cross-origin requests are not allowed");
-    } catch {
-      throw new Error("Invalid request URL");
-    }
-
-    const pathname = decodeURIComponent(u.pathname);
-    const isGetOrHead = !req?.method || req.method === "GET" || req.method === "HEAD";
-    const isStaticAsset = /\.(?:js|mjs|cjs|css|map|json|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|wasm|mp4|webm|mp3|wav|txt|xml)$/i.test(pathname);
-    if (isStaticAsset && isGetOrHead) {
-      const safeFsPath = normalizePosixPath(`/workspace/public${pathname}`);
-      if (!safeFsPath.startsWith("/workspace/public/") && safeFsPath !== "/workspace/public") {
-        return {
-          httpStatusCode: 404,
-          headers: {
-            "content-type": ["text/plain; charset=utf-8"],
-            "cache-control": ["no-cache"],
-            "access-control-allow-origin": ["*"]
-          },
-          bytes: textEncoder.encode("Asset not found"),
-          errors: ""
-        };
-      }
-
-      if (safeIsFile(safeFsPath)) {
-        const bytes = php.readFileAsBuffer(safeFsPath) as Uint8Array;
-        const ext = pathname.split(".").pop()?.toLowerCase() || "";
-        const mime = STATIC_ASSET_MIME_TYPES[ext] || "application/octet-stream";
-        return {
-          httpStatusCode: 200,
-          headers: {
-            "content-type": [mime],
-            "content-length": [String(bytes.byteLength)],
-            "accept-ranges": ["bytes"],
-            "cache-control": ["public, max-age=3600"],
-            "access-control-allow-origin": ["*"]
-          },
-          bytes,
-          errors: ""
-        };
-      }
-      // If the file does not exist on disk, do not return 404 here!
-      // Dynamic routes (such as Livewire 4's /livewire-{hash}/livewire.js, /livewire.css, .map, etc.)
-      // must fall through to Laravel's HTTP front controller.
-    }
-
-    if (typeof req?.headers?.cookie === "string" && req.headers.cookie) {
-      for (const pair of req.headers.cookie.split(";")) {
-        const trimmed = pair.trim();
-        if (trimmed.includes("=")) {
-          const idx = trimmed.indexOf("=");
-          const name = trimmed.slice(0, idx).trim();
-          const val = trimmed.slice(idx + 1).trim();
-          if (name && !primedSessionCookies.has(name)) {
-            cookieStore.cookies[name] = val;
-          }
-        }
-      }
-      if (currentOwnerProjectId) {
-        idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
-      }
-    }
-
-    const reqMethod = (req?.method || "GET").toUpperCase();
-    if (reqMethod === "POST") {
-      const p = pathname.toLowerCase();
-      if (p === "/logout" || p.endsWith("/logout")) {
-        if (currentOwnerProjectId) {
-          idbPutProjectLoggedOut(currentOwnerProjectId, true).catch(() => {});
-        }
-      } else if (p === "/login" || p.endsWith("/login")) {
-        if (currentOwnerProjectId) {
-          idbPutProjectLoggedOut(currentOwnerProjectId, false).catch(() => {});
-        }
-      }
-    }
-
-    if (pathname.startsWith("/__tools__/")) {
-      await ensureAdminerTools().catch(() => {});
-    }
-
-    const depCheck = validateDependenciesInstalled();
-    if (!depCheck.complete && !pathname.startsWith("/__tools__/")) {
-      return {
-        httpStatusCode: 503,
+        httpStatusCode: 404,
         headers: {
           "content-type": ["text/plain; charset=utf-8"],
           "cache-control": ["no-cache"],
           "access-control-allow-origin": ["*"]
         },
-        bytes: textEncoder.encode("503 Service Unavailable: Dependencies missing or incomplete."),
-        errors: "Dependencies missing or incomplete."
+        bytes: textEncoder.encode("Asset not found"),
+        errors: ""
       };
     }
 
-    sanitizeComposerAutoloader();
-    let res = await requestHandler!.request(req);
-    const missingAutoloadFile = responseIndicatesMissingAutoloadFile(res);
-    if (missingAutoloadFile) {
-      emitWorkerLog("warn", `Detected missing required autoload file: ${missingAutoloadFile}; creating stub and patching autoloader`, {
-        missingFile: missingAutoloadFile
-      });
-      try {
-        const fullPath = missingAutoloadFile.startsWith("/workspace/")
-          ? missingAutoloadFile
-          : `/workspace/${missingAutoloadFile.replace(/^\/+/, "")}`;
-        const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
-        if (dir) php.mkdirTree(dir);
-        if (fullPath.includes("blade-icons") && fullPath.endsWith("helpers.php")) {
-          php.writeFile(
-            fullPath,
-            textEncoder.encode(`<?php
+    if (safeIsFile(safeFsPath)) {
+      const bytes = php.readFileAsBuffer(safeFsPath) as Uint8Array;
+      const ext = pathname.split(".").pop()?.toLowerCase() || "";
+      const mime = STATIC_ASSET_MIME_TYPES[ext] || "application/octet-stream";
+      return {
+        httpStatusCode: 200,
+        headers: {
+          "content-type": [mime],
+          "content-length": [String(bytes.byteLength)],
+          "accept-ranges": ["bytes"],
+          "cache-control": ["public, max-age=3600"],
+          "access-control-allow-origin": ["*"]
+        },
+        bytes,
+        errors: ""
+      };
+    }
+    // If the file does not exist on disk, do not return 404 here!
+    // Dynamic routes (such as Livewire 4's /livewire-{hash}/livewire.js, /livewire.css, .map, etc.)
+    // must fall through to Laravel's HTTP front controller.
+  }
+
+  if (typeof req?.headers?.cookie === "string" && req.headers.cookie) {
+    for (const pair of req.headers.cookie.split(";")) {
+      const trimmed = pair.trim();
+      if (trimmed.includes("=")) {
+        const idx = trimmed.indexOf("=");
+        const name = trimmed.slice(0, idx).trim();
+        const val = trimmed.slice(idx + 1).trim();
+        if (name && !primedSessionCookies.has(name)) {
+          cookieStore.cookies[name] = val;
+        }
+      }
+    }
+    if (currentOwnerProjectId) {
+      idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
+    }
+  }
+
+  const reqMethod = (req?.method || "GET").toUpperCase();
+  if (reqMethod === "POST") {
+    const p = pathname.toLowerCase();
+    if (p === "/logout" || p.endsWith("/logout")) {
+      if (currentOwnerProjectId) {
+        idbPutProjectLoggedOut(currentOwnerProjectId, true).catch(() => {});
+      }
+    } else if (p === "/login" || p.endsWith("/login")) {
+      if (currentOwnerProjectId) {
+        idbPutProjectLoggedOut(currentOwnerProjectId, false).catch(() => {});
+      }
+    }
+  }
+
+  if (pathname.startsWith("/__tools__/")) {
+    await ensureAdminerTools().catch(() => {});
+  }
+
+  const depCheck = validateDependenciesInstalled();
+  if (!depCheck.complete && !pathname.startsWith("/__tools__/")) {
+    return {
+      httpStatusCode: 503,
+      headers: {
+        "content-type": ["text/plain; charset=utf-8"],
+        "cache-control": ["no-cache"],
+        "access-control-allow-origin": ["*"]
+      },
+      bytes: textEncoder.encode("503 Service Unavailable: Dependencies missing or incomplete."),
+      errors: "Dependencies missing or incomplete."
+    };
+  }
+
+  sanitizeComposerAutoloader();
+  let res = await requestHandler!.request(req);
+  const missingAutoloadFile = responseIndicatesMissingAutoloadFile(res);
+  if (missingAutoloadFile) {
+    emitWorkerLog("warn", `Detected missing required autoload file: ${missingAutoloadFile}; creating stub and patching autoloader`, {
+      missingFile: missingAutoloadFile
+    });
+    try {
+      const fullPath = missingAutoloadFile.startsWith("/workspace/")
+        ? missingAutoloadFile
+        : `/workspace/${missingAutoloadFile.replace(/^\/+/, "")}`;
+      const dir = fullPath.slice(0, fullPath.lastIndexOf("/"));
+      if (dir) php.mkdirTree(dir);
+      if (fullPath.includes("blade-icons") && fullPath.endsWith("helpers.php")) {
+        php.writeFile(
+          fullPath,
+          textEncoder.encode(`<?php
 declare(strict_types=1);
 if (!function_exists('svg')) {
     function svg(string $name, $class = '', array $attributes = []) {
@@ -6640,89 +7278,117 @@ if (!function_exists('svg')) {
     }
 }
 `)
-          );
-        } else {
-          php.writeFile(fullPath, textEncoder.encode("<?php\n"));
-        }
-        sanitizeComposerAutoloader();
-        clearLaravelBootstrapCachePhp();
-        await rotatePhpRuntime("missing-autoload-file");
-        res = await requestHandler!.request(req);
-      } catch (err) {
-        emitWorkerLog("error", "Failed to heal missing autoload file", { error: String(err) });
+        );
+      } else {
+        php.writeFile(fullPath, textEncoder.encode("<?php\n"));
       }
-    }
-
-    if (!missingMethodHealAttempted && responseIndicatesUndefinedMethodPreventRequestForgery(res)) {
-      missingMethodHealAttempted = true;
-      emitWorkerLog("warn", "Detected stale Middleware class in runtime; clearing bootstrap cache and rotating runtime", {
-        hint: "Reloading PHP runtime to load fresh Middleware class definitions from vendor."
-      });
-      clearLaravelBootstrapCachePhp();
       sanitizeComposerAutoloader();
-      await rotatePhpRuntime("stale-middleware-method");
-      res = await requestHandler!.request(req);
-    }
-
-    if (!missingViewHealAttempted && responseIndicatesMissingViewBinding(res)) {
-      missingViewHealAttempted = true;
-      emitWorkerLog("warn", 'Detected missing "view" binding; clearing bootstrap cache and rotating runtime', {
-        hint: "This usually happens when an imported zip includes stale bootstrap/cache/*.php files."
-      });
-      try {
-        const envPath = "/workspace/.env";
-        const rawPrevEnv = php.isFile(envPath) ? php.readFileAsText(envPath) : "";
-        const prevEnv = rawPrevEnv || buildDefaultEnv(baseUrl ?? ORIGIN);
-        const env = upsertEnvText(prevEnv, getPlaygroundEnvOverrides(baseUrl ?? ORIGIN));
-        php.writeFile(envPath, textEncoder.encode(env));
-      } catch {
-        // ignore
-      }
       clearLaravelBootstrapCachePhp();
-      sanitizeComposerAutoloader();
-      ensurePlaygroundEarlyExceptionGuard();
-      await rotatePhpRuntime("missing-view-binding");
+      await rotatePhpRuntime("missing-autoload-file");
       res = await requestHandler!.request(req);
+    } catch (err) {
+      emitWorkerLog("error", "Failed to heal missing autoload file", { error: String(err) });
     }
+  }
 
-    if (res && res.httpStatusCode >= 500) {
-      let bodySnippet = "";
-      try {
-        if (res.bytes && res.bytes.byteLength > 0) {
-          bodySnippet = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes.slice(0, 1000));
-        }
-      } catch {
-        // ignore
-      }
-      emitWorkerLog("error", `Laravel preview response HTTP ${res.httpStatusCode}`, {
-        url,
-        errors: res.errors || undefined,
-        snippet: bodySnippet.slice(0, 300) || undefined
-      });
-    }
+  if (!missingMethodHealAttempted && responseIndicatesUndefinedMethodPreventRequestForgery(res)) {
+    missingMethodHealAttempted = true;
+    emitWorkerLog("warn", "Detected stale Middleware class in runtime; clearing bootstrap cache and rotating runtime", {
+      hint: "Reloading PHP runtime to load fresh Middleware class definitions from vendor."
+    });
+    clearLaravelBootstrapCachePhp();
+    sanitizeComposerAutoloader();
+    await rotatePhpRuntime("stale-middleware-method");
+    res = await requestHandler!.request(req);
+  }
 
-    // Laravel may write sessions/cache/etc during requests.
-    schedulePersistOverlay();
-    if (res?.headers?.["set-cookie"] && Array.isArray(res.headers["set-cookie"])) {
-      for (const sc of res.headers["set-cookie"]) {
-        if (typeof sc === "string" && sc.includes("=")) {
-          const cookieName = sc.slice(0, sc.indexOf("=")).trim();
-          if (cookieName) primedSessionCookies.delete(cookieName);
-        }
+  if (!missingViewHealAttempted && responseIndicatesMissingViewBinding(res)) {
+    missingViewHealAttempted = true;
+    emitWorkerLog("warn", 'Detected missing "view" binding; clearing bootstrap cache and rotating runtime', {
+      hint: "This usually happens when an imported zip includes stale bootstrap/cache/*.php files."
+    });
+    try {
+      const envPath = "/workspace/.env";
+      const rawPrevEnv = php.isFile(envPath) ? php.readFileAsText(envPath) : "";
+      const prevEnv = rawPrevEnv || buildDefaultEnv(baseUrl ?? ORIGIN);
+      const env = upsertEnvText(prevEnv, getPlaygroundEnvOverrides(baseUrl ?? ORIGIN));
+      php.writeFile(envPath, textEncoder.encode(env));
+    } catch {
+      // ignore
+    }
+    clearLaravelBootstrapCachePhp();
+    sanitizeComposerAutoloader();
+    ensurePlaygroundEarlyExceptionGuard();
+    await rotatePhpRuntime("missing-view-binding");
+    res = await requestHandler!.request(req);
+  }
+
+  if (res && res.httpStatusCode >= 500) {
+    let bodySnippet = "";
+    try {
+      if (res.bytes && res.bytes.byteLength > 0) {
+        bodySnippet = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes.slice(0, 1000));
+      }
+    } catch {
+      // ignore
+    }
+    emitWorkerLog("error", `Laravel preview response HTTP ${res.httpStatusCode}`, {
+      url,
+      errors: res.errors || undefined,
+      snippet: bodySnippet.slice(0, 300) || undefined
+    });
+  }
+
+  // Laravel may write sessions/cache/etc during requests.
+  schedulePersistOverlay();
+  if (res?.headers?.["set-cookie"] && Array.isArray(res.headers["set-cookie"])) {
+    for (const sc of res.headers["set-cookie"]) {
+      if (typeof sc === "string" && sc.includes("=")) {
+        const cookieName = sc.slice(0, sc.indexOf("=")).trim();
+        if (cookieName) primedSessionCookies.delete(cookieName);
       }
     }
-    if (currentOwnerProjectId && Object.keys(cookieStore.cookies).length > 0) {
-      idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
+  }
+  if (currentOwnerProjectId && Object.keys(cookieStore.cookies).length > 0) {
+    idbPutProjectCookies(currentOwnerProjectId, cookieStore.cookies).catch(() => {});
+  }
+  return res;
+}
+
+const api: ExposedApi = {
+  async request(req: any, expectedScope?: string) {
+    if ((expectedScope && expectedScope !== SCOPE) || isTransitioningProject || snapshotRestoreInProgress ||
+        ((changingPhpRuntime || (currentOwnerProjectId && persistSuspended)) && !phpRestartInFlight)) {
+      return {
+        httpStatusCode: 409,
+        headers: {
+          "content-type": ["text/plain; charset=utf-8"],
+          "cache-control": ["no-store"],
+        },
+        bytes: textEncoder.encode("Preview unavailable during workspace restoration"),
+        errors: "Workspace transition in progress",
+      };
     }
-    return res;
+    const request = handlePreviewRequest(req);
+    previewRequestsInFlight.add(request);
+    try {
+      return await request;
+    } finally {
+      previewRequestsInFlight.delete(request);
+    }
   },
   getStatus,
   getPhpPlatform,
   getPreviewUrl,
   getMemoryConfig,
   setMemoryLimit,
-  setPhpVersion,
-  restartPhpWorker,
+  setPhpVersion: version => changePhpRuntime(() => setPhpVersion(version)),
+  restartPhpWorker: () => changePhpRuntime(restartPhpWorker, false),
+  hasCheckpointOwnership: async () => {
+    const writer = activeCheckpointWriter();
+    return !writer || await isCheckpointWriterCurrent(writer);
+  },
+  isPhpBusy: async () => Boolean(activePhpCommands || changingPhpRuntime || phpRestartInFlight || projectSelectionInProgress),
   list,
   allFiles,
   listVendorFrontendFiles,
@@ -6736,32 +7402,38 @@ if (!function_exists('svg')) {
   deleteSnapshot,
   renameSnapshot,
   duplicateSnapshot,
+  duplicateProjectCheckpoint,
+  deleteProjectCheckpoints,
   exportSnapshot,
-  setCurrentProject,
+  setCurrentProject: (id, name, session, requireNew) => setCurrentProject(id, name, session, requireNew),
   getOwnerProjectId,
   beginProjectTransition,
+  endProjectTransition,
   readText,
   readBinary,
   writeText,
   writeBinary,
-  runPhp,
-  runArtisan,
-  runComposer,
+  runPhp: (...args) => runWorkspaceCommand(() => runPhp(...args)),
+  runArtisan: (...args) => runWorkspaceCommand(() => runArtisan(...args)),
+  runComposer: (...args) => runWorkspaceCommand(() => runComposer(...args)),
   resetComposerLock,
-  runTests,
+  runTests: (...args) => runWorkspaceCommand(() => runTests(...args)),
   sqliteListTables,
-  sqliteQuery,
-  importZip,
+  sqliteQuery: (...args) => runWorkspaceCommand(() => sqliteQuery(...args)),
+  importZip: (buffer, options) => changePhpRuntime(() => importZip(buffer, options)),
+  stagePreparedWorkspace,
+  discardPreparedWorkspace,
+  commitPreparedWorkspace,
   getChanges,
   setBaseline,
   revertPaths,
   getDiffTexts,
-  reset,
+  reset: options => changePhpRuntime(() => reset(options)),
   getSetupState,
   saveSetupState,
   clearSetupState,
   exportZip,
-  restoreDependencies,
+  restoreDependencies: name => runWorkspaceCommand(() => restoreDependencies(name)),
   saveProjectDependencies,
   persistOverlayNow,
   ensureAdminerTools,
@@ -6780,10 +7452,4 @@ if (!function_exists('svg')) {
 
 const [setReady] = exposeAPI(api);
 setReady();
-init().catch((e) => {
-  try {
-    self.postMessage({ type: "playground/init-error", error: String(e) });
-  } catch {
-    // ignore
-  }
-});
+self.postMessage({ type: "playground/scope", scope: SCOPE, baseUrl: BASE_URL });

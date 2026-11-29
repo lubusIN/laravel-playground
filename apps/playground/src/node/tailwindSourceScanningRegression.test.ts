@@ -156,50 +156,53 @@ HTML);
       expect(candidates).toContain("font-semibold");
     });
 
-    it("correctly identifies scannable files (.php, .blade.php, .html, .js, .ts, .vue) without regex escaping failure", () => {
+    it("scans automatic and explicit sources without recycling generated output", () => {
       const scannerModule = { exports: {} as any };
       const fn = new Function("require", "module", "exports", TAILWIND_OXIDE_JS_SCANNER);
-      fn(require, scannerModule, scannerModule.exports);
-      const { Scanner } = scannerModule.exports;
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "tailwind-sources-"));
+      const write = (file: string, text: string) => {
+        const target = path.join(root, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, text);
+      };
+      try {
+        // Simulate the subprocess cwd without changing the test runner's working directory.
+        const virtualPath = { ...path, resolve: (...parts: string[]) => path.resolve(root, ...parts) };
+        fn((id: string) => id === "node:path" ? virtualPath : require(id), scannerModule, scannerModule.exports);
+        const { Scanner } = scannerModule.exports;
+        write(".gitignore", "/public/build/\n/vendor/\n*.ignored.blade.php\n");
+        write("resources/views/.gitignore", "!/included.ignored.blade.php\n");
+        write("resources/views/authored.blade.php", "bg-red-500");
+        write("resources/views/authored.twig", "before:content-['hello'] font-['Inter']");
+        write("resources/views/preview.png", "bg-fuchsia-500");
+        write("resources/views/included.ignored.blade.php", "bg-green-500");
+        write("resources/views/skipped.ignored.blade.php", "bg-orange-500");
+        write("resources/views/negated.blade.php", "bg-purple-500");
+        write("resources/styles.css", "bg-yellow-500");
+        write("vendor/panel/views/component.blade.php", "bg-cyan-500");
+        write("public/build/app.js", "bg-pink-500");
+        write("public/custom/assets/app.js", "bg-teal-500");
+        write("public/custom/manifest.json", '{"resources/js/app.js":{"file":"assets/app.js","isEntry":true}}');
 
-      const scanner = new Scanner();
-
-      // PHP & Blade templates (e.g. Gymie's Filament classes)
-      expect(scanner._isScannable("MetricTrend.php")).toBe(true);
-      expect(scanner._isScannable("/project/app/Support/Filament/MetricTrend.php")).toBe(true);
-      expect(scanner._isScannable("Dashboard.php")).toBe(true);
-      expect(scanner._isScannable("login.blade.php")).toBe(true);
-      expect(scanner._isScannable("/project/resources/views/filament/admin/login.blade.php")).toBe(true);
-
-      // Web assets & scripts
-      expect(scanner._isScannable("app.js")).toBe(true);
-      expect(scanner._isScannable("component.ts")).toBe(true);
-      expect(scanner._isScannable("widget.vue")).toBe(true);
-      expect(scanner._isScannable("template.html")).toBe(true);
-      expect(scanner._isScannable("theme.css")).toBe(true);
-
-      // Non-scannable binaries and archives
-      expect(scanner._isScannable("logo.png")).toBe(false);
-      expect(scanner._isScannable("font.woff2")).toBe(false);
-      expect(scanner._isScannable("archive.zip")).toBe(false);
-      expect(scanner._isScannable("sqlite.db")).toBe(false);
-    });
-
-    it("evaluates _matchesGlob accurately for wildcards and brace expansions", () => {
-      const scannerModule = { exports: {} as any };
-      const fn = new Function("require", "module", "exports", TAILWIND_OXIDE_JS_SCANNER);
-      fn(require, scannerModule, scannerModule.exports);
-      const { Scanner } = scannerModule.exports;
-
-      const scanner = new Scanner();
-
-      expect(scanner._matchesGlob("/project/app/Filament/Pages/Dashboard.php", "**/*")).toBe(true);
-      expect(scanner._matchesGlob("/project/app/Filament/Pages/Dashboard.php", "*")).toBe(true);
-      expect(scanner._matchesGlob("/project/app/Filament/Pages/Dashboard.php", "**/*.php")).toBe(true);
-      expect(scanner._matchesGlob("/project/resources/views/filament/login.blade.php", "**/*.blade.php")).toBe(true);
-      expect(scanner._matchesGlob("/project/app/Filament/Pages/Dashboard.php", "**/*.blade.php")).toBe(false);
-      expect(scanner._matchesGlob("/project/app/Filament/Pages/Dashboard.php", "**/*.{php,blade.php}")).toBe(true);
-      expect(scanner._matchesGlob("/project/resources/js/app.js", "**/*.{php,blade.php}")).toBe(false);
+        const sources = [
+          { base: root, pattern: "**/*" },
+          { base: root, pattern: "vendor/panel/views" },
+          { base: root, pattern: "resources/views/negated.{blade.php,html}", negated: true },
+        ];
+        const scan = () => new Set(new Scanner({ sources }).scan());
+        const first = scan();
+        expect(first).toEqual(new Set(["bg-red-500", "bg-green-500", "bg-cyan-500", "before:content-['hello']", "font-['Inter']"]));
+        expect(scan()).toEqual(first);
+        fs.unlinkSync(path.join(root, "resources/views/authored.blade.php"));
+        expect(scan()).toEqual(new Set(["bg-green-500", "bg-cyan-500", "before:content-['hello']", "font-['Inter']"]));
+        expect(new Scanner({ sources: [] }).scan()).toEqual([]);
+        expect(new Scanner({ sources: [{ base: root, pattern: "resources/views/skipped.*.php" }] }).scan()).toEqual(["bg-orange-500"]);
+        expect(new Scanner({ sources: [{ base: root, pattern: "public/custom/assets/*.js" }] }).scan()).toEqual(["bg-teal-500"]);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 
@@ -221,6 +224,8 @@ HTML);
         "/workspace/routes/web.php",
         `<?php Route::get('/', fn() => view('welcome'));`
       );
+      mockPhpFs.set("/workspace/.gitignore", "/public/build\n");
+      mockPhpFs.set("/workspace/resources/views/.gitignore", "*.generated.blade.php\n");
 
       const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
       await service.syncToNode();
@@ -229,6 +234,8 @@ HTML);
       expect(mockVfs.has("/project/resources/views/filament/widgets/example.blade.php")).toBe(true);
       expect(mockVfs.has("/project/resources/views/example.blade.php")).toBe(true);
       expect(mockVfs.has("/project/routes/web.php")).toBe(true);
+      expect(mockVfs.get("/project/.gitignore")).toBe("/public/build\n");
+      expect(mockVfs.get("/project/resources/views/.gitignore")).toBe("*.generated.blade.php\n");
     });
 
     it("synchronizes directory-based @source directives without wildcards (e.g. @source '../views')", async () => {

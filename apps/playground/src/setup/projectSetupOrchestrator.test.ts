@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ProjectSetupOrchestrator } from "./projectSetupOrchestrator";
 import type { ProjectAnalysis } from "./types";
-import type { PlaygroundApi } from "../php/client";
+import type { FsEntry, PlaygroundApi, ZipImportResult } from "../php/client";
 import type { NodeRuntimeManager } from "../node/nodeRuntime";
 
 describe("ProjectSetupOrchestrator", () => {
@@ -19,7 +19,14 @@ describe("ProjectSetupOrchestrator", () => {
     mockFs.set("/workspace/artisan", "#!/usr/bin/env php\n<?php\n");
 
     mockApi = {
-      importZip: vi.fn(async () => {}),
+      importZip: vi.fn(async (): Promise<ZipImportResult> => ({
+        totalZipEntries: mockFs.size,
+        filesWritten: mockFs.size,
+        filesSkipped: 0,
+        prefixStripped: null,
+        projectId: "test-project",
+        sessionId: "test-session",
+      })),
       readText: vi.fn(async (path: string) => {
         if (!mockFs.has(path)) throw new Error(`Not found: ${path}`);
         return mockFs.get(path)!;
@@ -71,7 +78,8 @@ describe("ProjectSetupOrchestrator", () => {
       }),
       getSetupState: vi.fn(async () => savedState),
       allFiles: vi.fn(async () => Array.from(mockFs.keys())),
-      list: vi.fn(async () => Array.from(mockFs.keys()).map((k) => ({ name: k, isDirectory: false, path: k }))),
+      list: vi.fn(async (): Promise<FsEntry[]> =>
+        Array.from(mockFs.keys(), (path) => ({ name: path, type: "file", path }))),
     };
 
     const mockNodeFs = {
@@ -85,6 +93,7 @@ describe("ProjectSetupOrchestrator", () => {
     };
 
     mockRuntime = {
+      runProjectOperation: async (operation) => operation(),
       ensureBooted: vi.fn(async () => ({ fs: mockNodeFs } as any)),
       isReady: vi.fn(() => true),
       spawn: vi.fn(async (cmd: string, args: string[]) => {

@@ -67,8 +67,7 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
     });
 
     it("exposes restoreDependencies for durable local snapshot recovery", () => {
-      expect(workerContent).toContain("async function restoreDependencies(snapshotName?: string)");
-      expect(workerContent).toContain("restoreDependencies,");
+      expect(workerContent).toContain("restoreDependencies: name => runWorkspaceCommand(() => restoreDependencies(name))");
     });
 
     it("triggers ensureBootstrapped after modifying composer operations", () => {
@@ -78,8 +77,8 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
 
     it("prevents base rootfs.zip from overwriting persistent vendor and filters stale bootstrap cache", () => {
       expect(workerContent).toContain('options?: { skipVendor?: boolean }');
-      expect(workerContent).toContain('if (cleanPath.startsWith("bootstrap/cache/") && cleanPath.endsWith(".php"))');
-      expect(workerContent).toContain('if (options?.skipVendor && cleanPath.startsWith("vendor/"))');
+      expect(workerContent).toContain('if (path.startsWith("bootstrap/cache/") && path.endsWith(".php")) return false;');
+      expect(workerContent).toContain('if (options?.skipVendor && path.startsWith("vendor/")) return false;');
       expect(workerContent).toContain("clearLaravelBootstrapCachePhp();");
     });
 
@@ -190,10 +189,11 @@ describe("Composer Vendor Persistence & Project Isolation", () => {
       expect(workerContent).toContain('await rotatePhpRuntime("stale-middleware-method");');
     });
 
-    it("persists named project snapshot with vendor in Terminal after exit code 0", () => {
-      expect(termContent).toContain("const effectiveProjectId = projectId || getActiveProjectId() || \"default\";");
-      expect(termContent).toContain("const snapName = `proj-snap-${effectiveProjectId}`;");
-      expect(termContent).toContain("await api.saveSnapshot(snapName, { includeVendor: true })");
+    it("keeps Composer dependency and snapshot persistence inside the owning worker operation", () => {
+      const terminalComposer = termContent.slice(termContent.indexOf("async function runComposerCmd"), termContent.indexOf("async function runNode"));
+      expect(terminalComposer).toContain("await api.runComposer(args)");
+      expect(terminalComposer).not.toMatch(/api\.(saveSnapshot|saveProjectDependencies)\b/);
+      expect(workerContent).toContain("await saveSnapshot(currentProjectSnapshotName, { includeVendor: true });");
     });
   });
 });

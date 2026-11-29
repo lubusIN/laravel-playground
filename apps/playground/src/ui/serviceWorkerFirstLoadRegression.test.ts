@@ -76,7 +76,7 @@ describe("Service Worker First-Load Activation & Controller Handoff Regression",
           }
         });
       },
-      register: vi.fn(async () => {
+      register: vi.fn(async (_url: string, _options: RegistrationOptions) => {
         // Simulate background installation & activation claiming the client
         await new Promise((r) => setTimeout(r, 10));
         controller = mockActiveWorker;
@@ -120,7 +120,7 @@ describe("Service Worker First-Load Activation & Controller Handoff Regression",
     });
 
     // 3. Register SW
-    await mockServiceWorkerContainer.register("/sw-dev.js", { type: "module", scope: "/" } as any);
+    await mockServiceWorkerContainer.register("/sw-dev.js", { type: "module", scope: "/" });
 
     // 4. Await controller handoff via Promise.race (matching client.ts implementation)
     if (!mockServiceWorkerContainer.controller) {

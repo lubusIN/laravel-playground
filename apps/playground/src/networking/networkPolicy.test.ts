@@ -11,8 +11,9 @@ import {
   toSwNetworkPolicy,
   validateOutboundUrl,
 } from "./networkPolicy";
-// @ts-expect-error JS Cloudflare Function helper
 import { handleNetProxyRequest } from "../../../../functions/__net_proxy__.js";
+import { handleProxyRequest } from "../../../../functions/__composer_proxy__.js";
+import { handlePhpWorkerFetch } from "../php/phpNetworkingBridge";
 import type { DeploymentConfig } from "../setup/deploymentConfig";
 
 const STANDARD_DEPLOYMENT: DeploymentConfig = { mode: "standard" };
@@ -246,7 +247,118 @@ describe("Networking V1 Policy & Permission Management", () => {
   });
 });
 
+const RESTRICTED_PROXY_ENV = {
+  VITE_PLAYGROUND_MODE: "standard",
+  VITE_PLAYGROUND_NETWORK_MODE: "restricted",
+  VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS:
+    "https://public.example,https://rebind.attacker.example,https://ui-avatars.com",
+};
+
+describe("Composer source proxy containment", () => {
+  const sha = "1111111111111111111111111111111111111111";
+  const archive = `https://api.github.com/repos/fixture/laravel/zipball/${sha}`;
+  const archiveRequest = new Request(`https://playground.example/__composer_proxy__?url=${encodeURIComponent(archive)}`);
+  const dedicated = { VITE_PLAYGROUND_MODE: "dedicated", VITE_PLAYGROUND_REPOSITORY: "fixture/laravel" };
+
+  it("keeps pinned GitHub archive redirects within the source policy", async () => {
+    const fetchSource = vi.fn(async () => new Response("unexpected"))
+      .mockResolvedValueOnce(new Response(null, {
+        status: 302,
+        headers: { Location: `https://codeload.github.com/fixture/laravel/legacy.zip/${sha}` },
+      }))
+      .mockResolvedValueOnce(new Response("fixture", {
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Encoding": "gzip",
+          "Content-Length": "23",
+        },
+      }));
+    const response = await handleProxyRequest(archiveRequest, dedicated, { fetchFn: fetchSource });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("fixture");
+    expect(response.headers.get("Content-Security-Policy")).toContain("sandbox");
+    expect(response.headers.has("Content-Length")).toBe(false);
+    expect(fetchSource).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses an upstream redirect outside the source allowlist", async () => {
+    const fetchSource = vi.fn(async () => new Response(null, {
+      status: 302,
+      headers: { Location: "https://unapproved.example/archive.zip" },
+    }));
+    const response = await handleProxyRequest(archiveRequest, dedicated, { fetchFn: fetchSource });
+    expect(response.status).toBe(403);
+    expect(fetchSource).toHaveBeenCalledTimes(1);
+  });
+
+  const renamedPackage = `https://api.github.com/repos/old/package/zipball/${sha}`;
+  const numericArchive = `https://api.github.com/repositories/12345/zipball/${sha}`;
+  const canonicalDownload = `https://codeload.github.com/new/package/legacy.zip/${sha}`;
+  const sourceRequest = (url: string) => new Request(`https://playground.example/__composer_proxy__?url=${encodeURIComponent(url)}`);
+  const redirect = (location: string) => new Response(null, { status: 301, headers: { Location: location } });
+
+  it("follows GitHub's pinned archive redirect for a renamed Composer package", async () => {
+    const fetchSource = vi.fn(async (_url: unknown) => new Response("archive"))
+      .mockResolvedValueOnce(redirect(numericArchive))
+      .mockResolvedValueOnce(redirect(canonicalDownload));
+    const response = await handleProxyRequest(sourceRequest(renamedPackage), dedicated, { fetchFn: fetchSource });
+    expect(response.status).toBe(200);
+    expect(fetchSource.mock.calls.map(args => args[0])).toEqual([renamedPackage, numericArchive, canonicalDownload]);
+  });
+
+  it("rejects direct numeric archive requests and changed commits on either redirect", async () => {
+    const differentSha = "2".repeat(40);
+    const fetchSource = vi.fn(async (_url: unknown) => new Response("unexpected"));
+    const options = { fetchFn: fetchSource };
+    expect((await handleProxyRequest(sourceRequest(numericArchive), dedicated, options)).status).toBe(403);
+    expect(fetchSource).not.toHaveBeenCalled();
+
+    fetchSource.mockResolvedValueOnce(redirect(numericArchive.replace(sha, differentSha)));
+    expect((await handleProxyRequest(sourceRequest(renamedPackage), dedicated, options)).status).toBe(403);
+    expect(fetchSource).toHaveBeenCalledTimes(1);
+
+    fetchSource.mockClear();
+    fetchSource.mockResolvedValueOnce(redirect(numericArchive))
+      .mockResolvedValueOnce(redirect(canonicalDownload.replace(sha, differentSha)));
+    expect((await handleProxyRequest(sourceRequest(renamedPackage), dedicated, options)).status).toBe(403);
+    expect(fetchSource).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
+  it("honors a disabled alias when the canonical proxy setting is blank", async () => {
+    const upstream = vi.fn();
+    const response = await handleNetProxyRequest(new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/data", {
+      headers: { "X-Playground-Net-Request": "1" },
+    }), {
+      ...RESTRICTED_PROXY_ENV,
+      VITE_PLAYGROUND_MODE: "dedicated",
+      VITE_PLAYGROUND_NETWORK_APPROVED: " ",
+      VITE_PLAYGROUND_NETWORKING_APPROVED: "false",
+    }, { fetchFn: upstream });
+
+    expect(response.status).toBe(403);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("does not resend a PHP write after a direct redirect failure", async () => {
+    const upstream = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      throw new TypeError("Redirect not allowed");
+    });
+    const policy = resolveEffectiveNetworkPolicy({
+      deploymentConfig: {
+        ...DEDICATED_PUBLIC_DEPLOYMENT,
+        networking: { mode: "public", approved: true, allowedOrigins: [], allowWriteMethods: true },
+      },
+      projectId: "write-once",
+    });
+    const response = await handlePhpWorkerFetch("https://public.example/action", { method: "POST", body: "test" },
+      upstream, "https://demo.pages.dev", { policy, emitEvent: () => {} });
+
+    expect(response.status).toBe(502);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(upstream.mock.calls[0]?.[0]).toBe("https://public.example/action");
+  });
   it("blocks direct browser calls missing X-Playground-Net-Request and cross-origin callers", async () => {
     const directNavReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://example.com", {
       method: "GET",
@@ -270,7 +382,7 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
       method: "GET",
       headers: { "X-Playground-Net-Request": "1" },
     });
-    const resPrivate = await handleNetProxyRequest(privateReq, {});
+    const resPrivate = await handleNetProxyRequest(privateReq, RESTRICTED_PROXY_ENV);
     expect(resPrivate.status).toBe(403);
 
     const rebindingReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://rebind.attacker.example/data", {
@@ -279,7 +391,7 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
     });
     const resRebind = await handleNetProxyRequest(
       rebindingReq,
-      {},
+      RESTRICTED_PROXY_ENV,
       {
         resolveAndValidateDns: async () => ({
           ok: false,
@@ -304,9 +416,9 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
     });
     const res = await handleNetProxyRequest(
       req,
-      {},
+      RESTRICTED_PROXY_ENV,
       {
-        fetchFn: mockFetch as any,
+        fetchFn: mockFetch,
         resolveAndValidateDns: async () => ({ ok: true }),
       }
     );
@@ -315,15 +427,23 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
     expect(body.code).toBe("blocked_private_destination");
   });
 
-  it("requires explicit approval for writes, blocks HTML subresources, strips cookies, and caps rate & size", async () => {
-    // 1. Write blocked without X-Playground-Write-Approved: 1
-    const writeReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://api.example.com/items", {
+  it("denies public proxy writes, blocks HTML subresources, strips cookies, and caps rate and size", async () => {
+    const upstream = vi.fn(async () => new Response("unexpected"));
+    const writeReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/items", {
       method: "POST",
-      headers: { "X-Playground-Net-Request": "1" },
+      headers: { "X-Playground-Net-Request": "1", "X-Playground-Write-Approved": "1" },
       body: JSON.stringify({ ok: true }),
     });
-    const writeRes = await handleNetProxyRequest(writeReq, {});
+    const writeRes = await handleNetProxyRequest(writeReq, RESTRICTED_PROXY_ENV, { fetchFn: upstream });
     expect(writeRes.status).toBe(403);
+    expect(upstream).not.toHaveBeenCalled();
+
+    const uncappedReq = new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/items", {
+      headers: { "X-Playground-Net-Request": "1" },
+    });
+    const defaultRes = await handleNetProxyRequest(uncappedReq, { VITE_PLAYGROUND_MODE: "standard" }, { fetchFn: upstream });
+    expect(defaultRes.status).toBe(403);
+    expect(upstream).not.toHaveBeenCalled();
 
     // 2. HTML subresource blocked when X-Playground-Net-Purpose: resource
     const htmlFetch = vi.fn(async () => {
@@ -341,14 +461,14 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
     });
     const htmlRes = await handleNetProxyRequest(
       resourceReq,
-      {},
-      { fetchFn: htmlFetch as any, resolveAndValidateDns: async () => ({ ok: true }) }
+      RESTRICTED_PROXY_ENV,
+      { fetchFn: htmlFetch, resolveAndValidateDns: async () => ({ ok: true }) }
     );
     expect(htmlRes.status).toBe(403);
 
     // 3. Strips incoming Cookie and upstream Set-Cookie while allowing clean SVG asset
     let capturedUpstreamHeaders = new Headers();
-    const svgFetch = vi.fn(async (_url: string, init: any) => {
+    const svgFetch = vi.fn(async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
       capturedUpstreamHeaders = new Headers(init?.headers);
       return new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', {
         status: 200,
@@ -371,8 +491,8 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
     );
     const svgRes = await handleNetProxyRequest(
       svgReq,
-      {},
-      { fetchFn: svgFetch as any, resolveAndValidateDns: async () => ({ ok: true }) }
+      RESTRICTED_PROXY_ENV,
+      { fetchFn: svgFetch, resolveAndValidateDns: async () => ({ ok: true }) }
     );
     expect(svgRes.status).toBe(200);
     expect(capturedUpstreamHeaders?.has("cookie")).toBe(false);
@@ -386,9 +506,9 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
         method: "GET",
         headers: { "X-Playground-Net-Request": "1" },
       }),
-      {},
+      RESTRICTED_PROXY_ENV,
       {
-        fetchFn: (async () => new Response("0123456789ABCDEF", { status: 200 })) as any,
+        fetchFn: (async () => new Response("0123456789ABCDEF", { status: 200 })),
         resolveAndValidateDns: async () => ({ ok: true }),
         maxResponseBytes: 8,
       }
@@ -401,9 +521,9 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
       new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/a", {
         headers: { "X-Playground-Net-Request": "1" },
       }),
-      {},
+      RESTRICTED_PROXY_ENV,
       {
-        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        fetchFn: (async () => new Response("ok", { status: 200 })),
         resolveAndValidateDns: async () => ({ ok: true }),
         rateLimiter: tightLimiter,
       }
@@ -412,23 +532,23 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
       new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/b", {
         headers: { "X-Playground-Net-Request": "1" },
       }),
-      {},
+      RESTRICTED_PROXY_ENV,
       {
-        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        fetchFn: (async () => new Response("ok", { status: 200 })),
         resolveAndValidateDns: async () => ({ ok: true }),
         rateLimiter: tightLimiter,
       }
     );
     expect(rateLimited.status).toBe(429);
 
-    // 6. Resolves canonical VITE_PLAYGROUND_NETWORK_MODE=public in dedicated env bindings
+    // 6. Respects a dedicated allowlist from Function bindings.
     const dedicatedAllowed = await handleNetProxyRequest(
       new Request("https://demo.pages.dev/__net_proxy__?url=https://public.example/ok", {
         headers: { "X-Playground-Net-Request": "1" },
       }),
-      { VITE_PLAYGROUND_MODE: "dedicated", VITE_PLAYGROUND_NETWORK_MODE: "public" },
+      { ...RESTRICTED_PROXY_ENV, VITE_PLAYGROUND_MODE: "dedicated" },
       {
-        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        fetchFn: (async () => new Response("ok", { status: 200 })),
         resolveAndValidateDns: async () => ({ ok: true }),
       }
     );
@@ -440,7 +560,7 @@ describe("Hardened Cloudflare /__net_proxy__ Security Boundaries", () => {
       }),
       { VITE_PLAYGROUND_MODE: "dedicated", VITE_PLAYGROUND_NETWORK_MODE: "disabled" },
       {
-        fetchFn: (async () => new Response("ok", { status: 200 })) as any,
+        fetchFn: (async () => new Response("ok", { status: 200 })),
         resolveAndValidateDns: async () => ({ ok: true }),
       }
     );

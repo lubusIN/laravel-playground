@@ -1,7 +1,9 @@
+import { CHECKPOINT_WRITER_CHANNEL, hasReservedSnapshotPrefix } from "../php/checkpointStore";
 import Editor from "@monaco-editor/react";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getPlaygroundApi,
+  bindTrustedPreview,
   type PhpPlatform,
   type PlaygroundApi,
   type PlaygroundStatus,
@@ -40,15 +42,11 @@ import {
   getRecentProjects,
   renameProject,
   generateDuplicateName,
-  removeProjectRecord,
   getProjectWorkspaceState,
   saveProjectWorkspaceState,
-  removeProjectWorkspaceState,
-  cloneProjectWorkspaceState,
   generateProjectId,
   generateProjectSnapshotName,
   getProjectSnapshotCandidates,
-  STORAGE_KEY_ACTIVE_PROJECT_ID,
   DEFAULT_PROJECT_ENVIRONMENT,
   syncProjectEnvironment,
   generateGitHubProjectId,
@@ -58,6 +56,7 @@ import {
   type ProjectId,
   type SnapshotId
 } from "./projects/projectService";
+import { reconcileProjectCheckpointRecords } from "./projects/projectCheckpointRecords";
 import {
   parseGitHubLauncherUrl,
   resolveEffectiveLauncherParams,
@@ -74,8 +73,11 @@ import {
   getDeploymentConfigValidation,
   getDeploymentFeatures,
   isDedicatedDeployment,
+  matchesTrustedPreviewRevision,
 } from "../setup/deploymentConfig";
 import { discoverPlaygroundConfigFromWorkspace } from "../setup/playgroundConfig";
+import { canActivatePreparedWorkspace } from "../setup/prebuiltWorkspace";
+import { activatePreparedWorkspace } from "../setup/validatePreparedWorkspace";
 import {
   DEFAULT_PLAYGROUND_BRANDING,
   cacheProjectBranding,
@@ -205,11 +207,11 @@ import {
   type ToolingJobKind,
   type ToolingJobView
 } from "./remoteTooling/jobs";
-import { nodeRuntime, ProjectSyncService } from "../node";
+import { nodeRuntime, profileNode, ProjectSyncService } from "../node";
 
 initMonacoEnvironment();
 
-export function App() {
+export function App({ checkpointRecovery = false }: { checkpointRecovery?: boolean } = {}) {
   const deploymentValidation = useMemo(() => getDeploymentConfigValidation(), []);
   const deploymentConfig = deploymentValidation.config;
   const isDedicatedMode = isDedicatedDeployment(deploymentConfig);
@@ -244,21 +246,22 @@ export function App() {
   const initialRecords = useMemo(() => loadProjectRecords(), []);
   const initialActiveId = useMemo(() => getActiveProjectId(), []);
   const initialLauncherParams = useMemo(() => {
+    if (checkpointRecovery) return null;
     if (!deploymentValidation.valid) return null;
     if (typeof window === "undefined") {
       return isDedicatedMode ? resolveEffectiveLauncherParams("", deploymentConfig) : null;
     }
     return resolveEffectiveLauncherParams(window.location.search, deploymentConfig);
-  }, [deploymentValidation.valid, isDedicatedMode, deploymentConfig]);
+  }, [deploymentValidation.valid, isDedicatedMode, deploymentConfig, checkpointRecovery]);
   const initialTargetProject = useMemo(() => {
-    if (isDedicatedMode || initialLauncherParams) return null;
+    if (checkpointRecovery || isDedicatedMode || initialLauncherParams) return null;
     return (
       (initialActiveId ? initialRecords.find((p) => p.id === initialActiveId) : null) ||
       (initialRecords.length > 0
         ? [...initialRecords].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0]
         : null)
     );
-  }, [initialRecords, initialActiveId, initialLauncherParams, isDedicatedMode]);
+  }, [initialRecords, initialActiveId, initialLauncherParams, isDedicatedMode, checkpointRecovery]);
   const initialWsState = useMemo(() => {
     return initialTargetProject ? getProjectWorkspaceState(initialTargetProject.id) : null;
   }, [initialTargetProject]);
@@ -268,6 +271,7 @@ export function App() {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string>(() => initialWsState?.previewPath || "/");
+  const [previewSourcePath, setPreviewSourcePath] = useState(previewPath);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(220);
@@ -364,7 +368,7 @@ export function App() {
   const [siteSettingsOpen, setSiteSettingsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [apiTesterOpen, setApiTesterOpen] = useState(false);
-  const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
+  const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "unsaved" | "failed">("saved");
   const autoSaveTimerRef = useRef<number | null>(null);
   const [activeFloatingPanel, setActiveFloatingPanel] = useState<FloatingPanelKind>(null);
   const [activeRepoNetworking, setActiveRepoNetworking] = useState<NetworkingConfig | null>(null);
@@ -439,6 +443,8 @@ export function App() {
   const [gitHubLauncherError, setGitHubLauncherError] = useState<string | null>(null);
   const [gitHubLauncherLogs, setGitHubLauncherLogs] = useState<string[]>([]);
   const [isReturningVisit, setIsReturningVisit] = useState<boolean>(false);
+  const [preparedAbort, setPreparedAbort] = useState<AbortController | null>(null);
+  const gitHubLaunchInProgress = useRef(false);
 
   // Local folder sync state
   const [syncState, setSyncState] = useState<SyncListenerState>(() => localFolderSync.getState());
@@ -463,6 +469,7 @@ export function App() {
   useEffect(() => {
     if (startupAutoRestoreRef.current) return;
     startupAutoRestoreRef.current = true;
+    if (checkpointRecovery) return;
 
     if (!deploymentValidation.valid) {
       return;
@@ -498,11 +505,6 @@ export function App() {
       return;
     }
 
-    // Warm up the Playground API in the background so SW and worker initialize early
-    getPlaygroundApi().catch((err) => {
-      console.warn("Background API warmup failed:", err);
-    });
-
     const records = loadProjectRecords();
     if (records.length === 0) {
       setAppScreen("welcome");
@@ -519,7 +521,7 @@ export function App() {
     } else {
       setAppScreen("welcome");
     }
-  }, [initialLauncherParams]);
+  }, [initialLauncherParams, checkpointRecovery]);
 
   // Persist workspace state (open files, active file, preview path) when active project or workspace changes
   useEffect(() => {
@@ -557,6 +559,11 @@ export function App() {
   const lastPreviewInteractionRef = useRef<number>(0);
   const coordinatorRef = useRef<AutoRefreshCoordinator | null>(null);
   const isBuildingRef = useRef<boolean>(false);
+  const buildRequest = useRef(0);
+  const composerActionInProgress = useRef(false);
+  const fileLoadRequest = useRef(0);
+  const [displacedSession, setDisplacedSession] = useState<string | null>(null);
+
   const [fileBuffers, setFileBuffers] = useState<Record<string, EditorBufferEntry>>({});
   const [externalConflicts, setExternalConflicts] = useState<Record<string, ExternalFileConflict>>({});
 
@@ -565,6 +572,9 @@ export function App() {
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeSessionIdRef = useRef<string>(crypto.randomUUID());
+  const renderedSession = activeSessionIdRef.current;
+  const lostCheckpointOwnership = displacedSession === renderedSession;
+
   const selectedPathRef = useRef<string>(selectedPath);
   selectedPathRef.current = selectedPath;
   const textRef = useRef<string>(text);
@@ -652,6 +662,11 @@ export function App() {
     classes: []
   });
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const previewDocumentListeners = useRef<AbortController | null>(null);
+  const attachPreviewFrame = useCallback((frame: HTMLIFrameElement | null) => {
+    previewDocumentListeners.current?.abort();
+    iframeRef.current = frame;
+  }, []);
   const quickOpenRef = useRef<HTMLInputElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const previewReloadTimer = useRef<number | null>(null);
@@ -1013,6 +1028,95 @@ export function App() {
     window.location.reload();
   }
 
+  useEffect(() => {
+    const onScope = (event: Event) => {
+      const url = (event as CustomEvent<{ baseUrl: string }>).detail.baseUrl;
+      setPreviewBase(url);
+      setPreviewUrl(url + "/");
+      setPreviewError(null);
+    };
+    window.addEventListener("lp:preview-scope", onScope);
+    return () => window.removeEventListener("lp:preview-scope", onScope);
+  }, []);
+
+  useEffect(() => {
+    if (!api || !activeProjectId || appScreen !== "workspace") return;
+    const session = renderedSession;
+    const check = async () => {
+      try {
+        if (await api.hasCheckpointOwnership()) return;
+        if (activeProjectIdRef.current === activeProjectId && activeSessionIdRef.current === session) {
+          cancelPendingAutoSave();
+          setDisplacedSession(session);
+        }
+      } catch {
+        // The normal save path still reports a storage failure.
+      }
+    };
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHECKPOINT_WRITER_CHANNEL);
+    if (channel) channel.onmessage = event => { if (event.data === activeProjectId) void check(); };
+    window.addEventListener("focus", check);
+    void check();
+    return () => {
+      channel?.close();
+      window.removeEventListener("focus", check);
+    };
+  }, [api, activeProjectId, appScreen, renderedSession]);
+
+  function unsavedFiles() {
+    const buffers = Object.entries(fileBuffersRef.current).filter(([, buffer]) => buffer.dirty);
+    const path = canonicalizeWorkspacePath(selectedPathRef.current);
+    const files = new Map(buffers.map(([path, buffer]) => [path, buffer.text]));
+    if (path && dirtyRef.current) files.set(path, textRef.current);
+    return files;
+  }
+
+  async function copyUnsavedFiles() {
+    const files = unsavedFiles();
+    if (!files.size) return;
+    try {
+      const text = [...files].map(([path, content]) => files.size === 1 ? content : `${path}\n${content}`).join("\n\n");
+      await navigator.clipboard.writeText(text);
+    } catch {
+      window.alert("Clipboard access failed. You can still copy your edits directly from the editor.");
+    }
+  }
+
+  async function reopenLatestWorkspace() {
+    const project = loadProjectRecords().find(record => record.id === activeProjectIdRef.current);
+    if (!project) {
+      window.alert("This project was deleted. Copy your unsaved files before opening another project.");
+      return;
+    }
+    if (unsavedFiles().size && !window.confirm("Reopen the latest saved workspace and discard the edits in this tab?")) return;
+    try { await requireWorkspaceIdle(apiRef.current, true); }
+    catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (isDedicatedMode) window.location.reload();
+    else {
+      updateFileBuffers(() => ({}));
+      updateExternalConflicts(() => ({}));
+      selectedPathRef.current = "";
+      dirtyRef.current = false;
+      setDirty(false);
+      await startInitialization("continue", project);
+    }
+  }
+
+  async function requireWorkspaceIdle(runtime = apiRef.current, allowDiscardingEdits = false) {
+    if (!allowDiscardingEdits && lostCheckpointOwnership && unsavedFiles().size) {
+      throw new Error("Reopen the saved workspace first. You can copy your unsaved edits before reopening.");
+    }
+    if (isBuildingRef.current || nodeRuntime.isBusy()) {
+      throw new Error("Wait for the active Node command or build to finish.");
+    }
+    if (composerActionInProgress.current || await runtime?.isPhpBusy()) {
+      throw new Error("Wait for the active PHP command or runtime change to finish.");
+    }
+  }
+
   function setPreviewBase(url: string) {
     previewBase.current = url.replace(/\/+$/, "");
     try {
@@ -1046,6 +1150,7 @@ export function App() {
       try {
         const u = new URL(raw);
         if (u.origin === window.location.origin) {
+          if (u.pathname === base || u.pathname.startsWith(base + "/")) return u.pathname + u.search + u.hash;
           const path = u.pathname + u.search + u.hash;
           return `${base}${path.startsWith("/") ? "" : "/"}${path}`;
         }
@@ -1056,6 +1161,45 @@ export function App() {
 
     const normalized = raw.startsWith("/") ? raw : `/${raw}`;
     return `${base}${normalized}`;
+  }
+
+  function navigatePreviewPath(path: string) {
+    setPreviewSourcePath(path);
+    setPreviewPath(path);
+  }
+
+  function handlePreviewLoad(frame: HTMLIFrameElement) {
+    previewDocumentListeners.current?.abort();
+    try {
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      if (!win || !doc) return;
+      const syncPath = () => {
+        const base = previewBasePath.current;
+        const { pathname, search, hash } = win.location;
+        if (base && (pathname === base || pathname.startsWith(base + "/"))) {
+          setPreviewPath((pathname.slice(base.length) || "/") + search + hash);
+        }
+      };
+      syncPath();
+      const controller = new AbortController();
+      previewDocumentListeners.current = controller;
+      const { signal } = controller;
+      win.addEventListener("popstate", syncPath, { signal });
+      win.addEventListener("hashchange", syncPath, { signal });
+      doc.addEventListener("livewire:navigated", syncPath, { signal });
+      (win as Window & { navigation?: EventTarget }).navigation?.addEventListener("currententrychange", syncPath, { signal });
+      const recordInteraction = () => {
+        lastPreviewInteractionRef.current = Date.now();
+      };
+      for (const type of ["input", "keydown", "pointerdown"]) {
+        doc.addEventListener(type, recordInteraction, { passive: true, signal });
+      }
+    } catch {
+      // Opaque previews do not expose their location or document.
+    } finally {
+      detectPreviewError();
+    }
   }
 
   function reloadPreviewNow() {
@@ -1078,9 +1222,10 @@ export function App() {
       window.clearTimeout(previewReloadTimer.current);
       previewReloadTimer.current = null;
     }
+    const session = activeSessionIdRef.current;
     previewReloadTimer.current = window.setTimeout(() => {
       previewReloadTimer.current = null;
-      reloadPreviewNow();
+      if (session === activeSessionIdRef.current) reloadPreviewNow();
     }, 250);
   }
 
@@ -1180,6 +1325,13 @@ export function App() {
       console.warn("[DedicatedMode] Standard project initialization and imports are disabled.");
       return;
     }
+    if (action !== "import" && appScreen === "workspace") {
+      try { await requireWorkspaceIdle(); }
+      catch (error) {
+        window.alert(error instanceof Error ? error.message : String(error));
+        return;
+      }
+    }
     if (action === "new") {
       if (isCreatingProjectRef.current) {
         console.warn("Project creation is already in progress.");
@@ -1240,7 +1392,6 @@ export function App() {
       const p = await a.getPreviewUrl();
       setPreviewBase(p);
       setPreviewUrl(p);
-      a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
 
       if (action === "new") {
         // Safe project preservation: if there's an active project, flush it first
@@ -1285,7 +1436,7 @@ export function App() {
         setActiveProjectId(newId);
         setActiveProjectIdState(newId);
         if (a.setCurrentProject) {
-          await a.setCurrentProject(newId, snapshotName, nextSession);
+          await a.setCurrentProject(newId, snapshotName, nextSession, true);
         }
 
         setInitLogs((prev) => [
@@ -1294,7 +1445,8 @@ export function App() {
         ]);
 
         await a.reset({ laravelVersion: env.laravelVersion, phpVersion: env.phpVersion as "8.3" | "8.4" });
-        nodeRuntime.cleanProject().catch(() => {});
+        a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+        await nodeRuntime.cleanProject();
 
         const newRecord: ProjectRecord = {
           id: newId,
@@ -1332,13 +1484,14 @@ export function App() {
         // Apply PHP runtime version if requested and supported
         if (a.setPhpVersion && (env.phpVersion === "8.3" || env.phpVersion === "8.4")) {
           try {
-            await a.setPhpVersion(env.phpVersion as "8.3" | "8.4");
+            const version = await a.setPhpVersion(env.phpVersion as "8.3" | "8.4");
+            if (!version.ok) throw new Error(version.error || "Could not select the requested PHP version.");
             setInitLogs((prev) => [
               ...prev,
               { ts: new Date().toISOString(), level: "info", message: `PHP runtime set to ${env.phpVersion}` }
             ]);
           } catch (phpErr) {
-            console.warn("Could not set PHP version:", phpErr);
+            throw phpErr;
           }
         }
 
@@ -1431,7 +1584,7 @@ export function App() {
 
         setOpenFiles(["/workspace/routes/web.php"]);
         setSelectedPath("/workspace/routes/web.php");
-        setPreviewPath("/");
+        navigatePreviewPath("/");
         saveProjectWorkspaceState(newId, {
           openFiles: ["/workspace/routes/web.php"],
           activeFile: "/workspace/routes/web.php",
@@ -1449,29 +1602,20 @@ export function App() {
         if (proj) {
           const nextSession = crypto.randomUUID();
           activeSessionIdRef.current = nextSession;
-          const currentActive = activeProjectId || getActiveProjectId();
           const snapCandidate = proj.snapshotName || `proj-snap-${proj.id}`;
+          await a.beginProjectTransition?.();
           if (a.setCurrentProject) {
             await a.setCurrentProject(proj.id, snapCandidate, nextSession);
           }
-          if (proj.snapshotName && proj.id !== currentActive) {
-            try {
-              await a.loadSnapshot(proj.snapshotName);
-            } catch (snapErr) {
-              console.warn("Snapshot restore failed, continuing with active workspace:", snapErr);
-            }
-          }
 
-          // Ensure project-configured PHP version is active
-          const targetPhp = proj.environment?.phpVersion as "8.3" | "8.4" | undefined;
-          if (targetPhp && (targetPhp === "8.3" || targetPhp === "8.4") && a.setPhpVersion) {
-            try {
-              await a.setPhpVersion(targetPhp);
-              a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
-            } catch (phpErr) {
-              console.warn("Could not set PHP version during continue:", phpErr);
-            }
-          }
+          const targetPhp = proj.environment?.phpVersion;
+          await a.endProjectTransition({
+            projectId: proj.id,
+            sessionId: nextSession,
+            snapshotName: snapCandidate,
+            phpVersion: targetPhp === "8.3" || targetPhp === "8.4" ? targetPhp : undefined,
+          });
+          a.getPhpPlatform().then(setPhpPlatform).catch(() => {});
 
           await detectAndSyncProjectEnvironment(proj.id).catch(() => {});
           await syncWorkspaceConfigAndNetworking(a, {
@@ -1514,6 +1658,7 @@ export function App() {
           setProjectRecords(updated);
           saveProjectRecords(updated);
           setActiveProjectId(proj.id);
+          activeProjectIdRef.current = proj.id;
           setActiveProjectIdState(proj.id);
           setProjectName(proj.name);
 
@@ -1526,7 +1671,7 @@ export function App() {
             setOpenFiles([targetFile]);
           }
           if (savedWs?.previewPath) {
-            setPreviewPath(savedWs.previewPath);
+            navigatePreviewPath(savedWs.previewPath);
           }
           await loadFile(a, targetFile);
         } else {
@@ -1563,6 +1708,9 @@ export function App() {
       const currentActiveId = activeProjectId || getActiveProjectId();
       const records = loadProjectRecords();
       const existingRecord = records.find((r) => r.id === currentActiveId);
+      const recordedSnapshots = snapshots.filter(snapshot =>
+        records.some(record => getProjectSnapshotCandidates(record).some(name => name === snapshot.name)));
+
       if (
         existingRecord &&
         existingRecord.name &&
@@ -1581,7 +1729,7 @@ export function App() {
           const raw = match[1].trim().replace(/^['"]|['"]$/g, "");
           if (raw && raw !== "Laravel" && raw !== "Laravel Playground") {
             setProjectName(raw);
-            const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, raw, currentActiveId);
+            const { projects, activeProject } = syncProjectsWithSnapshots(records, recordedSnapshots, raw, currentActiveId);
             setProjectRecords(projects);
             setActiveProjectIdState(activeProject.id);
             return;
@@ -1603,7 +1751,7 @@ export function App() {
               .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
               .join(" ");
             setProjectName(formatted);
-            const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, formatted, currentActiveId);
+            const { projects, activeProject } = syncProjectsWithSnapshots(records, recordedSnapshots, formatted, currentActiveId);
             setProjectRecords(projects);
             setActiveProjectIdState(activeProject.id);
             return;
@@ -1614,7 +1762,7 @@ export function App() {
       }
 
       setProjectName("Laravel");
-      const { projects, activeProject } = syncProjectsWithSnapshots(records, snapshots, "Laravel", currentActiveId);
+      const { projects, activeProject } = syncProjectsWithSnapshots(records, recordedSnapshots, "Laravel", currentActiveId);
       setProjectRecords(projects);
       setActiveProjectIdState(activeProject.id);
     } catch {
@@ -1694,6 +1842,7 @@ export function App() {
   }) {
     const currentApi = apiRef.current;
     if (!currentApi) return;
+    const sessionId = activeSessionIdRef.current;
 
     const targetPaths = options.paths.length > 0 ? options.paths : ["/workspace"];
     const candidateSet = new Set<string>([
@@ -1720,9 +1869,9 @@ export function App() {
         diskText = options.knownContents.get(canonical)!;
       } else {
         try {
-          diskText = await currentApi.readText(canonical);
+          diskText = await currentApi.readText(canonical, { sessionId });
         } catch {
-          const bin = await currentApi.readBinary(canonical).catch(() => new Uint8Array());
+          const bin = await currentApi.readBinary(canonical, { sessionId }).catch(() => new Uint8Array());
           if (bin === null) {
             diskExists = false;
           } else {
@@ -1731,6 +1880,7 @@ export function App() {
         }
       }
 
+      if (sessionId !== activeSessionIdRef.current) return;
       const isActive = canonical === canonicalizeWorkspacePath(selectedPathRef.current);
       const storedBuf = fileBuffersRef.current[canonical];
       const currentBuf: EditorBufferEntry | undefined = isActive
@@ -1882,6 +2032,9 @@ export function App() {
     rawPath: string,
     options?: { discardCurrentBuffer?: boolean; setAsOnlyTab?: boolean }
   ) {
+    const sessionId = activeSessionIdRef.current;
+    const request = ++fileLoadRequest.current;
+    const isCurrent = () => request === fileLoadRequest.current && sessionId === activeSessionIdRef.current;
     const path = canonicalizeWorkspacePath(rawPath);
     const currentSelected = canonicalizeWorkspacePath(selectedPathRef.current);
     setLoadingFile(true);
@@ -1908,7 +2061,8 @@ export function App() {
         setOpenFiles(nextOpen);
       }
 
-      const t = await a.readText(path);
+      const t = await a.readText(path, { sessionId });
+      if (!isCurrent()) return;
       const rev = (fileBuffersRef.current[path]?.revision ?? 0) + 1;
 
       selectedPathRef.current = path;
@@ -1952,10 +2106,12 @@ export function App() {
       );
       refreshLaravelHints(path, t);
     } catch {
+      if (!isCurrent()) return;
       // Default to public/index.php if the requested file doesn't exist yet.
       const fallback = "/workspace/public/index.php";
       try {
-        const t2 = await a.readText(fallback);
+        const t2 = await a.readText(fallback, { sessionId });
+        if (!isCurrent()) return;
         const rev = (fileBuffersRef.current[fallback]?.revision ?? 0) + 1;
         if (options?.setAsOnlyTab) {
           openFilesRef.current = [fallback];
@@ -2001,39 +2157,53 @@ export function App() {
         // ignore
       }
     } finally {
-      setLoadingFile(false);
+      if (isCurrent()) setLoadingFile(false);
     }
   }
 
   async function saveFile(options?: { path?: string; text?: string }) {
     const currentApi = apiRef.current;
-    if (!currentApi || isDeletingProjectRef.current) return;
+    if (!currentApi || isDeletingProjectRef.current) return false;
+    if (displacedSession === activeSessionIdRef.current) {
+      setAutoSaveStatus("unsaved");
+      return false;
+    }
 
     const targetPath = canonicalizeWorkspacePath(options?.path ?? selectedPathRef.current);
     if (externalConflictsRef.current[targetPath]) {
       setAutoSaveStatus("unsaved");
-      return;
+      return false;
     }
 
     const contentToSave = options?.text ?? textRef.current;
     const token = revisionTrackerRef.current.captureSaveToken(targetPath, activeProjectIdRef.current);
 
     if (!revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current)) {
-      return;
+      return false;
     }
 
     setAutoSaveStatus("saving");
+    const context = {
+      projectId: activeProjectIdRef.current || undefined,
+      sessionId: activeSessionIdRef.current,
+    };
     const savePromise = (async () => {
       try {
-        await currentApi.writeText(targetPath, contentToSave, {
-          projectId: activeProjectIdRef.current || undefined,
-          sessionId: activeSessionIdRef.current
-        });
+        await currentApi.writeText(targetPath, contentToSave, context);
+        const checkpoint = await currentApi.persistOverlayNow(context);
+        if (checkpoint.status !== "persisted") {
+          if (checkpoint.status === "failed" && checkpoint.reason === "ownership" &&
+              context.sessionId === activeSessionIdRef.current) {
+            cancelPendingAutoSave();
+            setDisplacedSession(context.sessionId);
+          }
+          throw new Error(checkpoint.status === "failed" ? checkpoint.error : checkpoint.reason);
+        }
 
         // If a revert, snapshot restore, or project switch invalidated this save while in flight,
         // do NOT mark the buffer clean or overwrite newer state.
         if (!revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current)) {
-          return;
+          return false;
         }
 
         const stillMatchesActive =
@@ -2093,29 +2263,35 @@ export function App() {
         if (!coordinatorRef.current) {
           schedulePreviewReload();
         }
-      } catch {
+        refreshLaravelHints(targetPath, contentToSave);
+        return true;
+      } catch (error) {
         if (
           revisionTrackerRef.current.isSaveTokenValid(token, activeProjectIdRef.current) &&
           canonicalizeWorkspacePath(selectedPathRef.current) === targetPath
         ) {
-          setAutoSaveStatus("unsaved");
+          setAutoSaveStatus("failed");
+          console.warn("Could not durably save the file:", error);
         }
+        return false;
       }
-
-      refreshLaravelHints(targetPath, contentToSave);
     })();
 
-    revisionTrackerRef.current.trackInFlightSave(targetPath, savePromise);
-    await savePromise;
+    revisionTrackerRef.current.trackInFlightSave(targetPath, savePromise.then(() => {}));
+    return await savePromise;
   }
 
   async function executeBuild(options?: { isAuto?: boolean }): Promise<boolean> {
-    if (!api) return false;
-    if (isBuildingRef.current || buildState === "building" || buildState === "installing") {
+    if (!api || appScreen !== "workspace" || isSwitchingProjectRef.current ||
+        importOpen || snapshotsLoading || lostCheckpointOwnership) return false;
+    const session = activeSessionIdRef.current;
+    if (isBuildingRef.current) {
       return false;
     }
 
     isBuildingRef.current = true;
+    const request = ++buildRequest.current;
+    const isCurrent = () => session === activeSessionIdRef.current && request === buildRequest.current;
     setBuildError(null);
     setBuildState("building");
 
@@ -2123,15 +2299,14 @@ export function App() {
     const prefix = isAuto ? "[AutoBuild]" : "[Build]";
 
     const emitLog = (chunk: string) => {
-      window.dispatchEvent(new CustomEvent("lp:node-output", { detail: { chunk } }));
+      if (isCurrent()) window.dispatchEvent(new CustomEvent("lp:node-output", { detail: { chunk } }));
     };
 
     emitLog(`\r\n${prefix} Starting frontend asset build (Vite)...\r\n`);
 
     try {
-      if (dirty) {
-        await saveFile();
-      }
+      if (dirtyRef.current && !await saveFile()) throw new Error("Save the current file before building assets.");
+      if (!isCurrent()) return false;
 
       // Check if node_modules exists to indicate installing state
       const fs = nodeRuntime.isReady() ? nodeRuntime.getFs() : null;
@@ -2142,40 +2317,31 @@ export function App() {
 
       const syncService = new ProjectSyncService(api, nodeRuntime);
       const result = await syncService.build({
-        skipInstall: isAuto,
         onOutput: emitLog,
       });
 
+      if (!isCurrent()) return false;
       if (result.success) {
-        const currentRec = projectRecords.find((p) => p.id === activeProjectId);
-        const snapName = currentRec?.snapshotName || (activeProjectId ? `proj-snap-${activeProjectId}` : undefined);
-        if (snapName && api?.saveSnapshot) {
-          try {
-            await api.saveSnapshot(snapName);
-          } catch (snapErr) {
-            console.warn("Failed to update snapshot after build:", snapErr);
-          }
-        }
-
         setBuildState("completed");
         setAssetsStale(false);
         emitLog(`${prefix} Frontend build completed successfully. Refreshing preview...\r\n`);
         reloadPreviewNow();
-        setTimeout(() => setBuildState("ready"), 3000);
+        setTimeout(() => { if (isCurrent()) setBuildState("ready"); }, 3000);
         return true;
       } else {
         setBuildState("failed");
         setBuildError(result.error || "Build failed");
         emitLog(`${prefix} Frontend build failed: ${result.error || "Unknown error"}\r\n`);
-        setTimeout(() => setBuildState("ready"), 6000);
+        setTimeout(() => { if (isCurrent()) setBuildState("ready"); }, 6000);
         return false;
       }
     } catch (err: any) {
+      if (!isCurrent()) return false;
       setBuildState("failed");
       const msg = err?.message || String(err);
       setBuildError(msg);
       emitLog(`${prefix} Build error: ${msg}\r\n`);
-      setTimeout(() => setBuildState("ready"), 6000);
+      setTimeout(() => { if (isCurrent()) setBuildState("ready"); }, 6000);
       return false;
     } finally {
       isBuildingRef.current = false;
@@ -2238,6 +2404,8 @@ export function App() {
     const prevSelected = canonicalizeWorkspacePath(selectedPathRef.current);
     const cached = fileBuffersRef.current[path];
     if (cached) {
+      ++fileLoadRequest.current;
+      setLoadingFile(false);
       if (prevSelected && prevSelected !== path) {
         const prevBuf = fileBuffersRef.current[prevSelected];
         updateFileBuffers((prev) => ({
@@ -2347,21 +2515,24 @@ export function App() {
 
   async function renameOpenFile(rawFromPath: string, rawToPath: string) {
     if (!api) return;
+    const context = {
+      projectId: activeProjectIdRef.current || undefined,
+      sessionId: activeSessionIdRef.current,
+    };
     const fromPath = canonicalizeWorkspacePath(rawFromPath);
     const toPath = canonicalizeWorkspacePath(rawToPath);
     const isFromActive = fromPath === canonicalizeWorkspacePath(selectedPathRef.current);
     if (isFromActive && dirtyRef.current) {
       const ok = confirm("This file has unsaved changes. Save before renaming?");
       if (ok) {
-        await saveFile({ path: fromPath, text: textRef.current });
+        if (!await saveFile({ path: fromPath, text: textRef.current })) return;
       }
     }
+    if (context.sessionId !== activeSessionIdRef.current) return;
     cancelPendingAutoSave();
     revisionTrackerRef.current.bumpPathsEpoch([fromPath, toPath]);
-    await api.renamePath(fromPath, toPath, {
-      projectId: activeProjectIdRef.current || undefined,
-      sessionId: activeSessionIdRef.current
-    });
+    await api.renamePath(fromPath, toPath, context);
+    if (context.sessionId !== activeSessionIdRef.current) return;
     const nextOpen = openFilesRef.current.map((p) => (canonicalizeWorkspacePath(p) === fromPath ? toPath : p));
     openFilesRef.current = nextOpen;
     setOpenFiles(nextOpen);
@@ -2381,18 +2552,21 @@ export function App() {
 
   async function deleteOpenPath(rawPath: string) {
     if (!api) return;
+    const context = {
+      projectId: activeProjectIdRef.current || undefined,
+      sessionId: activeSessionIdRef.current,
+    };
     const path = canonicalizeWorkspacePath(rawPath);
     const isActive = path === canonicalizeWorkspacePath(selectedPathRef.current);
     if (isActive && dirtyRef.current) {
       const ok = confirm("This file has unsaved changes. Delete anyway?");
       if (!ok) return;
     }
+    if (context.sessionId !== activeSessionIdRef.current) return;
     cancelPendingAutoSave();
     revisionTrackerRef.current.bumpPathEpoch(path);
-    await api.deletePath(path, {
-      projectId: activeProjectIdRef.current || undefined,
-      sessionId: activeSessionIdRef.current
-    });
+    await api.deletePath(path, context);
+    if (context.sessionId !== activeSessionIdRef.current) return;
     if (localFolderSync.isLinkedForProject(activeProjectId)) {
       localFolderSync
         .deletePlaygroundFileFromLocal(path, activeProjectId, {
@@ -2427,6 +2601,11 @@ export function App() {
   async function reset() {
     if (isDedicatedMode) return;
     if (!api) return;
+    try { await requireWorkspaceIdle(api); }
+    catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+      return;
+    }
     const installing = !!status && !status.installedLaravel && status.rootfsZipAvailable;
     const msg = installing
       ? "Install base image? This will reset the playground (clears filesystem + DB)."
@@ -2438,7 +2617,7 @@ export function App() {
     updateFileBuffers(() => ({}));
     updateExternalConflicts(() => ({}));
     await api.reset();
-    nodeRuntime.cleanProject().catch(() => {});
+    await nodeRuntime.cleanProject();
     setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
     setActiveRepoNetworking(null);
     setNetworkLogs([]);
@@ -2448,7 +2627,7 @@ export function App() {
     const p = await api.getPreviewUrl();
     setPreviewBase(p);
     setPreviewUrl(p);
-    setPreviewPath("/");
+    navigatePreviewPath("/");
     setQuickOpenOpen(false);
     setFilesIndex(null);
     setIframeKey((k) => k + 1);
@@ -2467,6 +2646,7 @@ export function App() {
   async function installBaseImage() {
     if (!api) return;
     if (installBusy) return;
+    await requireWorkspaceIdle(api);
     setInstallBusy(true);
     try {
       cancelPendingAutoSave();
@@ -2475,13 +2655,13 @@ export function App() {
       updateFileBuffers(() => ({}));
       updateExternalConflicts(() => ({}));
       await api.reset();
-      nodeRuntime.cleanProject().catch(() => {});
+      await nodeRuntime.cleanProject();
       const s = await api.getStatus();
       setStatus(s);
       const p = await api.getPreviewUrl();
       setPreviewBase(p);
       setPreviewUrl(p);
-      setPreviewPath("/");
+      navigatePreviewPath("/");
       setQuickOpenOpen(false);
       setFilesIndex(null);
       setIframeKey((k) => k + 1);
@@ -2589,36 +2769,26 @@ export function App() {
   const importCompletedRef = useRef(false);
 
   async function handlePrepareImport(): Promise<{ projectId: string; snapshotName: string } | null> {
-    if (isDedicatedMode) return null;
-    if (!api) return null;
+    if (isDedicatedMode) throw new Error("Imports are disabled for this deployment.");
+    if (!api) throw new Error("The runtime is not available.");
     try {
+      await requireWorkspaceIdle(api);
+      const pending = importPreppedProjectRef.current;
+      if (pending && (await api.getOwnerProjectId?.())?.projectId === pending.projectId) {
+        return { projectId: pending.projectId, snapshotName: pending.snapshotName };
+      }
+      if (dirtyRef.current && !await saveFile()) throw new Error("Save the current file before importing.");
       // 1. Cancel pending autosave and flush in-flight operations
       cancelPendingAutoSave();
       revisionTrackerRef.current.bumpWorkspaceEpoch();
       await revisionTrackerRef.current.awaitInFlightSaves();
 
-      // 2. Detach local folder sync if active to prevent overwriting host files
-      if (localFolderSync) {
-        try {
-          localFolderSync.detach();
-        } catch {}
+      const previousProjectId = activeProjectIdRef.current || null;
+      const currentRecord = loadProjectRecords().find(record => record.id === previousProjectId);
+      if (currentRecord && await api.hasCheckpointOwnership()) {
+        await api.saveSnapshot(currentRecord.snapshotName || generateProjectSnapshotName(currentRecord.id), { includeVendor: false });
       }
-
-      // 3. Checkpoint active project if exists
-      const previousProjectId = activeProjectId || null;
-      const allRecords = loadProjectRecords();
-      const currentRecord = allRecords.find((p) => p.id === previousProjectId);
-      if (currentRecord) {
-        const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
-        try {
-          await api.saveSnapshot(snapName, { includeVendor: false });
-          if (api.saveProjectDependencies) {
-            await api.saveProjectDependencies(currentRecord.id);
-          }
-        } catch (err) {
-          console.warn("Checkpoint before import warning:", err);
-        }
-      }
+      localFolderSync.detach();
 
       // 4. Suspend background persistence during transition
       if (api.beginProjectTransition) {
@@ -2629,24 +2799,20 @@ export function App() {
       const newId = generateProjectId();
       const snapshotName = generateProjectSnapshotName(newId);
       const nextSession = crypto.randomUUID();
-      activeSessionIdRef.current = nextSession;
+      importPreppedProjectRef.current = { projectId: newId, snapshotName, previousProjectId };
 
-      // 6. Switch worker project context to new project
+      // Switch worker project context to the new project before accepting import writes.
       if (api.setCurrentProject) {
-        await api.setCurrentProject(newId, snapshotName, nextSession);
+        await api.setCurrentProject(newId, snapshotName, nextSession, true);
       }
 
-      importPreppedProjectRef.current = {
-        projectId: newId,
-        snapshotName,
-        previousProjectId
-      };
+      activeSessionIdRef.current = nextSession;
       importCompletedRef.current = false;
 
       return { projectId: newId, snapshotName };
     } catch (err) {
       console.error("handlePrepareImport failed:", err);
-      return null;
+      throw err;
     }
   }
 
@@ -2677,22 +2843,25 @@ export function App() {
       // Import was cancelled or aborted before completion
       const prepped = importPreppedProjectRef.current;
       importPreppedProjectRef.current = null;
-      if (prepped && prepped.previousProjectId && api) {
-        // If there was a previous active project and we were in workspace, restore it
-        if (appScreen === "workspace") {
-          handleSwitchProject(prepped.previousProjectId).catch(() => {});
+      if (prepped && api) {
+        // The import may already have rebound the worker while the UI still shows the previous project.
+        await api.deleteProjectCheckpoints(prepped.projectId, [prepped.snapshotName])
+          .then(reconcileProjectCheckpointRecords)
+          .catch(error => console.warn("Could not discard the interrupted import:", error));
+        const previous = loadProjectRecords().find(record => record.id === prepped.previousProjectId);
+        if (previous) {
+          await startInitialization("continue", previous);
+        } else {
+          await api.beginProjectTransition?.();
+          await api.setCurrentProject?.("");
         }
-      }
-      if (api?.endProjectTransition) {
-        await api.endProjectTransition().catch(() => {});
       }
     }
   }
 
   async function handleImportComplete(importedFileName?: string, preallocatedProjectId?: string) {
-    if (!api) return;
+    if (isDedicatedMode || !api) return;
     try {
-      importCompletedRef.current = true;
       const records = loadProjectRecords();
       let discoveredName = importedFileName ? importedFileName.replace(/\.zip$/i, "") : "";
       try {
@@ -2723,13 +2892,13 @@ export function App() {
       }
 
       const finalName = discoveredName || "Imported Project";
-      const newId = preallocatedProjectId || importPreppedProjectRef.current?.projectId || generateProjectId();
-      const snapName = importPreppedProjectRef.current?.snapshotName || generateProjectSnapshotName(newId);
-
-      // Ensure worker context matches
-      if (api.setCurrentProject) {
-        await api.setCurrentProject(newId, snapName, activeSessionIdRef.current);
+      const prepared = importPreppedProjectRef.current;
+      const owner = await api.getOwnerProjectId?.();
+      if (!prepared || preallocatedProjectId !== prepared.projectId ||
+          owner?.projectId !== prepared.projectId || owner.sessionId !== activeSessionIdRef.current) {
+        throw new Error("The import workspace no longer owns the active runtime.");
       }
+      const { projectId: newId, snapshotName: snapName } = prepared;
 
       try {
         await api.saveSnapshot(snapName);
@@ -2785,10 +2954,11 @@ export function App() {
 
       if (initialPhpVersion === "8.4" && api.setPhpVersion) {
         try {
-          await api.setPhpVersion("8.4");
+          const version = await api.setPhpVersion("8.4");
+          if (!version.ok) throw new Error(version.error || "Could not select PHP 8.4.");
           api.getPhpPlatform().then(setPhpPlatform).catch(() => {});
         } catch (phpErr) {
-          console.warn("Could not switch PHP version for imported project:", phpErr);
+          throw phpErr;
         }
       }
 
@@ -2802,8 +2972,9 @@ export function App() {
       };
 
       const updated = [newRecord, ...records.filter((rec) => rec.id !== newId)];
-      setProjectRecords(updated);
       saveProjectRecords(updated);
+      importCompletedRef.current = true;
+      setProjectRecords(updated);
       setActiveProjectId(newId);
       setActiveProjectIdState(newId);
       setProjectName(finalName);
@@ -2815,13 +2986,10 @@ export function App() {
 
       const newStatus = await api.getStatus();
       setStatus(newStatus);
-      setPreviewPath("/");
+      navigatePreviewPath("/");
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
-      if (api.endProjectTransition) {
-        await api.endProjectTransition().catch(() => {});
-      }
       detectAndSyncProjectEnvironment(newId).catch(() => {});
       syncWorkspaceConfigAndNetworking(api, { projectId: newId }).catch(() => {});
       resolveBrandingFromWorkspace({
@@ -2834,6 +3002,7 @@ export function App() {
         .catch(() => {});
     } catch (err) {
       console.warn("handleImportComplete error:", err);
+      throw err;
     }
   }
 
@@ -2845,6 +3014,9 @@ export function App() {
   }, [appScreen, isDedicatedMode]);
 
   async function launchGitHubProject(rawParams: GitHubLauncherParams) {
+    if (gitHubLaunchInProgress.current) return;
+    bindTrustedPreview(null);
+    const hostedTrust = deploymentValidation.valid && deploymentConfig.trustedPreviewOrigin === window.location.origin;
     const params: GitHubLauncherParams =
       isDedicatedMode && deploymentConfig.repository
         ? {
@@ -2856,6 +3028,7 @@ export function App() {
           }
         : rawParams;
     assertRepositoryAllowedInDeployment(params.owner, params.repo, deploymentConfig);
+    gitHubLaunchInProgress.current = true;
 
     setGitHubLauncherParams(params);
     setGitHubLauncherError(null);
@@ -2905,7 +3078,7 @@ export function App() {
         ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
         : "/__composer_proxy__";
 
-      const existingRecords = loadProjectRecords();
+      let existingRecords = loadProjectRecords();
       const olderProject = existingRecords.find(
         (r) =>
           r.projectType === "github" &&
@@ -2915,10 +3088,15 @@ export function App() {
 
       // 1. Resolve repository and commit BEFORE initializing PHP/Node runtimes
       setGitHubLauncherStepMsg("Resolving repository information...");
-      let resolution: GitHubRepoResolution | null = null;
+      const requestedRevision = { owner: params.owner, repo: params.repo, commitSha: params.ref?.toLowerCase() || "" };
+      const tryPrepared = !existingRecords.length && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href));
+      // The supplied full SHA also pins source fallback if GitHub metadata is unavailable.
+      let resolution: GitHubRepoResolution | null = tryPrepared
+        ? { ...requestedRevision, ref: requestedRevision.commitSha, defaultBranch: requestedRevision.commitSha }
+        : null;
       let resolutionError: unknown = null;
       try {
-        resolution = await resolveGitHubRepoAndCommit(
+        resolution ??= await resolveGitHubRepoAndCommit(
           params.owner,
           params.repo,
           params.ref,
@@ -2937,7 +3115,18 @@ export function App() {
         );
       }
 
-      const savedProject = resolution
+      if (hostedTrust && resolution && !matchesTrustedPreviewRevision(deploymentConfig, resolution)) {
+        throw new Error("GitHub resolved a revision other than the trusted deployment pin.");
+      }
+      const pinnedProjectId = hostedTrust && params.ref
+        ? generateGitHubProjectId(params.owner, params.repo, params.ref, params.ref)
+        : null;
+      let savedProject = pinnedProjectId
+        ? existingRecords.find((record) => record.projectType === "github" &&
+            record.id === pinnedProjectId &&
+            record.snapshotName === generateProjectSnapshotName(pinnedProjectId) &&
+            matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo))
+        : resolution
         ? findMatchingSavedGitHubProject(
             existingRecords,
             params.owner,
@@ -2958,7 +3147,7 @@ export function App() {
       }
 
       // 2. Fetch Playground configuration & resolve/apply branding from the resolved commit
-      if (resolution?.commitSha) {
+      if (resolution?.commitSha && !tryPrepared) {
         try {
           setGitHubLauncherStepMsg("Loading application branding...");
           resolvedBrandingSnapshot = await resolveRemoteGitHubBranding({
@@ -3003,7 +3192,38 @@ export function App() {
       const p = await activeApi.getPreviewUrl();
       setPreviewBase(p);
       setPreviewUrl(p);
-      activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
+
+      let prepared: Awaited<ReturnType<typeof activatePreparedWorkspace>> = null;
+      if (tryPrepared) {
+        const controller = new AbortController();
+        setPreparedAbort(controller);
+        setGitHubLauncherStepMsg("Checking for an approved workspace…");
+        try {
+          prepared = await activatePreparedWorkspace(activeApi, requestedRevision, window.location.origin, controller.signal,
+            (bytes, total) => {
+              setGitHubLauncherStepMsg(`Downloading prepared workspace (${Math.floor(bytes / total * 100)}%)`);
+              setGitHubLauncherProgress(bytes / total * 100);
+            },
+            () => {
+              setPreparedAbort(null);
+              updateStage("download", "completed");
+              updateStage("import_files", "running");
+              setGitHubLauncherStepMsg("Restoring and verifying the prepared workspace…");
+              setGitHubLauncherProgress(null);
+            },
+            error => appendLauncherLog(`Prepared workspace skipped: ${error instanceof Error ? error.message : String(error)}`),
+          );
+        } finally {
+          setPreparedAbort(null);
+          setGitHubLauncherProgress(null);
+        }
+        // Replay committed metadata before considering source setup, including commits made in another tab.
+        await reconcileProjectCheckpointRecords();
+        existingRecords = loadProjectRecords();
+        savedProject = prepared?.record ?? findMatchingSavedGitHubProject(existingRecords,
+          params.owner, params.repo, requestedRevision.commitSha, requestedRevision.commitSha);
+        if (!prepared && !savedProject) setGitHubLauncherStages(initialStages);
+      }
 
       if (!resolution) {
         if (savedProject && savedProject.snapshotName) {
@@ -3027,38 +3247,41 @@ export function App() {
       }
 
       if (savedProject && savedProject.snapshotName) {
-        const hasValidSnap = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
+        const hasValidSnap = prepared !== null || await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
         if (hasValidSnap) {
-          appendLauncherLog(`Found valid saved workspace for ${params.owner}/${params.repo} (${savedProject.snapshotName}). Restoring...`);
-          setIsReturningVisit(true);
+          appendLauncherLog(prepared ? "Activated approved prepared workspace." :
+            `Found valid saved workspace for ${params.owner}/${params.repo} (${savedProject.snapshotName}). Restoring...`);
+          setIsReturningVisit(!prepared);
 
           const returningStages: GitHubLauncherStage[] = [
             { id: "restore_project", label: "Restore project", status: "running", detail: "Snapshot" },
             { id: "preview", label: "Start preview", status: "pending" }
           ];
           setGitHubLauncherStages(returningStages);
-          setGitHubLauncherStepMsg("Restoring saved project...");
+          setGitHubLauncherStepMsg(prepared ? "Opening prepared workspace…" : "Restoring saved project...");
 
+          if (prepared && !await activeApi.hasCheckpointOwnership()) {
+            throw new Error("A newer tab opened the prepared workspace. Reopen the saved workspace.");
+          }
           // Clean workspace transition
           cancelPendingAutoSave();
           localFolderSync.detach();
-          if (activeApi.beginProjectTransition) {
-            await activeApi.beginProjectTransition();
-          }
-
-          // Set target PHP version before restoring project and snapshot
-          const targetPhp = savedProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
-          if (targetPhp && activeApi.setPhpVersion) {
-            await activeApi.setPhpVersion(targetPhp);
-          }
-
-          // Switch project in worker context
-          const nextSession = crypto.randomUUID();
+          const nextSession = prepared?.context.sessionId ?? crypto.randomUUID();
           activeSessionIdRef.current = nextSession;
-          if (activeApi.setCurrentProject) {
-            await activeApi.setCurrentProject(savedProject.id, savedProject.snapshotName, nextSession);
+          if (prepared) {
+            await activeApi.setBaseline({ includeVendor: false }).catch(() => {});
+          } else {
+            await activeApi.beginProjectTransition?.();
+            await activeApi.setCurrentProject?.(savedProject.id, savedProject.snapshotName, nextSession);
+            const targetPhp = savedProject.environment?.phpVersion;
+            await activeApi.endProjectTransition?.({
+              projectId: savedProject.id,
+              sessionId: nextSession,
+              snapshotName: savedProject.snapshotName,
+              phpVersion: targetPhp === "8.3" || targetPhp === "8.4" ? targetPhp : undefined,
+            });
           }
-          await activeApi.loadSnapshot(savedProject.snapshotName);
+          activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
 
           // Restore dependencies if incomplete
           try {
@@ -3074,20 +3297,13 @@ export function App() {
             console.warn("Returning visit dependency restoration warning:", depErr);
           }
 
-          // Ensure clean baseline matching the restored snapshot
-          try {
-            await activeApi.setBaseline({ includeVendor: false });
-          } catch (baseErr) {
-            console.warn("Returning visit baseline save warning:", baseErr);
-          }
-
           activeProjectIdRef.current = savedProject.id;
           setActiveProjectId(savedProject.id);
           setActiveProjectIdState(savedProject.id);
           setProjectName(savedProject.name);
 
           const effectivePath = params.path || savedProject.gitHubRepo?.targetPath || "/";
-          setPreviewPath(effectivePath);
+          navigatePreviewPath(effectivePath);
 
           // Restore workspace tab and load file into editor
           const savedWs = getProjectWorkspaceState(savedProject.id);
@@ -3113,7 +3329,7 @@ export function App() {
           });
 
           // Update last opened timestamp
-          const updatedRecords = existingRecords.map((r) =>
+          const updatedRecords = loadProjectRecords().map((r) =>
             r.id === savedProject.id ? { ...r, lastOpenedAt: Date.now() } : r
           );
           setProjectRecords(updatedRecords);
@@ -3129,9 +3345,6 @@ export function App() {
             disposeStaleMonacoModels(monacoRef.current, nextOpenFiles, editorRef.current?.getModel?.() ?? null, savedProject.id);
           }
 
-          if (activeApi.endProjectTransition) {
-            await activeApi.endProjectTransition().catch(() => {});
-          }
 
           // Await Service Worker readiness before activating workspace screen
           if (typeof navigator !== "undefined" && "serviceWorker" in navigator && !navigator.serviceWorker.controller) {
@@ -3153,8 +3366,7 @@ export function App() {
           setStatus(finalStatus);
 
           // Discover repository configuration with standard precedence (_playground/config.json -> playground.json -> legacy)
-          const wsConfigDiscovery = await discoverPlaygroundConfigFromWorkspace(activeApi).catch(() => null);
-          const parsedPlaygroundCfg = wsConfigDiscovery?.config ?? null;
+          const parsedPlaygroundCfg = prepared?.config ?? (await discoverPlaygroundConfigFromWorkspace(activeApi).catch(() => null))?.config ?? null;
           const loginCfg = parsedPlaygroundCfg?.login ?? null;
           await syncWorkspaceConfigAndNetworking(activeApi, {
             projectId: savedProject.id,
@@ -3183,7 +3395,7 @@ export function App() {
             setView(pv === "editor" ? "code" : pv === "split" ? "split" : "preview");
           }
 
-          if (loginCfg && loginCfg.enabled !== false && loginCfg.strategy === "session") {
+          if (!prepared && loginCfg && loginCfg.enabled !== false && loginCfg.strategy === "session") {
             try {
               const hasLoggedOut = activeApi.isProjectLoggedOut ? await activeApi.isProjectLoggedOut() : false;
               if (!hasLoggedOut) {
@@ -3196,10 +3408,11 @@ export function App() {
           }
 
           updateStage("preview", "completed");
+          if (hostedTrust) bindTrustedPreview({ ...resolution, projectId: savedProject.id, sessionId: nextSession });
           setAppScreen("workspace");
           schedulePreviewReload();
           refreshChanges().catch(() => {});
-          appendLauncherLog(`Returning visit restored successfully. Opening preview at ${effectivePath}`);
+          appendLauncherLog(`${prepared ? "Prepared workspace" : "Returning visit"} ready. Opening preview at ${effectivePath}`);
           return;
         }
       }
@@ -3244,7 +3457,9 @@ export function App() {
       appendLauncherLog(`Project analysis complete: Laravel detected, PHP target: ${analysis.targetPhpVersion || "8.3"}`);
 
       // 6. Prepare clean project identity & workspace transition
-      const newProjectId = generateGitHubProjectId(params.owner, params.repo, resolution.ref, resolution.commitSha);
+      const newProjectId = isDedicatedMode
+        ? generateGitHubProjectId(params.owner, params.repo, resolution.ref, resolution.commitSha)
+        : generateProjectId();
       const snapshotName = generateProjectSnapshotName(newProjectId);
       const nextSession = crypto.randomUUID();
       activeSessionIdRef.current = nextSession;
@@ -3256,7 +3471,7 @@ export function App() {
         await activeApi.beginProjectTransition();
       }
       if (activeApi.setCurrentProject) {
-        await activeApi.setCurrentProject(newProjectId, snapshotName, nextSession);
+        await activeApi.setCurrentProject(newProjectId, snapshotName, nextSession, true);
       }
 
       // 7. Execute ProjectSetupOrchestrator
@@ -3366,6 +3581,7 @@ export function App() {
       if (!res.success) {
         throw new Error(res.error || "Setup failed during execution.");
       }
+      activeApi.getPhpPlatform().then(setPhpPlatform).catch(() => {});
 
       // 8. Apply custom env from .laravel-playground.json if present
       if (config?.env && Object.keys(config.env).length > 0) {
@@ -3389,9 +3605,17 @@ export function App() {
       // 9. Checkpoint fresh snapshot and project dependencies
       updateStage("preview", "running");
       setGitHubLauncherStepMsg("Saving workspace snapshot...");
-      await activeApi.saveSnapshot(snapshotName, { includeVendor: true }).catch(() => {});
+      const expectedOwner = { projectId: newProjectId, sessionId: nextSession };
+      const ownsWorkspace = async () => {
+        const owner = await activeApi.getOwnerProjectId?.();
+        return owner?.projectId === expectedOwner.projectId && owner.sessionId === expectedOwner.sessionId;
+      };
+      const canReleaseNode = isDedicatedMode && nodeRuntime.isReady() && await orch.hasFinishedFrontendSetup() &&
+        await ownsWorkspace().catch(() => false);
+      const snapshotSaved = await activeApi.saveSnapshot(snapshotName, { includeVendor: true }).then(() => true, () => false);
+      let dependenciesSaved = false;
       if (activeApi.saveProjectDependencies) {
-        await activeApi.saveProjectDependencies(newProjectId).catch(() => {});
+        dependenciesSaved = await activeApi.saveProjectDependencies(newProjectId).then(result => result.ok, () => false);
       }
       try {
         await activeApi.setBaseline({ includeVendor: false });
@@ -3468,7 +3692,7 @@ export function App() {
       openFilesRef.current = nextOpenFiles;
       setOpenFiles(nextOpenFiles);
       setSelectedPath(targetFile);
-      setPreviewPath(effectivePath);
+      navigatePreviewPath(effectivePath);
       const targetView = params.view || analysis.playgroundConfig?.preview?.view;
       if (targetView) {
         setView(targetView === "editor" ? "code" : targetView === "split" ? "split" : "preview");
@@ -3489,9 +3713,6 @@ export function App() {
         disposeStaleMonacoModels(monacoRef.current, nextOpenFiles, editorRef.current?.getModel?.() ?? null, newProjectId);
       }
 
-      if (activeApi.endProjectTransition) {
-        await activeApi.endProjectTransition().catch(() => {});
-      }
 
       // Await Service Worker readiness before activating workspace screen
       if (typeof navigator !== "undefined" && "serviceWorker" in navigator && !navigator.serviceWorker.controller) {
@@ -3518,10 +3739,17 @@ export function App() {
       const finalStatus = await activeApi.getStatus();
       setStatus(finalStatus);
 
+      if (isDedicatedMode && nodeRuntime.isReady()) {
+        const stillOwnsWorkspace = await ownsWorkspace().catch(() => false);
+        const released = canReleaseNode && snapshotSaved && dependenciesSaved && stillOwnsWorkspace && await nodeRuntime.dispose();
+        profileNode("setup-release", { canReleaseNode, snapshotSaved, dependenciesSaved, stillOwnsWorkspace, released });
+      }
+
       updateStage("preview", "completed");
       appendLauncherLog(`Setup completed successfully! Opening preview at ${effectivePath}`);
 
       // 11. Transition to Workspace Screen
+      if (hostedTrust) bindTrustedPreview({ ...resolution, projectId: newProjectId, sessionId: nextSession });
       setAppScreen("workspace");
       schedulePreviewReload();
       refreshChanges().catch(() => {});
@@ -3534,6 +3762,8 @@ export function App() {
         prev.map((s) => (s.status === "running" ? { ...s, status: "failed" } : s))
       );
       appendLauncherLog(`[error] Setup aborted: ${errMsg}`);
+    } finally {
+      gitHubLaunchInProgress.current = false;
     }
   }
 
@@ -3561,7 +3791,7 @@ export function App() {
         await refreshProjectName(api);
         const newStatus = await api.getStatus();
         setStatus(newStatus);
-        setPreviewPath("/");
+        navigatePreviewPath("/");
         setFilesIndex(null);
         setSearchResults(null);
         setExplorerKey((k) => k + 1);
@@ -3694,7 +3924,7 @@ export function App() {
       await api.importZip(artifact, { mode: "merge", persistVendor: true });
 
       setStatus(await api.getStatus());
-      setPreviewPath("/");
+      navigatePreviewPath("/");
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
@@ -4015,12 +4245,14 @@ export function App() {
     constraint: string,
     dev: boolean
   ) {
-    if (!api) return;
-    if (activeComposerOp?.status === "running") {
+    if (!api || isSwitchingProjectRef.current || importPreppedProjectRef.current || lostCheckpointOwnership) return;
+    if (composerActionInProgress.current) {
       setComposerPackagesOpen(true);
       return;
     }
 
+    composerActionInProgress.current = true;
+    const session = activeSessionIdRef.current;
     setComposerPackagesError(null);
     setComposerPackagesNotice(null);
     setComposerPackagesBusy(true);
@@ -4050,7 +4282,7 @@ export function App() {
 
     let snapshotName = "";
     try {
-      if (dirty) await saveFile();
+      if (dirtyRef.current && !await saveFile()) throw new Error("Save the current file before changing packages.");
 
       snapshotName = `composer-before-${Date.now()}`;
       emitUiLog("info", `Composer: creating snapshot ${snapshotName}`);
@@ -4077,6 +4309,7 @@ export function App() {
       }
 
       const res = await api.runComposer(args);
+      if (session !== activeSessionIdRef.current) return;
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || res.stdout || `Composer exited with code ${res.exitCode}`);
       }
@@ -4116,6 +4349,7 @@ export function App() {
       }, 4000);
       emitUiLog("info", `Composer: ${verb} ${packageName} completed successfully`, { snapshot: snapshotName });
     } catch (error) {
+      if (session !== activeSessionIdRef.current) return;
       const message = error instanceof Error ? error.message : String(error);
       const diagnosis = diagnoseComposerError(message, "", 1);
 
@@ -4159,7 +4393,8 @@ export function App() {
       setComposerPackagesError(message);
       emitUiLog("error", `Composer ${action} failed`, { package: packageName, error: message });
     } finally {
-      setComposerPackagesBusy(false);
+      composerActionInProgress.current = false;
+      if (session === activeSessionIdRef.current) setComposerPackagesBusy(false);
     }
   }
 
@@ -4210,7 +4445,8 @@ export function App() {
 
     setSnapshotsLoading(true);
     try {
-      await api.saveSnapshot(n);
+      assertManualSnapshotName(n);
+      await api.saveSnapshot(n, { manual: true });
       setSnapshots(await api.listSnapshots());
     } finally {
       setSnapshotsLoading(false);
@@ -4240,52 +4476,37 @@ export function App() {
     if (isDedicatedMode) throw new Error("Project duplication is disabled in dedicated deployment mode.");
     if (!api) throw new Error("Runtime is not initialized.");
 
-    const source = duplicateSourceProject || projectRecords.find((p) => p.id === activeProjectId);
-    const isCurrentActive = source ? source.id === activeProjectId : true;
-
-    // 1. If duplicating current active project and dirty, save pending file first
-    if (isCurrentActive && dirty) {
-      await saveFile();
+    const source = duplicateSourceProject || loadProjectRecords().find(record => record.id === activeProjectIdRef.current);
+    if (!source || !loadProjectRecords().some(record => record.id === source.id)) throw new Error("Source project not found.");
+    const isCurrentActive = source.id === activeProjectIdRef.current;
+    if (isCurrentActive && dirtyRef.current && !await saveFile()) {
+      throw new Error("Save the current file before duplicating this project.");
     }
 
     setIsDuplicatingProject(true);
     setDuplicateError(null);
 
     try {
-      const snapKey = "snap-" + Date.now();
-      const newId = snapKey;
-
-      if (isCurrentActive) {
-        await api.saveSnapshot(snapKey);
-        if (source?.id) {
-          cloneProjectWorkspaceState(source.id, newId);
-        }
-      } else if (source?.snapshotName && api.duplicateSnapshot) {
-        await api.duplicateSnapshot(source.snapshotName, snapKey);
-        cloneProjectWorkspaceState(source.id, newId);
-      } else if (source?.snapshotName) {
-        await api.saveSnapshot(snapKey);
-        cloneProjectWorkspaceState(source.id, newId);
-      } else {
-        await api.saveSnapshot(snapKey);
-        if (source?.id) {
-          cloneProjectWorkspaceState(source.id, newId);
-        }
-      }
-
-      const currentRecords = loadProjectRecords();
+      const newId = generateProjectId();
+      const createdAt = Date.now();
       const newRecord: ProjectRecord = {
         id: newId,
         name: newName,
-        snapshotName: snapKey,
-        lastOpenedAt: Date.now(),
-        createdAt: Date.now(),
-        environment: source?.environment
+        snapshotName: generateProjectSnapshotName(newId),
+        lastOpenedAt: createdAt,
+        createdAt,
+        environment: source.environment,
       };
-
-      const updated = [newRecord, ...currentRecords.filter((p) => p.id !== newId)];
-      saveProjectRecords(updated);
-      setProjectRecords(updated);
+      await api.duplicateProjectCheckpoint({
+        projectId: source.id,
+        snapshotName: source.snapshotName || generateProjectSnapshotName(source.id),
+        sessionId: isCurrentActive ? activeSessionIdRef.current : undefined,
+      }, {
+        id: crypto.randomUUID(), kind: "add", record: newRecord,
+        workspace: isCurrentActive ? { openFiles, activeFile: selectedPath, previewPath } : getProjectWorkspaceState(source.id) ?? undefined,
+      });
+      await reconcileProjectCheckpointRecords();
+      setProjectRecords(loadProjectRecords());
       await refreshSnapshots();
 
       const created = { id: newRecord.id, name: newName };
@@ -4305,13 +4526,35 @@ export function App() {
   }
 
   async function handleSwitchProject(targetId: string) {
+    if (isSwitchingProjectRef.current || importPreppedProjectRef.current || isDeletingProjectRef.current) return;
+    if (lostCheckpointOwnership && unsavedFiles().size) {
+      window.alert("Copy your unsaved files before leaving this workspace.");
+      return;
+    }
+    const release = isBuildingRef.current ? null : nodeRuntime.reserveProjectSwitch();
+    if (!release) {
+      window.alert("Wait for the active Node command or build to finish before switching projects.");
+      return;
+    }
+    try {
+      if (composerActionInProgress.current || await apiRef.current?.isPhpBusy()) {
+        window.alert("Wait for the active PHP command or runtime change to finish before switching projects.");
+        return;
+      }
+      await switchProject(targetId);
+    } finally {
+      release();
+    }
+  }
+
+  async function switchProject(targetId: string) {
     if (isDedicatedMode) return;
     if (isSwitchingProjectRef.current) return;
     if (!api) return;
     if (targetId === activeProjectId && appScreen === "workspace") return;
 
     const allRecords = loadProjectRecords();
-    const targetProject = allRecords.find((p) => p.id === targetId) || projectRecords.find((p) => p.id === targetId);
+    const targetProject = allRecords.find((p) => p.id === targetId);
     if (!targetProject) return;
 
     isSwitchingProjectRef.current = true;
@@ -4324,7 +4567,7 @@ export function App() {
     cancelPendingAutoSave();
     if (dirtyRef.current) {
       try {
-        await saveFile();
+        if (!await saveFile()) throw new Error("The current project has an unsaved file.");
       } catch (saveErr) {
         console.error("Could not save dirty file before switching projects:", saveErr);
         isSwitchingProjectRef.current = false;
@@ -4332,82 +4575,73 @@ export function App() {
         return;
       }
     }
+    const editor = editorRef.current;
+    editor?.updateOptions({ readOnly: true });
+    if (unsavedFiles().size) {
+      editor?.updateOptions({ readOnly: false });
+      isSwitchingProjectRef.current = false;
+      window.alert("Save the other unsaved files before switching projects.");
+      return;
+    }
     revisionTrackerRef.current.bumpWorkspaceEpoch();
     await revisionTrackerRef.current.awaitInFlightSaves();
 
-    // 2. Checkpoint previous project source files before switching
-    const currentRecord = allRecords.find((p) => p.id === previousProjectId);
-    if (currentRecord) {
-      const snapName = currentRecord.snapshotName || `proj-snap-${currentRecord.id}`;
-      try {
-        await api.saveSnapshot(snapName, { includeVendor: false });
-        currentRecord.snapshotName = snapName;
-        currentRecord.lastOpenedAt = Date.now();
-        saveProjectWorkspaceState(currentRecord.id, {
-          openFiles,
-          activeFile: selectedPath,
-          previewPath
-        });
-        saveProjectRecords(allRecords);
-      } catch (snapErr) {
-        console.warn("Checkpoint before switch warning:", snapErr);
-      }
-
-      try {
-        if (api.saveProjectDependencies) {
-          await api.saveProjectDependencies(currentRecord.id);
-        }
-      } catch (depSaveErr) {
-        console.warn("Checkpoint project dependencies before switch warning:", depSaveErr);
-      }
-    }
-
-    // 3. Suspend background persistence and lock transition in worker
-    if (api.beginProjectTransition) {
-      await api.beginProjectTransition();
-    }
-
-    // 4. Now activate next session ID for the incoming project
-    const nextSessionId = crypto.randomUUID();
-    activeSessionIdRef.current = nextSessionId;
-
-    updateFileBuffers(() => ({}));
-    updateExternalConflicts(() => ({}));
-    localFolderSync.detach();
-
-    // Reset UI state synchronously so stale editor, explorer, and preview state is never visible during transition
-    setOpenFiles([]);
-    openFilesRef.current = [];
-    setSelectedPath("");
-    selectedPathRef.current = "";
-    setText("");
-    textRef.current = "";
-    setDirty(false);
-    dirtyRef.current = false;
-    setFilesIndex(null);
-    setSearchResults(null);
-    setActiveFloatingPanel(null);
-    setApiTesterOpen(false);
-
-    // Set screen to initializing with sequential 6 stages
-    const initialStages: InitStage[] = [
-      { id: "metadata", label: "Load project metadata", status: "running" },
-      { id: "runtime", label: "Initialize or prepare PHP runtime when required", status: "pending" },
-      { id: "files", label: "Restore project files and database", status: "pending" },
-      { id: "dependencies", label: "Restore project-specific dependencies and frontend assets when required", status: "pending" },
-      { id: "editor", label: "Prepare Editor and Preview", status: "pending" },
-      { id: "workspace", label: "Open workspace", status: "pending" }
-    ];
-    setSwitchStages(initialStages);
-    setSwitchProgress({ label: "Loading project metadata", pct: null, supportingDetail: null });
-    setInitActionType("switch");
-    setInitProjectName(targetProject.name);
-    setInitError(null);
-    setAppScreen("initializing");
-
     let currentStageId = "metadata";
-
+    let transitionStarted = false;
     try {
+      // 2. Checkpoint previous project source files before switching
+      const previousOwner = await api.getOwnerProjectId?.();
+      const currentRecord = appScreen === "workspace" && previousOwner?.sessionId === activeSessionIdRef.current
+        ? allRecords.find(record => record.id === previousProjectId && record.id === previousOwner.projectId)
+        : undefined;
+      if (currentRecord && await api.hasCheckpointOwnership()) {
+        const snapName = currentRecord.snapshotName || generateProjectSnapshotName(currentRecord.id);
+        await api.saveSnapshot(snapName, { includeVendor: false });
+        saveProjectWorkspaceState(currentRecord.id, { openFiles, activeFile: selectedPath, previewPath });
+      }
+
+      // 3. Suspend background persistence and lock transition in worker
+      await api.beginProjectTransition?.();
+      transitionStarted = true;
+
+      // 4. Now activate next session ID for the incoming project
+      const nextSessionId = crypto.randomUUID();
+      activeSessionIdRef.current = nextSessionId;
+
+      updateFileBuffers(() => ({}));
+      updateExternalConflicts(() => ({}));
+      localFolderSync.detach();
+
+      // Reset UI state synchronously so stale editor, explorer, and preview state is never visible during transition
+      setOpenFiles([]);
+      openFilesRef.current = [];
+      setSelectedPath("");
+      selectedPathRef.current = "";
+      setText("");
+      textRef.current = "";
+      setDirty(false);
+      dirtyRef.current = false;
+      setFilesIndex(null);
+      setSearchResults(null);
+      setActiveFloatingPanel(null);
+      setApiTesterOpen(false);
+
+      // Set screen to initializing with sequential 6 stages
+      const initialStages: InitStage[] = [
+        { id: "metadata", label: "Load project metadata", status: "running" },
+        { id: "runtime", label: "Initialize or prepare PHP runtime when required", status: "pending" },
+        { id: "files", label: "Restore project files and database", status: "pending" },
+        { id: "dependencies", label: "Restore project-specific dependencies and frontend assets when required", status: "pending" },
+        { id: "editor", label: "Prepare Editor and Preview", status: "pending" },
+        { id: "workspace", label: "Open workspace", status: "pending" }
+      ];
+      setSwitchStages(initialStages);
+      setSwitchProgress({ label: "Loading project metadata", pct: null, supportingDetail: null });
+      setInitActionType("switch");
+      setInitProjectName(targetProject.name);
+      setInitError(null);
+      setAppScreen("initializing");
+
       // 1. Load project metadata
       currentStageId = "metadata";
 
@@ -4424,18 +4658,9 @@ export function App() {
 
       // 2. Initialize or prepare PHP runtime when required
       currentStageId = "runtime";
-      await nodeRuntime.cleanProject().catch(() => {});
-      const targetPhp = targetProject.environment?.phpVersion as "8.3" | "8.4" | undefined;
-      if (targetPhp && (targetPhp === "8.3" || targetPhp === "8.4") && api.setPhpVersion) {
-        setSwitchProgress({ label: `Preparing PHP ${targetPhp} runtime`, pct: null, supportingDetail: null });
-        try {
-          await api.setPhpVersion(targetPhp);
-          api.getPhpPlatform().then(setPhpPlatform).catch(() => {});
-        } catch (phpErr) {
-          console.warn("Could not set PHP version during project switch:", phpErr);
-        }
-      }
-      await api.getStatus();
+      await nodeRuntime.cleanProject();
+      const requestedPhp = targetProject.environment?.phpVersion;
+      const targetPhp = requestedPhp === "8.3" || requestedPhp === "8.4" ? requestedPhp : undefined;
 
       setSwitchStages((prev) =>
         prev?.map((s) =>
@@ -4459,7 +4684,10 @@ export function App() {
       }
 
       if (snapshotExists) {
-        await api.loadSnapshot(targetSnapCandidate);
+        await api.endProjectTransition({
+          projectId: targetProject.id, snapshotName: targetSnapCandidate, sessionId: nextSessionId, phpVersion: targetPhp,
+        });
+        api.getPhpPlatform().then(setPhpPlatform).catch(() => {});
       } else if (targetProject.projectType === "local-folder") {
         const stored = await getLocalFolderHandle(targetProject.id).catch(() => null);
         if (!stored || !stored.handle) {
@@ -4488,9 +4716,11 @@ export function App() {
           if (userFiles.length === 0) {
             throw new Error(`Folder import completed but no project files were found in "${stored.folderName}".`);
           }
-          await api.saveSnapshot(targetSnapCandidate, { includeVendor: false }).catch(() => {});
+          await api.saveSnapshot(targetSnapCandidate, { includeVendor: false });
+          await api.endProjectTransition({
+            projectId: targetProject.id, snapshotName: targetSnapCandidate, sessionId: nextSessionId, phpVersion: targetPhp,
+          });
           targetProject.snapshotName = targetSnapCandidate;
-          saveProjectRecords(allRecords);
         } else {
           // Fail into recoverable error state so user can grant permission via UI without destroying project
           throw new Error(
@@ -4570,13 +4800,28 @@ export function App() {
 
       // 5. Prepare Editor and Preview
       currentStageId = "editor";
-      targetProject.lastOpenedAt = Date.now();
+      if (api.getOwnerProjectId) {
+        const owner = await api.getOwnerProjectId();
+        if (owner.projectId !== targetProject.id) {
+          throw new Error(
+            `Workspace activation blocked: Worker filesystem owner mismatch. Expected "${targetProject.id}", but filesystem is owned by "${owner.projectId}".`
+          );
+        }
+        if (owner.sessionId !== nextSessionId) {
+          throw new Error(
+            `Workspace activation blocked: Session mismatch. Expected "${nextSessionId}", but filesystem session is "${owner.sessionId}".`
+          );
+        }
+      }
+
+      const latestRecords = loadProjectRecords();
+      if (!latestRecords.some(record => record.id === targetProject.id)) throw new Error("This project was deleted during activation.");
+      const updatedRecords = latestRecords.map(record => record.id === targetProject.id
+        ? { ...record, snapshotName: targetProject.snapshotName, lastOpenedAt: Date.now() }
+        : record);
       setActiveProjectId(targetProject.id);
       setActiveProjectIdState(targetProject.id);
       activeProjectIdRef.current = targetProject.id;
-      const updatedRecords = allRecords.map((r) =>
-        r.id === targetProject.id ? { ...r, lastOpenedAt: Date.now() } : r
-      );
       saveProjectRecords(updatedRecords);
       setProjectRecords(updatedRecords);
       setProjectName(targetProject.name);
@@ -4590,9 +4835,9 @@ export function App() {
       openFilesRef.current = nextOpenFiles;
       setOpenFiles(nextOpenFiles);
       if (targetWs?.previewPath) {
-        setPreviewPath(targetWs.previewPath);
+        navigatePreviewPath(targetWs.previewPath);
       } else {
-        setPreviewPath("/");
+        navigatePreviewPath("/");
       }
       setFilesIndex(null);
       setSearchResults(null);
@@ -4614,23 +4859,7 @@ export function App() {
       );
       setSwitchProgress({ label: "Opening workspace", pct: 100, supportingDetail: null });
 
-      // 6. Open workspace & Cross-System Ownership Verification Gate
       currentStageId = "workspace";
-
-      if (api.getOwnerProjectId) {
-        const owner = await api.getOwnerProjectId();
-        if (owner.projectId !== targetProject.id) {
-          throw new Error(
-            `Workspace activation blocked: Worker filesystem owner mismatch. Expected "${targetProject.id}", but filesystem is owned by "${owner.projectId}".`
-          );
-        }
-        if (owner.sessionId !== nextSessionId) {
-          throw new Error(
-            `Workspace activation blocked: Session mismatch. Expected "${nextSessionId}", but filesystem session is "${owner.sessionId}".`
-          );
-        }
-      }
-
       setSwitchStages((prev) =>
         prev?.map((s) => (s.id === "workspace" ? { ...s, status: "completed" } : s)) || null
       );
@@ -4650,13 +4879,23 @@ export function App() {
     } catch (err) {
       if (projectSwitchEpochRef.current !== switchEpoch) return;
       console.error("Failed to switch project:", err);
+      const message = err instanceof Error ? err.message : "Failed to switch project.";
+      if (!transitionStarted) {
+        window.alert(message);
+        return;
+      }
+      setInitActionType("switch");
+      setInitProjectName(targetProject.name);
+      setAppScreen("initializing");
       // Mark failed stage
       setSwitchStages((prev) =>
         prev?.map((s) => (s.id === currentStageId ? { ...s, status: "failed" } : s)) || null
       );
-      setInitError(err instanceof Error ? err.message : "Failed to switch project.");
+      setInitError(message);
     } finally {
       if (projectSwitchEpochRef.current === switchEpoch) {
+        editor?.updateOptions({ readOnly: false });
+        if (editorRef.current !== editor) editorRef.current?.updateOptions({ readOnly: false });
         isSwitchingProjectRef.current = false;
       }
     }
@@ -4666,7 +4905,7 @@ export function App() {
     if (isDedicatedMode) return;
     if (!activeProjectId) return;
     try {
-      const { updatedRecords, updatedProject } = renameProject(projectRecords, activeProjectId, newName);
+      const { updatedRecords, updatedProject } = renameProject(loadProjectRecords(), activeProjectId, newName);
       setProjectRecords(updatedRecords);
       setProjectName(updatedProject.name);
     } catch (err) {
@@ -4692,16 +4931,10 @@ export function App() {
     if (isDedicatedMode) return;
     if (isDeletingProjectRef.current) return;
     if (isSwitchingProjectRef.current) return;
-
-    // 1. Prevent background saves or restore operations for this project
-    if (autoSaveTimerRef.current) {
-      window.clearTimeout(autoSaveTimerRef.current);
-      autoSaveTimerRef.current = null;
-    }
-    setAutoSaveStatus("saved");
+    if (targetId === activeProjectIdRef.current) await requireWorkspaceIdle();
 
     const allRecords = loadProjectRecords();
-    const targetRecord = allRecords.find((p) => p.id === targetId) || projectRecords.find((p) => p.id === targetId);
+    const targetRecord = allRecords.find((p) => p.id === targetId);
 
     if (!targetRecord) {
       const err = new Error("Project not found or already deleted.");
@@ -4709,36 +4942,22 @@ export function App() {
       throw err;
     }
 
-    const wasActive = targetRecord.id === activeProjectId;
-    if (wasActive) {
-      setDirty(false);
-    }
+    const wasActive = targetRecord.id === (activeProjectIdRef.current || getActiveProjectId());
 
     isDeletingProjectRef.current = true;
     setIsDeletingProject(true);
     setDeleteError(null);
 
     try {
-      // 2. Clean up associated snapshots safely & idempotently
-      if (api) {
-        const snapCandidates = getProjectSnapshotCandidates(targetRecord);
-
-        for (const snapName of snapCandidates) {
-          try {
-            await api.deleteSnapshot(snapName);
-          } catch (snapErr) {
-            console.warn(`[DeleteProject] Snapshot cleanup notice for "${snapName}":`, snapErr);
-          }
-        }
-        try {
-          await api.deleteSnapshot(`proj-vendor-${targetRecord.id}`);
-        } catch {
-          // ignore
-        }
+      const checkpoints = getProjectSnapshotCandidates(targetRecord);
+      if (allRecords.some(record => record.id !== targetId &&
+          getProjectSnapshotCandidates(record).some(name => checkpoints.includes(name)))) {
+        throw new Error("Another project uses this checkpoint name. The shared checkpoint was kept.");
       }
+      const runtime = api || await getPlaygroundApi();
+      await runtime.deleteProjectCheckpoints(targetId, checkpoints);
+      await reconcileProjectCheckpointRecords();
 
-      // 3. Clean up project-specific workspace state and notification state
-      removeProjectWorkspaceState(targetRecord.id);
       if (typeof window !== "undefined" && window.localStorage) {
         window.localStorage.removeItem(`lp_auto_refresh_${targetRecord.id}`);
         window.localStorage.removeItem(`lp_auto_build_${targetRecord.id}`);
@@ -4754,84 +4973,33 @@ export function App() {
         localFolderSync.detach();
       }
 
-      // 4. Update the project list
-      const remaining = removeProjectRecord(allRecords, targetRecord.id);
+      const remaining = loadProjectRecords();
       setProjectRecords(remaining);
-
-      // 5. Active project handling
       if (wasActive) {
+        await runtime.beginProjectTransition?.();
         cancelPendingAutoSave();
         revisionTrackerRef.current.bumpWorkspaceEpoch();
         await revisionTrackerRef.current.awaitInFlightSaves();
+        dirtyRef.current = false;
+        setDirty(false);
         updateFileBuffers(() => ({}));
         updateExternalConflicts(() => ({}));
-        if (remaining.length > 0) {
-          // Switch to the next most recently opened project
-          const nextProject = [...remaining].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
-          setActiveProjectId(nextProject.id);
-          setActiveProjectIdState(nextProject.id);
-          setProjectName(nextProject.name);
+        await nodeRuntime.cleanProject();
 
-          if (api) {
-            const existingSnapshots = await api.listSnapshots().catch(() => []);
-            const nextSnapCandidate = nextProject.snapshotName || generateProjectSnapshotName(nextProject.id);
-            const snapExists = existingSnapshots.some((s) => s.name === nextSnapCandidate);
-
-            if (snapExists) {
-              await api.loadSnapshot(nextSnapCandidate);
-            } else {
-              // Safe fallback: reset cleanly for next project and checkpoint fresh
-              await api.reset();
-              await api.saveSnapshot(nextSnapCandidate).catch(() => {});
-              nextProject.snapshotName = nextSnapCandidate;
-              saveProjectRecords(remaining);
-            }
-
-            await nodeRuntime.cleanProject().catch(() => {});
-            setStatus(await api.getStatus());
-            const targetWs = getProjectWorkspaceState(nextProject.id);
-            const targetFile = targetWs?.activeFile || "/workspace/routes/web.php";
-            setOpenFiles(targetWs?.openFiles && targetWs.openFiles.length > 0 ? targetWs.openFiles : [targetFile]);
-            setPreviewPath(targetWs?.previewPath || "/");
-            setFilesIndex(null);
-            setSearchResults(null);
-            setExplorerKey((k) => k + 1);
-            setIframeKey((k) => k + 1);
-            await loadFile(api, targetFile, { discardCurrentBuffer: true, setAsOnlyTab: true });
-            refreshChanges().catch(() => {});
-            syncWorkspaceConfigAndNetworking(api, { projectId: nextProject.id }).catch(() => {});
-            schedulePreviewReload();
-            const cachedNextBrand = await getCachedProjectBranding(nextProject.id).catch(() => null);
-            if (cachedNextBrand) {
-              setActiveBranding(cachedNextBrand);
-            } else {
-              resolveBrandingFromWorkspace({
-                api,
-                deploymentConfig,
-                projectId: nextProject.id,
-                fallbackProjectName: nextProject.name,
-              })
-                .then(setActiveBranding)
-                .catch(() => setActiveBranding(DEFAULT_PLAYGROUND_BRANDING));
-            }
-          }
+        const nextProject = getRecentProjects(remaining, "")[0];
+        if (nextProject) {
+          await startInitialization("continue", nextProject);
         } else {
-          // No remaining projects: clear active references and return to Welcome screen
+          await runtime.setCurrentProject?.("");
           setActiveBranding(DEFAULT_PLAYGROUND_BRANDING);
           setActiveRepoNetworking(null);
           setNetworkLogs([]);
+          activeProjectIdRef.current = null;
           setActiveProjectIdState(null);
-          if (typeof window !== "undefined" && window.localStorage) {
-            window.localStorage.removeItem(STORAGE_KEY_ACTIVE_PROJECT_ID);
-          }
-          if (api) {
-            await api.reset();
-            await nodeRuntime.cleanProject().catch(() => {});
-          }
           setProjectName("Laravel");
           setOpenFiles(["/workspace/routes/web.php"]);
           setSelectedPath("/workspace/routes/web.php");
-          setPreviewPath("/");
+          navigatePreviewPath("/");
           setFilesIndex(null);
           setSearchResults(null);
           setExplorerKey((k) => k + 1);
@@ -4839,10 +5007,7 @@ export function App() {
           setAppScreen("welcome");
         }
       }
-
-      if (api) {
-        await refreshSnapshots().catch(() => {});
-      }
+      await refreshSnapshots().catch(() => {});
 
       // 6. Complete and close modal
       setDeleteModalOpen(false);
@@ -4864,8 +5029,8 @@ export function App() {
     if (!targetId) return;
     try {
       await handleDeleteProject(targetId);
-    } catch {
-      // Handled and displayed inline via deleteError state
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "Failed to delete project.");
     }
   }
 
@@ -4929,7 +5094,7 @@ export function App() {
       setActiveProjectId(newId);
       setActiveProjectIdState(newId);
       if (a.setCurrentProject) {
-        await a.setCurrentProject(newId, snapshotName, nextSession);
+        await a.setCurrentProject(newId, snapshotName, nextSession, true);
       }
 
       setInitLogs((prev) => [
@@ -4939,7 +5104,7 @@ export function App() {
 
       const targetPhp = inspection.targetPhpVersion || "8.3";
       await a.reset({ laravelVersion: "12.x", phpVersion: targetPhp });
-      nodeRuntime.cleanProject().catch(() => {});
+      await nodeRuntime.cleanProject();
 
       const newRecord: ProjectRecord = {
         id: newId,
@@ -5012,7 +5177,7 @@ export function App() {
 
       setOpenFiles([defaultFile]);
       setSelectedPath(defaultFile);
-      setPreviewPath("/");
+      navigatePreviewPath("/");
       saveProjectWorkspaceState(newId, {
         openFiles: [defaultFile],
         activeFile: defaultFile,
@@ -5108,22 +5273,34 @@ export function App() {
     }
   }
 
+  function assertManualSnapshotName(name: string): void {
+    const normalized = (value: string) => value.trim().replace(/\s+/g, " ").slice(0, 80);
+    const snapshotName = normalized(name);
+    if (hasReservedSnapshotPrefix(snapshotName)) throw new Error("Snapshot names cannot start with proj-snap- or proj-vendor-.");
+    if (loadProjectRecords().some(record => getProjectSnapshotCandidates(record).some(candidate => normalized(candidate) === snapshotName))) {
+      throw new Error("This checkpoint belongs to a project. Use the project controls to manage it.");
+    }
+  }
+
   async function restoreSnapshot(name: string, backupCurrent: boolean = false) {
     if (!api) return;
+    assertManualSnapshotName(name);
+    await requireWorkspaceIdle(api);
     setSnapshotsLoading(true);
+    const editor = editorRef.current;
+    editor?.updateOptions({ readOnly: true });
     try {
       cancelPendingAutoSave();
 
       // 1. If backup requested, save current state before restoring
       if (backupCurrent) {
-        if (dirtyRef.current) await saveFile();
+        if ((dirtyRef.current && !await saveFile()) || unsavedFiles().size) {
+          throw new Error("Save or resolve your unsaved files before backing up and restoring this snapshot.");
+        }
         const existingNames = snapshots.map((s) => s.name);
         const backupName = generateDefaultSnapshotName(existingNames);
         await api.saveSnapshot(backupName);
         setSnapshots(await api.listSnapshots());
-      } else if (dirtyRef.current) {
-        dirtyRef.current = false;
-        setDirty(false);
       }
 
       // Invalidate any pending/in-flight saves before restoring snapshot onto disk
@@ -5131,7 +5308,7 @@ export function App() {
       await revisionTrackerRef.current.awaitInFlightSaves();
 
       // 2. Clear any pending node runtime state
-      nodeRuntime.cleanProject().catch(() => {});
+      await nodeRuntime.cleanProject();
 
       // 3. Load snapshot
       await api.loadSnapshot(name);
@@ -5143,7 +5320,7 @@ export function App() {
       // 4. Reload workspace UI & filesystem
       await refreshProjectName(api);
       setStatus(await api.getStatus());
-      setPreviewPath("/");
+      navigatePreviewPath("/");
       setFilesIndex(null);
       setSearchResults(null);
       setExplorerKey((k) => k + 1);
@@ -5169,6 +5346,7 @@ export function App() {
       // 7. Refresh snapshots list
       setSnapshots(await api.listSnapshots());
     } finally {
+      editor?.updateOptions({ readOnly: false });
       setSnapshotsLoading(false);
     }
   }
@@ -5177,6 +5355,7 @@ export function App() {
     if (!api) return;
     setSnapshotsLoading(true);
     try {
+      assertManualSnapshotName(name);
       await api.deleteSnapshot(name);
       setSnapshots(await api.listSnapshots());
     } finally {
@@ -5188,13 +5367,9 @@ export function App() {
     if (!api) return;
     setSnapshotsLoading(true);
     try {
+      assertManualSnapshotName(oldName);
+      assertManualSnapshotName(newName);
       await api.renameSnapshot(oldName, newName);
-      // Update any matching project record
-      const rec = projectRecords.find((p) => p.snapshotName === oldName);
-      if (rec) {
-        rec.snapshotName = newName;
-        saveProjectRecords(projectRecords);
-      }
       setSnapshots(await api.listSnapshots());
     } finally {
       setSnapshotsLoading(false);
@@ -5296,7 +5471,8 @@ export function App() {
   }
 
   useEffect(() => {
-    if (!api) return;
+    // Change tracking reads the PHP filesystem, which is prepared by the project operation.
+    if (!api || appScreen !== "workspace") return;
     refreshChanges().catch(() => {});
 
     let timer: any = null;
@@ -5328,7 +5504,7 @@ export function App() {
       if (timer) clearTimeout(timer);
       unsub();
     };
-  }, [api, activeProjectId]);
+  }, [api, activeProjectId, appScreen]);
 
   useEffect(() => {
     const onActive = (e: Event) => {
@@ -5424,7 +5600,7 @@ export function App() {
   }, [status?.boot?.phase]);
 
   useEffect(() => {
-    if (!api) return;
+    if (!api || appScreen !== "workspace") return;
     let cancelled = false;
 
     const poll = async () => {
@@ -5443,17 +5619,18 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, appScreen]);
 
   useEffect(() => {
     if (!api) return;
     if (!status?.installedLaravel) return;
     if (filesIndex) return;
-    api
-      .allFiles()
-      .then((paths) => setFilesIndex(paths))
-      .catch(() => setFilesIndex([]));
-  }, [api, filesIndex, status?.installedLaravel]);
+    let current = true;
+    api.allFiles()
+      .then(paths => { if (current) setFilesIndex(paths); })
+      .catch(() => { if (current) setFilesIndex([]); });
+    return () => { current = false; };
+  }, [api, filesIndex, status?.installedLaravel, renderedSession]);
 
   useEffect(() => {
     if (!api) return;
@@ -5546,7 +5723,7 @@ export function App() {
       coordinator.destroy();
       coordinatorRef.current = null;
     };
-  }, [api, activeProjectId, autoRefreshEnabled, autoBuildEnabled]);
+  }, [api, activeProjectId, appScreen, autoRefreshEnabled, autoBuildEnabled, importOpen, snapshotsLoading, lostCheckpointOwnership]);
 
   function handleToggleAutoRefresh(enabled: boolean) {
     setAutoRefreshEnabled(enabled);
@@ -5949,11 +6126,12 @@ export function App() {
     if (!quickOpenOpen) return;
     self.setTimeout(() => quickOpenRef.current?.focus(), 0);
     if (!api || filesIndex) return;
-    api
-      .allFiles()
-      .then((paths) => setFilesIndex(paths))
-      .catch(() => setFilesIndex([]));
-  }, [api, filesIndex, quickOpenOpen]);
+    let current = true;
+    api.allFiles()
+      .then(paths => { if (current) setFilesIndex(paths); })
+      .catch(() => { if (current) setFilesIndex([]); });
+    return () => { current = false; };
+  }, [api, filesIndex, quickOpenOpen, renderedSession]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -6007,13 +6185,11 @@ export function App() {
     (!import.meta.env.DEV || !swControllerUrl || swControllerUrl.endsWith("/sw-dev.js"));
   const swStale = import.meta.env.DEV && !!navigator.serviceWorker?.controller && !!swControllerUrl && !swControllerUrl.endsWith("/sw-dev.js");
 
-  const prevSwControlledRef = useRef(swControlled);
   useEffect(() => {
-    if (!prevSwControlledRef.current && swControlled && previewUrl) {
-      setIframeKey((k) => k + 1);
-    }
-    prevSwControlledRef.current = swControlled;
-  }, [swControlled, previewUrl]);
+    if (view === "code") setPreviewSourcePath(previewPath);
+  }, [view, previewPath]);
+
+  const previewSource = swControlled ? toPreviewHref(previewSourcePath) : null;
 
   useEffect(() => {
     if (!swControlled) return;
@@ -6084,6 +6260,10 @@ export function App() {
           progressPct={gitHubLauncherProgress}
           error={gitHubLauncherError}
           logs={gitHubLauncherLogs}
+          onUseSource={preparedAbort ? () => {
+            preparedAbort.abort();
+            setPreparedAbort(null);
+          } : undefined}
           onRetry={() => {
             if (gitHubLauncherParams) {
               launchGitHubProject(gitHubLauncherParams);
@@ -6124,7 +6304,7 @@ export function App() {
             }}
             onRenameProject={(id, newName) => {
               try {
-                const { updatedRecords } = renameProject(projectRecords, id, newName);
+                const { updatedRecords } = renameProject(loadProjectRecords(), id, newName);
                 setProjectRecords(updatedRecords);
                 if (activeProjectId === id) {
                   setProjectName(newName);
@@ -6158,9 +6338,7 @@ export function App() {
             onPrepareImport={handlePrepareImport}
             onImport={(file, options) => importZip(file, options).catch(() => {})}
             onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-            onSetupComplete={(file, projectId) => {
-              handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-            }}
+            onSetupComplete={(file, projectId) => handleImportComplete(file?.name || importInitialFile?.name, projectId)}
           />
 
           <DuplicateProjectModal
@@ -6323,7 +6501,7 @@ export function App() {
           }
           onOpenExport={features.exportProject ? () => setExportOpen(true) : undefined}
           onOpenSettings={features.configSettings ? () => setSiteSettingsOpen(true) : undefined}
-          saveStatus={autoSaveStatus === "saving" ? "saving" : dirty ? "unsaved" : "saved"}
+          saveStatus={autoSaveStatus === "saving" || autoSaveStatus === "failed" ? autoSaveStatus : dirty ? "unsaved" : "saved"}
           dirty={dirty}
           onSave={() => {
             if (dirty) saveFile().catch(() => {});
@@ -6373,6 +6551,14 @@ export function App() {
         />
       ) : null}
 
+      {lostCheckpointOwnership ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 bg-amber-50 px-4 py-2 text-sm text-amber-950">
+          <span>Another tab took over saving for this workspace. Edits in this tab are unsaved.</span>
+          <button type="button" className="underline" onClick={() => void copyUnsavedFiles()}>Copy unsaved edits</button>
+          <button type="button" className="underline" onClick={() => void reopenLatestWorkspace()}>Reopen saved workspace</button>
+        </div>
+      ) : null}
+
       {/* Background Preview & Workspace Area */}
       <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
         {/* Backdrop for preview mode files drawer */}
@@ -6398,12 +6584,19 @@ export function App() {
                 api={api}
                 selectedPath={selectedPath}
                 projectId={activeProjectId || "default"}
+                sessionId={renderedSession}
                 projectName={projectName}
                 dirtyFiles={dirtyFiles}
-                onSelectFile={(p) => openFile(p).catch(() => {})}
-                onFsChanged={() => setFilesIndex(null)}
-                onRenamePath={(fromPath, toPath) => renameOpenFile(fromPath, toPath)}
-                onDeletePath={(path) => deleteOpenPath(path)}
+                onSelectFile={(p) => { if (renderedSession === activeSessionIdRef.current) void openFile(p).catch(() => {}); }}
+                onFsChanged={() => { if (renderedSession === activeSessionIdRef.current) setFilesIndex(null); }}
+                onRenamePath={async (fromPath, toPath) => {
+                  if (renderedSession !== activeSessionIdRef.current) throw new Error("This file belongs to an inactive workspace.");
+                  await renameOpenFile(fromPath, toPath);
+                }}
+                onDeletePath={async (path) => {
+                  if (renderedSession !== activeSessionIdRef.current) throw new Error("This file belongs to an inactive workspace.");
+                  await deleteOpenPath(path);
+                }}
                 onCollapse={() => setFilesOpen(false)}
                 onOpenChanges={() => {
                   setChangesOpen(true);
@@ -6540,6 +6733,7 @@ export function App() {
                   value={text}
                   onMount={(editor, monaco) => {
                     editorRef.current = editor;
+                    if (isSwitchingProjectRef.current) editor.updateOptions({ readOnly: true });
                     monacoRef.current = monaco;
                     (window as any).__lpEditor = editor;
                     (window as any).__lpMonaco = monaco;
@@ -6701,36 +6895,11 @@ export function App() {
                   <>
                     <iframe
                       key={iframeKey}
-                      ref={iframeRef}
+                      ref={attachPreviewFrame}
                       className="h-full w-full bg-white border-0"
-                      src={swControlled && toPreviewHref(previewPath) ? toPreviewHref(previewPath)! : "about:blank"}
+                      src={previewSource ?? "about:blank"}
                       title="preview"
-                      onLoad={() => {
-                        try {
-                          const w = iframeRef.current?.contentWindow;
-                          if (!w) return;
-                          const loc = w.location;
-                          const path = loc.pathname + loc.search + loc.hash;
-                          const basePath = previewBasePath.current;
-                          if (basePath && path.startsWith(basePath)) {
-                            const rel = path.slice(basePath.length) || "/";
-                            setPreviewPath(rel.startsWith("/") ? rel : `/${rel}`);
-                          }
-                          const doc = iframeRef.current?.contentDocument;
-                          if (doc) {
-                            const recordInteraction = () => {
-                              lastPreviewInteractionRef.current = Date.now();
-                            };
-                            doc.addEventListener("input", recordInteraction, { passive: true });
-                            doc.addEventListener("keydown", recordInteraction, { passive: true });
-                            doc.addEventListener("pointerdown", recordInteraction, { passive: true });
-                          }
-                        } catch {
-                          // ignore
-                        } finally {
-                          detectPreviewError();
-                        }
-                      }}
+                      onLoad={(event) => handlePreviewLoad(event.currentTarget)}
                     />
                     {!swControlled ? (
                       <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/40 text-slate-700 backdrop-blur-[2px] z-10 transition-opacity">
@@ -6800,14 +6969,16 @@ export function App() {
       {/* Floating Cards (positioned directly above FloatingDock) */}
       {activeFloatingPanel === "terminal" ? (
         <FloatingTerminalCard
+          key={renderedSession}
           api={api}
           projectId={activeProjectId || "default"}
           onClose={() => setActiveFloatingPanel(null)}
           onReloadPreview={async () => {
+            if (renderedSession !== activeSessionIdRef.current) return;
             schedulePreviewReload();
             if (api) {
               const freshStatus = await api.getStatus();
-              setStatus(freshStatus);
+              if (renderedSession === activeSessionIdRef.current) setStatus(freshStatus);
             }
           }}
           onOpenFile={(p, l) => openFile(p, l ? { lineNumber: l } : undefined).catch(() => {})}
@@ -6904,20 +7075,23 @@ export function App() {
         features={features}
         previewPath={previewPath}
         activeComposerOp={activeComposerOp}
-        setPreviewPath={setPreviewPath}
-        onNavigate={() => {
-          const href = toPreviewHref(previewPath);
+        onNavigate={(path) => {
+          const href = toPreviewHref(path);
           if (!href) return;
           setPreviewError(null);
-          setIframeKey((k) => k + 1);
-          if (iframeRef.current) iframeRef.current.src = href;
+          if (href === previewSource && iframeRef.current) {
+            // A link inside the frame can leave the original src unchanged.
+            const frame = iframeRef.current;
+            try {
+              if (frame.contentWindow?.location.href === new URL(href, window.location.href).href) return;
+            } catch {
+              // An opaque frame's location cannot be read.
+            }
+            frame.src = href;
+          }
+          navigatePreviewPath(path.trim() || "/");
         }}
-        onReload={() => {
-          const href = toPreviewHref(previewPath);
-          setPreviewError(null);
-          setIframeKey((k) => k + 1);
-          if (iframeRef.current && href) iframeRef.current.src = href;
-        }}
+        onReload={reloadPreviewNow}
         autoSaveStatus={autoSaveStatus}
         dirty={dirty}
         onSave={() => {
@@ -7012,7 +7186,10 @@ export function App() {
       {features.snapshots ? (
         <SnapshotsModal
           open={activeFloatingPanel === "playgrounds" || snapshotsOpen}
-          snapshots={snapshots}
+          snapshots={snapshots.filter(snapshot =>
+            !snapshot.name.startsWith("proj-snap-") && !snapshot.name.startsWith("proj-vendor-") &&
+            !projectRecords.some(record => getProjectSnapshotCandidates(record).some(name => name === snapshot.name))
+          )}
           loading={snapshotsLoading}
           onClose={() => {
             setActiveFloatingPanel(null);
@@ -7351,9 +7528,7 @@ export function App() {
       onPrepareImport={handlePrepareImport}
       onImport={(file, options) => importZip(file, options).catch(() => {})}
       onImportOnly={(file, options) => importZip(file, options).catch(() => {})}
-      onSetupComplete={(file, projectId) => {
-        handleImportComplete(file?.name || importInitialFile?.name, projectId).catch(() => {});
-      }}
+      onSetupComplete={(file, projectId) => handleImportComplete(file?.name || importInitialFile?.name, projectId)}
     />
   ) : null}
 </>
@@ -7362,7 +7537,13 @@ export function App() {
 
   return (
     <BrandingProvider branding={activeBranding} resolving={isResolvingBranding}>
-      {renderActiveScreen()}
+      {checkpointRecovery && (
+        <div role="alert" className="fixed inset-x-0 top-0 z-50 bg-amber-100 px-4 py-2 text-center text-sm text-amber-950">
+          A saved project update is pending. Check browser storage access, then{" "}
+          <button type="button" className="underline" onClick={() => window.location.reload()}>retry recovery</button>.
+        </div>
+      )}
+      {(!checkpointRecovery || !isDedicatedMode) && renderActiveScreen()}
     </BrandingProvider>
   );
 }

@@ -32,4 +32,42 @@ describe("NodeRuntimeManager", () => {
     await manager.dispose();
     expect(manager.getStatus()).toBe("disposed");
   });
+
+  it("refuses teardown and switching until the complete project operation finishes", async () => {
+    let finish!: () => void;
+    const pending = manager.runProjectOperation(() => new Promise<void>(resolve => { finish = resolve; }));
+    expect(manager.reserveProjectSwitch()).toBeNull();
+    expect(await manager.dispose()).toBe(false);
+    finish();
+    await pending;
+    const release = manager.reserveProjectSwitch();
+    expect(release).not.toBeNull();
+    await expect(manager.runProjectOperation(async () => {})).rejects.toThrow("Node is busy");
+    release?.();
+    expect(await manager.dispose()).toBe(true);
+  });
+
+  it("blocks teardown after process exit until its output stream drains", async () => {
+    let startReading!: () => void;
+    const reading = new Promise<void>(resolve => { startReading = resolve; });
+    let finishReading!: () => void;
+    const drained = new Promise<void>(resolve => { finishReading = resolve; });
+    const output = (async function* () {
+      startReading();
+      await drained;
+      yield "tail output";
+    })();
+    vi.spyOn(manager, "ensureBooted").mockResolvedValue({
+      spawn: async () => ({ exit: Promise.resolve(0), output, stdout: [], stderr: [] }),
+    } as unknown as Awaited<ReturnType<typeof manager.ensureBooted>>);
+
+    const command = manager.spawn("node", ["--version"]);
+    await reading;
+    expect(manager.reserveProjectSwitch()).toBeNull();
+    expect(await manager.dispose()).toBe(false);
+
+    finishReading();
+    await expect(command).resolves.toMatchObject({ exitCode: 0, output: "tail output" });
+    expect(await manager.dispose()).toBe(true);
+  });
 });

@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { MAX_PROJECT_ARCHIVE_BYTES, unpackProjectArchive } from "./projectArchive";
 import type { PlaygroundApi } from "../php/client";
 import {
   generateGitHubProjectId,
@@ -263,7 +263,13 @@ export async function downloadGitHubArchive(
     );
   }
 
-  if (onProgress && res.body && typeof res.body.getReader === "function") {
+  const contentLength = Number(res.headers.get("content-length"));
+  if (contentLength > MAX_PROJECT_ARCHIVE_BYTES) {
+    await res.body?.cancel();
+    throw new Error("Project ZIP exceeds the 64 MiB download limit.");
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
     let received = 0;
@@ -271,9 +277,13 @@ export async function downloadGitHubArchive(
       const { done, value } = await reader.read();
       if (done) break;
       if (value) {
-        chunks.push(value);
         received += value.byteLength;
-        onProgress(received);
+        if (received > MAX_PROJECT_ARCHIVE_BYTES) {
+          await reader.cancel();
+          throw new Error("Project ZIP exceeds the 64 MiB download limit.");
+        }
+        chunks.push(value);
+        onProgress?.(received);
       }
     }
     const combined = new Uint8Array(received);
@@ -287,6 +297,9 @@ export async function downloadGitHubArchive(
   }
 
   const arrayBuffer = await res.arrayBuffer();
+  if (arrayBuffer.byteLength > MAX_PROJECT_ARCHIVE_BYTES) {
+    throw new Error("Project ZIP exceeds the 64 MiB download limit.");
+  }
   validateZipBuffer(new Uint8Array(arrayBuffer), owner, repo);
   return arrayBuffer;
 }
@@ -312,7 +325,7 @@ function validateZipBuffer(bytes: Uint8Array, owner: string, repo: string): void
 export function parseLaravelPlaygroundConfig(zipBuffer: ArrayBuffer | Uint8Array): LaravelPlaygroundConfig | null {
   try {
     const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
-    const unzipped = unzipSync(bytes);
+    const unzipped = unpackProjectArchive(bytes);
     const keys = Object.keys(unzipped);
 
     const configKey = keys.find((k) => {

@@ -189,6 +189,7 @@ export type FileExplorerProps = {
   api: PlaygroundApi;
   selectedPath: string | null;
   projectId?: string;
+  sessionId?: string;
   projectName?: string;
   dirtyFiles?: Set<string> | string[];
   onSelectFile: (path: string) => void;
@@ -219,6 +220,7 @@ export function FileExplorer({
   api,
   selectedPath,
   projectId = "default",
+  sessionId,
   projectName = "Laravel",
   dirtyFiles,
   onSelectFile,
@@ -347,7 +349,7 @@ export function FileExplorer({
 
     const promise = (async () => {
       try {
-        const entries = await api.list(path, { projectId });
+        const entries = await api.list(path, { projectId, sessionId });
         // Only apply if this request is still the newest for this path and project hasn't changed
         if (loadSeqRef.current.get(path) === currentSeq && activeProjectIdRef.current === projectId) {
           setNodes((prev) => {
@@ -652,7 +654,7 @@ export function FileExplorer({
     setBusyFs(true);
     setInlineError(null);
     try {
-      await api.writeText(abs, "", { projectId });
+      await api.writeText(abs, "", { projectId, sessionId });
       fileChangeNotifier.notify({
         projectId,
         path: abs,
@@ -674,7 +676,7 @@ export function FileExplorer({
     setBusyFs(true);
     setInlineError(null);
     try {
-      await api.mkdir(abs, { projectId });
+      await api.mkdir(abs, { projectId, sessionId });
       fileChangeNotifier.notify({
         projectId,
         path: abs,
@@ -705,7 +707,7 @@ export function FileExplorer({
     setInlineError(null);
     try {
       if (onRenamePath) await onRenamePath(entry.path, next);
-      else await api.renamePath(entry.path, next, { projectId });
+      else await api.renamePath(entry.path, next, { projectId, sessionId });
 
       fileChangeNotifier.notify({
         projectId,
@@ -772,8 +774,8 @@ export function FileExplorer({
       if (isDir) {
         await copyDirectoryRecursive(entry.path, destPath);
       } else {
-        const data = await api.readBinary(entry.path, { projectId });
-        if (data) await api.writeBinary(destPath, data, { projectId });
+        const data = await api.readBinary(entry.path, { projectId, sessionId });
+        if (data) await api.writeBinary(destPath, data, { projectId, sessionId });
       }
 
       fileChangeNotifier.notify({
@@ -796,15 +798,15 @@ export function FileExplorer({
   }
 
   async function copyDirectoryRecursive(src: string, dest: string) {
-    await api.mkdir(dest, { projectId });
-    const items = await api.list(src, { projectId });
+    await api.mkdir(dest, { projectId, sessionId });
+    const items = await api.list(src, { projectId, sessionId });
     for (const item of items) {
       const destChild = `${dest}/${item.name}`;
       if (item.type === "dir") {
         await copyDirectoryRecursive(item.path, destChild);
       } else {
-        const data = await api.readBinary(item.path, { projectId });
-        if (data) await api.writeBinary(destChild, data, { projectId });
+        const data = await api.readBinary(item.path, { projectId, sessionId });
+        if (data) await api.writeBinary(destChild, data, { projectId, sessionId });
       }
     }
   }
@@ -814,7 +816,7 @@ export function FileExplorer({
     setBusyFs(true);
     try {
       if (onDeletePath) await onDeletePath(entry.path);
-      else await api.deletePath(entry.path, { projectId });
+      else await api.deletePath(entry.path, { projectId, sessionId });
 
       fileChangeNotifier.notify({
         projectId,

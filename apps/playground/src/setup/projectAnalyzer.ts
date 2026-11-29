@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { unpackProjectArchive } from "./projectArchive";
 import type { PlaygroundApi } from "../php/client";
 import {
   inspectProjectPhpCompatibility,
@@ -615,7 +615,7 @@ export async function analyzeZipArchive(
   options?: { runtimePhpVersion?: string }
 ): Promise<ProjectAnalysis> {
   const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
-  const unzipped = unzipSync(bytes);
+  const unzipped = unpackProjectArchive(bytes);
   const rawKeys = Object.keys(unzipped);
 
   // 0. Discover repository configuration

@@ -307,7 +307,7 @@ export async function handlePhpWorkerFetch(
 
   const forceProxyOnly = rawUrl.includes("/__playground_php_net__");
 
-  // 1. Try native browser CORS fetch first (unless already retrying via proxy prefix)
+  // 1. Try native browser CORS fetch first (unless already retrying via proxy prefix).
   if (!forceProxyOnly) {
     try {
       const controller = new AbortController();
@@ -320,7 +320,9 @@ export async function handlePhpWorkerFetch(
           body: reqBody as BodyInit | undefined,
           mode: "cors",
           credentials: "omit",
-          redirect: "follow",
+          // Cross-origin redirect locations are opaque to browser fetch. Only the
+          // allowlisted server proxy can validate every redirect hop.
+          redirect: "error",
           signal: controller.signal,
         });
       } finally {
@@ -360,6 +362,9 @@ export async function handlePhpWorkerFetch(
     } catch (directErr: any) {
       if (directErr?.status === 413) {
         return makePolicyErrorResponse(directErr.message || "Response exceeded 5 MiB limit.", 413);
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        return makePolicyErrorResponse("The direct outbound request failed and may have reached its destination.", 502);
       }
       // Fall through to hardened /__net_proxy__ on CORS failure or network restriction
     }

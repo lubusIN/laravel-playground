@@ -1,14 +1,9 @@
 /**
  * Hardened Outbound Runtime Networking Proxy (/ __net_proxy__)
  *
- * Security guarantees:
- * - Never acts as an unrestricted public proxy: requires same-origin browser context
- *   (`X-Playground-Net-Request: 1`, matching Origin/Referer/Sec-Fetch-Site) and enforces
- *   deployment-level approval metadata in dedicated mode.
- * - Blocks private networks, localhost, cloud metadata IPs, non-standard ports, and embedded credentials.
- * - Resolves DNS / DoH and validates every IP & every manual redirect hop against SSRF & allowed origins.
- * - Enforces request timeouts, request/response body size caps, and sliding-window rate limits.
- * - Strips browser/Playground credentials (`Cookie`, `Set-Cookie`) and blocks executable HTML rendering.
+ * Public read-only broker for explicitly configured deployment origins.
+ * Fetch Metadata constrains browser callers. The deployment allowlist controls
+ * destinations for every caller and redirect hop.
  */
 
 import {
@@ -23,7 +18,6 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_REDIRECT_HOPS = 5;
-const MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
 const MAX_RESPONSE_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const SAFE_FORWARD_REQUEST_HEADERS = [
@@ -118,14 +112,14 @@ export async function resolveNetProxyDeploymentPolicy(env = {}, requestUrl = "")
     "";
   const envNetModeRaw = rawEnvNetMode.toLowerCase();
   const rawEnvNetApproved =
-    env?.VITE_PLAYGROUND_NETWORK_APPROVED ?? env?.VITE_PLAYGROUND_NETWORKING_APPROVED;
+    String(env?.VITE_PLAYGROUND_NETWORK_APPROVED ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_APPROVED;
   const hasExplicitEnvNet = Boolean(envNetModeRaw || rawEnvNetApproved);
   const envApproved = parseBooleanFlag(rawEnvNetApproved);
   const envAllowWrites = parseBooleanFlag(
-    env?.VITE_PLAYGROUND_NETWORK_ALLOW_WRITES ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES
+    String(env?.VITE_PLAYGROUND_NETWORK_ALLOW_WRITES ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_ALLOW_WRITES
   );
   const envAllowedOrigins = parseOriginsHeaderOrEnv(
-    env?.VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS ?? env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS
+    String(env?.VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS ?? "").trim() || env?.VITE_PLAYGROUND_NETWORKING_ALLOWED_ORIGINS
   );
 
   if ((envMode === "dedicated" || envMode === "standard") && (hasExplicitEnvNet || envMode === "standard")) {
@@ -218,10 +212,12 @@ export async function defaultDohResolveAndValidate(hostname, fetchFn = fetch) {
           signal: controller.signal,
         }
       );
-      if (!res.ok) return [];
+      if (!res.ok) return null;
       const data = await res.json();
-      return Array.isArray(data?.Answer)
-        ? data.Answer.map((a) => String(a?.data || "").trim()).filter(Boolean)
+      if (data?.Status !== 0) return null;
+      return Array.isArray(data.Answer)
+        ? data.Answer.filter((answer) => answer.type === (type === "A" ? 1 : 28))
+          .map((answer) => String(answer.data || "").trim()).filter(Boolean)
         : [];
     } catch {
       return null;
@@ -231,7 +227,10 @@ export async function defaultDohResolveAndValidate(hostname, fetchFn = fetch) {
   };
 
   const [aRecords, aaaaRecords] = await Promise.all([queryType("A"), queryType("AAAA")]);
-  const allIps = [...(aRecords || []), ...(aaaaRecords || [])];
+  if (!aRecords || !aaaaRecords || aRecords.length + aaaaRecords.length === 0) {
+    return { ok: false, error: "No verified DNS address for the destination." };
+  }
+  const allIps = [...aRecords, ...aaaaRecords];
   for (const ip of allIps) {
     if (isBlockedIpAddress(ip)) {
       return {
@@ -380,33 +379,13 @@ export async function handleNetProxyRequest(
   const deploymentPolicy =
     deploymentPolicyOverride || (await resolveNetProxyDeploymentPolicy(env, request.url));
 
-  if (deploymentPolicy.deploymentMode === "dedicated" && (!deploymentPolicy.approved || deploymentPolicy.networkingMode === "disabled")) {
-    return jsonError(
-      request,
-      403,
-      "deployment_networking_disabled",
-      "Outbound networking is not approved for this dedicated deployment."
-    );
+  if (isWriteHttpMethod(method)) {
+    return jsonError(request, 403, "deployment_writes_disabled", "The public proxy accepts read requests only.");
   }
 
-  const isWrite = isWriteHttpMethod(method);
-  if (isWrite) {
-    if (request.headers.get("X-Playground-Write-Approved") !== "1") {
-      return jsonError(
-        request,
-        403,
-        "write_approval_required",
-        `External write operation (${method}) requires explicit approval.`
-      );
-    }
-    if (deploymentPolicy.deploymentMode === "dedicated" && !deploymentPolicy.allowWriteMethods) {
-      return jsonError(
-        request,
-        403,
-        "deployment_writes_disabled",
-        `External write operations (${method}) are disabled by deployment policy.`
-      );
-    }
+  const deploymentOrigins = deploymentPolicy.allowedOrigins.filter((origin) => !origin.includes("*"));
+  if (!deploymentPolicy.approved || deploymentPolicy.networkingMode !== "restricted" || deploymentOrigins.length === 0) {
+    return jsonError(request, 403, "deployment_networking_disabled", "A deployment allowlist is required for outbound proxy access.");
   }
 
   const reqUrl = new URL(request.url);
@@ -427,27 +406,7 @@ export async function handleNetProxyRequest(
   const purpose = (request.headers.get("X-Playground-Net-Purpose") || "runtime").toLowerCase();
   const headerAllowedOrigins = parseOriginsHeaderOrEnv(request.headers.get("X-Playground-Allowed-Origins"));
   const hasHeaderRestrictedOrigins = headerAllowedOrigins.length > 0;
-  const hasDeploymentRestrictedOrigins =
-    deploymentPolicy.deploymentMode === "dedicated" && deploymentPolicy.networkingMode === "restricted";
-
   let currentUrl = targetParam;
-  let currentMethod = method;
-  let currentBodyBytes = undefined;
-
-  if (isWrite && method !== "HEAD") {
-    const rawBuf = new Uint8Array(await request.arrayBuffer());
-    if (rawBuf.byteLength > MAX_REQUEST_BODY_BYTES) {
-      return jsonError(
-        request,
-        413,
-        "request_too_large",
-        `Request body exceeds maximum allowed size (${MAX_REQUEST_BODY_BYTES} bytes).`
-      );
-    }
-    if (rawBuf.byteLength > 0) {
-      currentBodyBytes = rawBuf;
-    }
-  }
 
   const upstreamHeaders = new Headers();
   for (const h of SAFE_FORWARD_REQUEST_HEADERS) {
@@ -479,12 +438,12 @@ export async function handleNetProxyRequest(
       );
     }
 
-    if (hasDeploymentRestrictedOrigins && !isOriginAllowedByList(urlCheck.url, deploymentPolicy.allowedOrigins)) {
+    if (!isOriginAllowedByList(urlCheck.url, deploymentOrigins)) {
       return jsonError(
         request,
         403,
         "origin_not_allowed",
-        `Origin '${urlCheck.url.origin}' is not permitted by dedicated deployment policy.`
+        `Origin '${urlCheck.url.origin}' is not permitted by deployment policy.`
       );
     }
 
@@ -503,9 +462,8 @@ export async function handleNetProxyRequest(
     let upstreamRes;
     try {
       upstreamRes = await fetchFn(urlCheck.url.toString(), {
-        method: currentMethod,
+        method,
         headers: upstreamHeaders,
-        body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : currentBodyBytes,
         redirect: "manual",
         credentials: "omit",
         signal: controller.signal,
@@ -538,10 +496,6 @@ export async function handleNetProxyRequest(
       } catch {
         return jsonError(request, 502, "invalid_redirect", "Upstream returned malformed redirect URL.");
       }
-      if ([301, 302, 303].includes(upstreamRes.status)) {
-        currentMethod = "GET";
-        currentBodyBytes = undefined;
-      }
       // Strip sensitive headers across cross-origin redirects
       if (new URL(nextUrl).origin !== urlCheck.url.origin) {
         upstreamHeaders.delete("authorization");
@@ -563,7 +517,7 @@ export async function handleNetProxyRequest(
     let bodyBytes;
     try {
       bodyBytes =
-        currentMethod === "HEAD" || [101, 204, 205, 304].includes(upstreamRes.status)
+        method === "HEAD" || [101, 204, 205, 304].includes(upstreamRes.status)
           ? null
           : await readResponseWithLimit(upstreamRes, maxResponseBytes);
     } catch (sizeErr) {

@@ -40,3 +40,24 @@ declare module "*/functions/_net_security.js" {
   }
 }
 
+declare module "*/functions/__net_proxy__.js" {
+  export function handleNetProxyRequest(
+    request: Request,
+    env?: Record<string, string | undefined>,
+    options?: {
+      fetchFn?: typeof fetch;
+      resolveAndValidateDns?: (hostname: string) => Promise<{ ok: boolean; error?: string }>;
+      rateLimiter?: { check(key: string): { allowed: boolean; retryAfterSec: number } };
+      maxResponseBytes?: number;
+    },
+  ): Promise<Response>;
+}
+
+declare module "*/functions/__composer_proxy__.js" {
+  export function handleProxyRequest(
+    request: Request,
+    env?: Record<string, string | undefined>,
+    options?: { fetchFn?: typeof fetch },
+  ): Promise<Response>;
+}
+

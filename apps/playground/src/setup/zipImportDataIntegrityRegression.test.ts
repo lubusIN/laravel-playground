@@ -3,7 +3,7 @@ import { zipSync } from "fflate";
 import { isProbablyTopDirArchive } from "./projectAnalyzer";
 import { ProjectSetupOrchestrator } from "./projectSetupOrchestrator";
 import type { ProjectAnalysis } from "./types";
-import type { PlaygroundApi, ZipImportResult } from "../php/client";
+import type { FsEntry, PlaygroundApi, ZipImportResult } from "../php/client";
 import type { NodeRuntimeManager } from "../node/nodeRuntime";
 import {
   loadProjectRecords,
@@ -51,17 +51,17 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
     vi.clearAllMocks();
 
     mockApi = {
-      importZip: vi.fn(async (_buf: ArrayBuffer, options?: any): Promise<ZipImportResult> => {
+      importZip: vi.fn(async (
+        _buf: ArrayBuffer,
+        options?: Parameters<PlaygroundApi["importZip"]>[1],
+      ): Promise<ZipImportResult> => {
         return {
           filesWritten: 5,
           filesSkipped: 0,
           totalZipEntries: 5,
           prefixStripped: null,
-          skippedReasons: {},
-          extractedFiles: ["artisan", "composer.json", "app/Marker.php"],
-          workspaceFilesCount: mockFs.size,
-          projectId: options?.projectId || "test-project",
-          sessionId: options?.sessionId || "test-session",
+          projectId: options?.context?.projectId || "test-project",
+          sessionId: options?.context?.sessionId || "test-session",
         };
       }),
       readText: vi.fn(async (path: string) => {
@@ -79,7 +79,8 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
         mockFs.set(path, new TextDecoder().decode(bytes));
       }),
       mkdir: vi.fn(async () => {}),
-      list: vi.fn(async () => Array.from(mockFs.keys()).map((k) => ({ name: k, isDirectory: false, path: k }))),
+      list: vi.fn(async (): Promise<FsEntry[]> =>
+        Array.from(mockFs.keys(), (path) => ({ name: path, type: "file", path }))),
       allFiles: vi.fn(async () => Array.from(mockFs.keys())),
       runComposer: vi.fn(async () => {
         mockFs.set("/workspace/vendor/autoload.php", "<?php // vendor autoload");
@@ -88,7 +89,7 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
       runArtisan: vi.fn(async () => ({ exitCode: 0, stdout: "OK", stderr: "" })),
       getStatus: vi.fn(async () => ({ ready: true, installedLaravel: true, rootfsZipAvailable: true }) as any),
       saveSnapshot: vi.fn(async () => {}),
-      saveProjectDependencies: vi.fn(async () => {}),
+      saveProjectDependencies: vi.fn(async () => ({ ok: true })),
       setCurrentProject: vi.fn(async () => {}),
       beginProjectTransition: vi.fn(async () => {}),
       endProjectTransition: vi.fn(async () => {}),
@@ -135,7 +136,7 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
     isFilament: false,
     needsFilamentAssets: false,
     summary: "Laravel app ready",
-    detectedSetupSteps: [{ id: "import_files", label: "Project files imported", status: "pending" }],
+    detectedSetupSteps: [{ id: "import_files", label: "Project files imported" }],
     fingerprint: { composerJsonHash: "abc", composerLockHash: "" },
   };
 
@@ -161,7 +162,7 @@ describe("ZIP Import Data Integrity & Workspace Lifecycle Regression", () => {
       api: mockApi as PlaygroundApi,
       nodeRuntime: mockRuntime as NodeRuntimeManager,
       analysis: baseAnalysis,
-      fileBuffer: zipBytes.buffer,
+      fileBuffer: zipBytes,
     });
 
     const result = await orch.runAll();

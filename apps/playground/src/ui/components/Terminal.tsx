@@ -2,15 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ArtisanResult, PlaygroundApi, TerminalPromptEvent } from "../../php/client";
 import { onTerminalPrompt, onComposerOutput } from "../../php/client";
 import { fetchArtisanPageCommands, type ArtisanPageCommand } from "../artisanPage";
-import {
-  nodeRuntime,
-  ProjectSyncService,
-  inspectRollupStage,
-  verifyRollupInstallation,
-  ensureTailwindOxideShim,
-  ensureLightningCssCompatibility,
-  ensureViteCompatibilityShim,
-} from "../../node";
+import { nodeRuntime, ProjectSyncService } from "../../node";
 import { parsePhpCliArgs } from "../../php/phpCliParser";
 import {
   parseTestCliArgs,
@@ -25,6 +17,8 @@ import { TerminalTestResults } from "./TerminalTestResults";
 import { invalidateCommandCache } from "../artisanExplorer/artisanDiscoveryService";
 import { getActiveProjectId } from "../projects/projectService";
 import { fileChangeNotifier } from "../preview/autoRefreshService";
+
+let activeTerminalNodeCommand: AbortController | null = null;
 
 export type Suggestion = {
   value: string;
@@ -383,7 +377,24 @@ export function Terminal({
   const [navigatedSuggestions, setNavigatedSuggestions] = useState(false);
 
   const outputRef = useRef<HTMLDivElement | null>(null);
+  const terminalSurface = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    function cancelNodeCommand(event: KeyboardEvent) {
+      const command = activeTerminalNodeCommand;
+      if (!command || command.signal.aborted || event.key !== "c" ||
+          (!event.ctrlKey && !event.metaKey) || window.getSelection()?.toString()) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || !terminalSurface.current?.contains(target)) return;
+      if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target.selectionStart !== target.selectionEnd) return;
+      event.preventDefault();
+      event.stopPropagation();
+      command.abort();
+      setLines((prev) => [...prev, "^C [cancelling Node command]"]);
+    }
+    window.addEventListener("keydown", cancelNodeCommand, true);
+    return () => window.removeEventListener("keydown", cancelNodeCommand, true);
+  }, []);
   const suggestionsRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUpRef = useRef(false);
   const shownStdoutLengthRef = useRef(0);
@@ -763,13 +774,6 @@ export function Terminal({
         if (result.exitCode === 0) {
           invalidateCommandCache(projectId);
           const effectiveProjectId = projectId || getActiveProjectId() || "default";
-          if (api.saveProjectDependencies) {
-            await api.saveProjectDependencies(effectiveProjectId).catch(() => {});
-          }
-          if (api.saveSnapshot) {
-            const snapName = `proj-snap-${effectiveProjectId}`;
-            await api.saveSnapshot(snapName, { includeVendor: true }).catch(() => {});
-          }
           fileChangeNotifier.notify({
             projectId: effectiveProjectId,
             path: "/workspace",
@@ -791,123 +795,46 @@ export function Terminal({
   }
 
   async function runNode(cmd: string, args: string[], rawCommandLine: string) {
+    if (activeTerminalNodeCommand) {
+      setLines((prev) => [...prev, "A Node terminal command is still running. Press Ctrl+C to cancel it."]);
+      return;
+    }
+    const controller = new AbortController();
+    activeTerminalNodeCommand = controller;
+    terminalSurface.current?.focus();
     setBusy(true);
     setActivePrompt(null);
+    let pendingLine = "";
     try {
       setLines((prev) => [...prev, `$ ${rawCommandLine}`]);
-
-      const isBuild =
-        (cmd === "npm" || cmd === "pnpm" || cmd === "yarn") && args[0] === "run" && args[1] === "build";
-      const isInstall =
-        (cmd === "npm" || cmd === "pnpm" || cmd === "yarn") &&
-        (args[0] === "install" ||
-          args[0] === "i" ||
-          args[0] === "ci" ||
-          args[0] === "add" ||
-          args[0] === "remove" ||
-          args[0] === "update");
-
-      const syncService = new ProjectSyncService(api, nodeRuntime);
-
-      if (isBuild || isInstall || cmd === "npx") {
-        setLines((prev) => [...prev, "[node] Syncing project files to Node runtime..."]);
-        await syncService.syncToNode({ isInstall });
-      }
-
-      const fs = nodeRuntime.getFs();
-
-      let buffer = "";
-      const handleChunk = (chunk: string) => {
-        const cleaned = stripAnsi(chunk);
-        buffer += cleaned;
-        const parts = buffer.split("\n");
-        if (parts.length > 1) {
-          const completed = parts.slice(0, -1);
-          buffer = parts[parts.length - 1] ?? "";
-          setLines((prev) => [...prev, ...completed]);
-        }
-      };
-
-      if (isBuild) {
-        const hasVite = await fs.exists("/project/node_modules/vite");
-        if (!hasVite) {
-          setLines((prev) => [...prev, "[node] Dependencies not found. Running npm install..."]);
-          await syncService.syncToNode({ isInstall: true });
-          await nodeRuntime.spawn("npm", ["install"], {
-            cwd: "/project",
-            env: { npm_config_prefer_offline: "false" },
-            onOutput: handleChunk,
-          });
-          const rollupCheck = await verifyRollupInstallation(nodeRuntime, fs);
-          if (!rollupCheck.valid) {
-            setLines((prev) => [...prev, `[error] ${rollupCheck.error}`]);
-            throw new Error(rollupCheck.error);
-          }
-        }
-        // Stage 4: After syncing workspace files into Vivari for next command
-        await inspectRollupStage(4, "After syncing workspace files into Vivari for next command", fs);
-        // Stage 5: Immediately before executing npm run build
-        await inspectRollupStage(5, "Immediately before executing npm run build", fs);
-        await ensureTailwindOxideShim(fs).catch(() => {});
-        await ensureLightningCssCompatibility(fs).catch(() => {});
-        await ensureViteCompatibilityShim(fs).catch(() => {});
-      } else if (isInstall) {
-        // Stage 1: Before npm install
-        await inspectRollupStage(1, "Before npm install", fs);
-      }
-
-      const result = await nodeRuntime.spawn(cmd, args, {
-        cwd: "/project",
-        env: isInstall
-          ? { npm_config_prefer_offline: "false" }
-          : isBuild
-          ? { NAPI_RS_FORCE_WASI: "true" }
-          : undefined,
-        onOutput: handleChunk
+      const service = new ProjectSyncService(api, nodeRuntime);
+      const result = await service.runCommand(cmd, args, {
+        signal: controller.signal,
+        onOutput: (chunk) => {
+          const lines = (pendingLine + stripAnsi(chunk)).split("\n");
+          pendingLine = lines.pop() ?? "";
+          if (lines.length) setLines((prev) => [...prev, ...lines]);
+        },
       });
-
-      if (buffer.trim()) {
-        setLines((prev) => [...prev, buffer]);
-        buffer = "";
+      if (pendingLine.trim()) setLines((prev) => [...prev, pendingLine]);
+      if (result.stderr && !result.output.includes(result.stderr)) {
+        setLines((prev) => [...prev, stripAnsi(result.stderr).trimEnd()]);
       }
-
       setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
-
-      if (isInstall) {
-        // Stage 2: Immediately after npm finishes, before any workspace synchronization
-        await inspectRollupStage(2, "Immediately after npm finishes (before sync)", fs);
-
-        if (result.exitCode === 0) {
-          await ensureTailwindOxideShim(fs).catch(() => {});
-          await ensureLightningCssCompatibility(fs).catch(() => {});
-          await ensureViteCompatibilityShim(fs).catch(() => {});
-          const rollupCheck = await verifyRollupInstallation(nodeRuntime, fs);
-          if (!rollupCheck.valid) {
-            setLines((prev) => [...prev, `[error] ${rollupCheck.error}`]);
-            throw new Error(rollupCheck.error);
-          }
-        }
+      if (result.packageJsonUpdated) {
+        fileChangeNotifier.notify({
+          projectId: projectId || getActiveProjectId() || "default",
+          path: "/workspace/package.json",
+          operation: "update",
+          source: "terminal",
+          timestamp: Date.now(),
+        });
       }
-
-      if (isBuild && result.exitCode === 0) {
-        setLines((prev) => [...prev, "[node] Validating and syncing build artifacts to Laravel..."]);
-        const syncRes = await syncService.syncFromNode();
-        setLines((prev) => [
-          ...prev,
-          `[node] Assets synchronized (${syncRes.copiedAssets.length} asset files). Refreshing preview...`
-        ]);
-        onAfterRun();
-      } else if (isInstall && result.exitCode === 0) {
-        const syncRes = await syncService.syncFromNode({ requireManifest: false });
-        if (syncRes.packageJsonUpdated || syncRes.packageLockUpdated) {
-          setLines((prev) => [...prev, "[node] Synchronized package files to workspace."]);
-        }
-        // Stage 3: After syncing Vivari files back to workspace
-        await inspectRollupStage(3, "After syncing Vivari files back to workspace", fs);
-      }
-    } catch (e) {
-      setLines((prev) => [...prev, `[error] ${String(e)}`]);
+      if (result.assetsBuilt) onAfterRun();
+    } catch (error) {
+      if (!controller.signal.aborted) setLines((prev) => [...prev, `[error] ${String(error)}`]);
     } finally {
+      activeTerminalNodeCommand = null;
       setBusy(false);
       setTimeout(() => inputRef.current?.focus(), 10);
     }
@@ -1088,7 +1015,7 @@ export function Terminal({
       }
       if (busy) {
         e.preventDefault();
-        nodeRuntime.cancelCurrentCommand();
+        if (activeTerminalNodeCommand) return;
         setLines((prev) => [...prev, "^C [process cancelled]"]);
         setBusy(false);
         return;
@@ -1370,7 +1297,9 @@ export function Terminal({
         /* One Continuous Terminal Console Surface (bg-[#F8F9FA]) */
         <div
           className="flex-1 min-h-0 flex flex-col bg-[#F8F9FA] font-mono text-[13px] leading-[20px] text-[#171717] cursor-text select-text relative"
-          onClick={() => inputRef.current?.focus()}
+          ref={terminalSurface}
+          tabIndex={-1}
+          onClick={() => inputRef.current?.disabled ? terminalSurface.current?.focus() : inputRef.current?.focus()}
         >
         {/* Scrollable output area */}
         <div

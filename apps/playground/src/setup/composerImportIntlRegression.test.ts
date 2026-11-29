@@ -1,7 +1,45 @@
 import { describe, it, expect, vi } from "vitest";
 import { ProjectSetupOrchestrator } from "./projectSetupOrchestrator";
-import type { SetupStep } from "./types";
+import type { ProjectAnalysis } from "./types";
+import { NodeRuntimeManager } from "../node/nodeRuntime";
 import { diagnoseComposerError } from "../ui/composer/composer-output-parser";
+
+const composerAnalysis: ProjectAnalysis = {
+  isLaravel: true,
+  hasComposer: true,
+  hasComposerLock: true,
+  hasVendorAutoload: false,
+  needsComposerInstall: true,
+  hasPackageJson: false,
+  hasPackageLock: false,
+  hasNodeModules: false,
+  needsNpmInstall: false,
+  hasBuildScript: false,
+  buildScript: null,
+  hasViteConfig: false,
+  hasValidBuildManifest: false,
+  needsBuild: false,
+  isFilament: true,
+  hasEnv: false,
+  hasEnvExample: true,
+  hasAppKey: false,
+  dbConnection: "sqlite",
+  dbDatabase: "database/database.sqlite",
+  isRemoteDatabase: false,
+  hasSqliteDb: false,
+  hasExistingDatabase: false,
+  hasMigrations: false,
+  migrationCount: 0,
+  availableSeeders: [],
+  needsFilamentAssets: true,
+  hasSeeders: false,
+  fingerprint: {},
+  summary: "Filament project requiring Composer install",
+  detectedSetupSteps: [
+    { id: "composer_install", label: "Install Composer dependencies", description: "", required: true }
+  ],
+  targetPhpVersion: "8.4",
+};
 
 describe("Composer Import & ext-intl Support Regression Suite", () => {
   it("executes composer install during import without using --ignore-platform-req=ext-intl", async () => {
@@ -27,34 +65,14 @@ describe("Composer Import & ext-intl Support Regression Suite", () => {
       }),
       writeText: vi.fn(async () => {}),
       resetComposerLock: vi.fn(async () => {}),
+      saveSetupState: vi.fn(async () => {}),
     };
 
     const orchestrator = new ProjectSetupOrchestrator({
       api: mockApi as any,
+      nodeRuntime: new NodeRuntimeManager(),
       analysis: {
-        isLaravel: true,
-        hasComposer: true,
-        hasComposerLock: true,
-        hasVendorAutoload: false,
-        needsComposerInstall: true,
-        hasPackageJson: false,
-        hasPackageLock: false,
-        hasNodeModules: false,
-        needsNpmInstall: false,
-        hasBuildScript: false,
-        buildScript: null,
-        hasViteConfig: false,
-        hasValidBuildManifest: false,
-        needsBuild: false,
-        isFilament: true,
-        hasMigrations: false,
-        hasSeeders: false,
-        fingerprint: {} as any,
-        summary: "Filament project requiring Composer install",
-        detectedSetupSteps: [
-          { id: "composer_install", label: "Install Composer dependencies", description: "", required: true }
-        ],
-        targetPhpVersion: "8.4",
+        ...composerAnalysis,
         phpCompatibility: {
           compatible: true,
           runtimeVersion: "8.4.17",
@@ -74,9 +92,9 @@ describe("Composer Import & ext-intl Support Regression Suite", () => {
     const step = orchestrator.getSteps().find((s) => s.id === "composer_install");
     expect(step).toBeDefined();
 
-    const res = await orchestrator.executeStep("composer_install");
+    const res = await orchestrator.runAll();
     expect(res.success).toBe(true);
-    expect(step!.status).toBe("completed");
+    expect(step?.status).toBe("completed");
     expect(switchedPhpVersion).toBe("8.4");
     expect(mockApi.runComposer).toHaveBeenCalledTimes(1);
     expect(capturedComposerArgs).toContain("install");
@@ -117,6 +135,7 @@ To enable extensions, verify your php.ini or runtime configuration.
         return { ok: true, version: ver };
       }),
       runComposer: vi.fn(async () => ({ exitCode: 0, stdout: "Success", stderr: "" })),
+      saveSetupState: vi.fn(async () => {}),
       readText: vi.fn(async (path: string) => {
         if (path === "/workspace/vendor/autoload.php") return "<?php";
         return "";
@@ -125,39 +144,16 @@ To enable extensions, verify your php.ini or runtime configuration.
 
     const orchestrator = new ProjectSetupOrchestrator({
       api: mockApi as any,
-      analysis: {
-        isLaravel: true,
-        hasComposer: true,
-        hasComposerLock: true,
-        hasVendorAutoload: false,
-        needsComposerInstall: true,
-        hasPackageJson: false,
-        hasPackageLock: false,
-        hasNodeModules: false,
-        needsNpmInstall: false,
-        hasBuildScript: false,
-        buildScript: null,
-        hasViteConfig: false,
-        hasValidBuildManifest: false,
-        needsBuild: false,
-        isFilament: true,
-        hasMigrations: false,
-        hasSeeders: false,
-        fingerprint: {} as any,
-        summary: "",
-        detectedSetupSteps: [
-          { id: "composer_install", label: "Install Composer dependencies", description: "", required: true }
-        ],
-        targetPhpVersion: "8.4",
-      },
+      nodeRuntime: new NodeRuntimeManager(),
+      analysis: composerAnalysis,
     });
 
     const step = orchestrator.getSteps().find((s) => s.id === "composer_install");
     expect(step).toBeDefined();
 
-    const res = await orchestrator.executeStep("composer_install");
+    const res = await orchestrator.runAll();
     expect(res.success).toBe(true);
     expect(switchedVersions).toEqual(["8.4"]);
-    expect(step!.status).toBe("completed");
+    expect(step?.status).toBe("completed");
   });
 });

@@ -1,13 +1,7 @@
 import type { PlaygroundApi, ArtisanResult } from "../php/client";
 import { onComposerOutput } from "../php/client";
 import type { NodeRuntimeManager } from "../node/nodeRuntime";
-import {
-  ProjectSyncService,
-  ensureTailwindOxideShim,
-  ensureLightningCssCompatibility,
-  ensureViteCompatibilityShim,
-} from "../node/projectSyncService";
-import { verifyRollupInstallation } from "../node/rollupDiagnostics";
+import { ProjectSyncService } from "../node/projectSyncService";
 import {
   hasValidAppKey,
   resolveSqliteRelativePath,
@@ -17,7 +11,7 @@ import {
   executeRuntimePreflightCheck,
   compileSafeEnvironment,
 } from "./runtimePreflightService";
-import type { PlaygroundConfigV1, SetupStepConfig } from "./playgroundConfig";
+import type { PlaygroundConfigV1 } from "./playgroundConfig";
 import { savePersistedSetupState } from "./setupPersistence";
 import type { ProjectAnalysis, SetupStep, SetupStepStatus } from "./types";
 import {
@@ -139,6 +133,7 @@ try {
 
 export class ProjectSetupOrchestrator {
   private steps: SetupStep[] = [];
+  private filamentAssetsPublished = false;
   private currentStepId: string | null = null;
   private isCancelled = false;
   private isRunning = false;
@@ -178,6 +173,16 @@ export class ProjectSetupOrchestrator {
         seederClass: isSeedStep ? this.options.selectedSeeder || analysis.availableSeeders?.[0] || "DatabaseSeeder" : undefined,
       };
     });
+  }
+
+  async hasFinishedFrontendSetup(): Promise<boolean> {
+    if (this.isRunning || this.isCancelled ||
+        this.steps.some(step => step.status !== "completed" && step.status !== "skipped")) return false;
+    if (!this.options.analysis.isFilament || this.filamentAssetsPublished) return true;
+
+    // Explicit setup plans can publish Filament assets from a Composer hook.
+    const assets = await this.options.api.list("/workspace/public/js/filament/filament").catch(() => []);
+    return assets.some(asset => asset.type === "file" && asset.name.endsWith(".js"));
   }
 
   getSteps(): SetupStep[] {
@@ -402,11 +407,12 @@ export class ProjectSetupOrchestrator {
 
   private async stepComposerScript(step: SetupStep): Promise<void> {
     const { api } = this.options;
-    const script = step.configStep?.script;
-    if (!script) {
+    const config = step.configStep;
+    if (config?.type !== "composer-script" || !config.script) {
       throw new Error("Composer script name is missing.");
     }
-    const args = ["run-script", script, ...(step.configStep?.args || [])];
+    const { script } = config;
+    const args = ["run-script", script, ...(config.args ?? [])];
     this.appendStepLog(step.id, `$ composer ${args.join(" ")}`);
 
     const cleanup = onComposerOutput((evt) => {
@@ -433,16 +439,17 @@ export class ProjectSetupOrchestrator {
 
   private async stepArtisanCommand(step: SetupStep): Promise<void> {
     const { api } = this.options;
-    const command = step.configStep?.command;
-    if (!command) {
+    const config = step.configStep;
+    if (config?.type !== "artisan" || !config.command) {
       throw new Error("Artisan command is missing.");
     }
 
+    const { command } = config;
     let effectiveLimit = this.memoryRequirements[step.id] || DEFAULT_PHP_MEMORY_LIMIT;
     effectiveLimit = normalizeMemoryLimit(effectiveLimit) || DEFAULT_PHP_MEMORY_LIMIT;
     step.effectiveMemoryLimit = effectiveLimit;
 
-    const baseArgs = [command, ...(step.configStep?.args || [])];
+    const baseArgs = [command, ...(config.args ?? [])];
     if (!baseArgs.includes("--no-interaction")) {
       baseArgs.push("--no-interaction");
     }
@@ -528,7 +535,7 @@ export class ProjectSetupOrchestrator {
     }
 
     if (importMode === "replace" && nodeRuntime && typeof nodeRuntime.cleanProject === "function") {
-      await nodeRuntime.cleanProject().catch(() => {});
+      await nodeRuntime.cleanProject();
     }
 
     const buffer = (fileBuffer instanceof ArrayBuffer ? fileBuffer : fileBuffer.buffer) as ArrayBuffer;
@@ -536,6 +543,7 @@ export class ProjectSetupOrchestrator {
     const res = await api.importZip(buffer, {
       mode: importMode || "replace",
       persistVendor: persistVendor !== false,
+      ...(this.options.analysis?.targetPhpVersion ? { phpVersion: this.options.analysis.targetPhpVersion } : {}),
     });
 
     if (res) {
@@ -1244,54 +1252,12 @@ export class ProjectSetupOrchestrator {
       return;
     }
 
-    this.appendStepLog(step.id, "Syncing project configuration to Node runtime...");
+    this.appendStepLog(step.id, "Syncing project configuration and running npm install…");
     const syncService = new ProjectSyncService(api, nodeRuntime);
-    await syncService.syncToNode({ isInstall: true });
-
-    this.appendStepLog(step.id, "$ npm install");
-    let installResult = await nodeRuntime.spawn("npm", ["install"], {
-      cwd: "/project",
-      onOutput: (chunk) => this.appendStepLog(step.id, chunk),
-    });
-
-    if (installResult.exitCode !== 0) {
-      const errOutput = (installResult.stderr || "") + " " + (installResult.stdout || "");
-      if (
-        errOutput.includes("ENODATA") ||
-        errOutput.includes("TAR_BAD_ARCHIVE") ||
-        errOutput.includes("Cache input stream was empty")
-      ) {
-        this.appendStepLog(
-          step.id,
-          "[npm] Cache corruption detected. Resetting Node runtime and clearing cache..."
-        );
-        await nodeRuntime.reboot();
-        const freshSyncService = new ProjectSyncService(api, nodeRuntime);
-        await freshSyncService.syncToNode({ isInstall: true });
-        await nodeRuntime.spawn("npm", ["cache", "clean", "--force"], { cwd: "/project" }).catch(() => {});
-        this.appendStepLog(step.id, "$ npm install (retry)");
-        installResult = await nodeRuntime.spawn("npm", ["install"], {
-          cwd: "/project",
-          onOutput: (chunk) => this.appendStepLog(step.id, chunk),
-        });
-      }
+    const result = await syncService.installForSetup({ onOutput: (chunk) => this.appendStepLog(step.id, chunk) });
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr || result.stdout || `npm install failed with exit code ${result.exitCode}`);
     }
-
-    if (installResult.exitCode !== 0) {
-      const err = installResult.stderr || installResult.stdout || `npm install failed with exit code ${installResult.exitCode}`;
-      throw new Error(err);
-    }
-
-    // Verify Rollup WASM installation
-    const rollupCheck = await verifyRollupInstallation(nodeRuntime, nodeRuntime.getFs());
-    if (!rollupCheck.valid) {
-      throw new Error(rollupCheck.error || "Rollup installation verification failed");
-    }
-
-    // Ensure @tailwindcss/oxide, lightningcss, and Vite compatibility shims in Vivari
-    await ensureTailwindOxideShim(nodeRuntime.getFs()).catch(() => {});
-    await ensureLightningCssCompatibility(nodeRuntime.getFs()).catch(() => {});
-    await ensureViteCompatibilityShim(nodeRuntime.getFs()).catch(() => {});
 
     this.appendStepLog(step.id, "npm dependencies installed successfully.");
   }
@@ -1305,9 +1271,6 @@ export class ProjectSetupOrchestrator {
     }
 
     this.appendStepLog(step.id, "Executing frontend build with Vite...");
-    await ensureTailwindOxideShim(nodeRuntime.getFs()).catch(() => {});
-    await ensureLightningCssCompatibility(nodeRuntime.getFs()).catch(() => {});
-    await ensureViteCompatibilityShim(nodeRuntime.getFs()).catch(() => {});
     const syncService = new ProjectSyncService(api, nodeRuntime);
     const buildResult = await syncService.build({
       onOutput: (chunk) => this.appendStepLog(step.id, chunk),
@@ -1329,6 +1292,7 @@ export class ProjectSetupOrchestrator {
 
     this.appendStepLog(step.id, "Publishing Filament assets ($ php artisan filament:assets)...");
     const res = await api.runArtisan(["filament:assets"]);
+    this.filamentAssetsPublished = res.exitCode === 0;
     if (res.stdout) {
       this.appendStepLog(step.id, res.stdout);
     }

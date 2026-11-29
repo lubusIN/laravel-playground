@@ -1,0 +1,180 @@
+import { MAX_PROJECT_ARCHIVE_BYTES } from "./projectArchive";
+import { getDeploymentConfigValidation, matchesTrustedPreviewRevision, type TrustedPreviewRevision } from "./deploymentConfig";
+
+const RELEASE_PATH = "/__prebuilt_release__";
+const RELEASE_KEY = /^playground-([a-f0-9]{40})-[1-9][0-9]{0,15}$/;
+
+export function canActivatePreparedWorkspace(revision: TrustedPreviewRevision, location: URL): boolean {
+  if (!/^[a-f0-9]{40}$/i.test(revision.commitSha)) return false;
+  const deployment = getDeploymentConfigValidation();
+  if (!deployment.valid) return false;
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const dedicated = matchesTrustedPreviewRevision(deployment.config, revision);
+  if (loopback && import.meta.env.DEV && import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW === "true") {
+    return (import.meta.env.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true" ||
+      import.meta.env.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true") &&
+      (deployment.config.mode === "standard" || dedicated);
+  }
+  return import.meta.env.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true" && dedicated &&
+    (deployment.config.trustedPreviewOrigin === location.origin ||
+      (loopback && import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW === "true"));
+}
+
+export async function fetchActivePreparedRelease(revision: TrustedPreviewRevision, origin: string, signal: AbortSignal) {
+  const options = { signal, cache: "no-store", redirect: "error" } as const;
+  const inventory = await fetch(new URL(RELEASE_PATH, origin), options);
+  if (inventory.status === 404) return null;
+  if (!inventory.ok || !inventory.headers.get("content-type")?.includes("application/json")) {
+    throw new Error("Approved release data is unavailable.");
+  }
+  const registry = await inventory.json();
+  const key = registry.active;
+  if (registry.version !== 1 || typeof key !== "string" ||
+      RELEASE_KEY.exec(key)?.[1] !== revision.commitSha.toLowerCase() || !Array.isArray(registry.releases)) return null;
+  const approved = registry.releases.find((entry: any) => entry?.key === key);
+  if (!approved || !Number.isSafeInteger(approved.assetId) || !Number.isSafeInteger(approved.releaseId) ||
+      typeof approved.releaseRepository !== "string") throw new Error("The active release is missing its asset identity.");
+  const url = new URL(`${RELEASE_PATH}/${key}/workspace.json`, origin);
+  const response = await fetch(url, options);
+  if (!response.ok) throw new Error(`Approved release descriptor returned HTTP ${response.status}.`);
+  const value = await response.json();
+  const release = parsePreparedRelease(value);
+  if (release.repository.toLowerCase() !== `${revision.owner}/${revision.repo}`.toLowerCase() ||
+      release.commit !== revision.commitSha.toLowerCase() || value.key !== key ||
+      value.releaseRepository !== approved.releaseRepository || value.releaseId !== approved.releaseId || value.assetId !== approved.assetId) {
+    throw new Error("The prepared release does not match the approved application and asset.");
+  }
+  return { release, url };
+}
+
+export interface PreparedWorkspace {
+  version: 1;
+  repository: string;
+  commit: string;
+  php: "8.3" | "8.4";
+  extensions: string[];
+  prepared: { database: true; frontend: true };
+}
+
+export interface PreparedRelease extends PreparedWorkspace {
+  archive: { url: string; bytes: number; sha256: string };
+}
+
+export function parsePreparedRelease(value: any): PreparedRelease {
+  if (!value || value.version !== 1 || typeof value.repository !== "string" ||
+      !/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(value.repository) ||
+      typeof value.commit !== "string" || !/^[a-f0-9]{40}$/.test(value.commit) ||
+      !["8.3", "8.4"].includes(value.php) || !Array.isArray(value.extensions) ||
+      value.extensions.length > 32 || !value.extensions.every((name: unknown) =>
+        typeof name === "string" && /^[a-z0-9_-]{1,40}$/i.test(name)) ||
+      value.prepared?.database !== true || value.prepared?.frontend !== true ||
+      typeof value.archive?.url !== "string" || !Number.isInteger(value.archive.bytes) ||
+      value.archive.bytes < 1 || value.archive.bytes > MAX_PROJECT_ARCHIVE_BYTES ||
+      typeof value.archive.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.archive.sha256)) {
+    throw new Error("Invalid experimental workspace descriptor.");
+  }
+  return value;
+}
+
+export async function downloadPreparedWorkspace(
+  release: PreparedRelease, descriptorUrl: URL, signal: AbortSignal,
+  progress: (bytes: number) => void,
+): Promise<ArrayBuffer> {
+  const source = new URL(release.archive.url, descriptorUrl);
+  const approvedRoute = descriptorUrl.pathname.startsWith("/__prebuilt_release__/");
+  if (approvedRoute && source.href !== new URL("./workspace.zip", descriptorUrl).href) {
+    throw new Error("Archive URL does not match the approved bundle.");
+  }
+  const githubPath = `/${release.repository.toLowerCase()}/releases/download/`;
+  if (source.username || source.password || source.hash || (source.origin !== descriptorUrl.origin &&
+    !(source.origin === "https://github.com" && source.pathname.toLowerCase().startsWith(githubPath)))) {
+    throw new Error("Archive URL is outside the permitted release location.");
+  }
+  const response = await fetch(source, {
+    signal,
+    credentials: approvedRoute ? "same-origin" : "omit",
+    redirect: approvedRoute ? "error" : "follow",
+  });
+  if (!response.ok || !response.body) throw new Error(`Workspace download failed (HTTP ${response.status}).`);
+  const finalUrl = new URL(response.url);
+  if (finalUrl.origin !== source.origin && !(source.origin === "https://github.com" &&
+      finalUrl.origin === "https://release-assets.githubusercontent.com")) {
+    await response.body.cancel();
+    throw new Error("Unexpected workspace download redirect.");
+  }
+
+  const header = response.headers.get("content-length");
+  if (header && Number(header) !== release.archive.bytes) {
+    await response.body.cancel();
+    throw new Error("Workspace archive length does not match the descriptor.");
+  }
+  const bytes = new Uint8Array(release.archive.bytes);
+  const reader = response.body.getReader();
+  let received = 0;
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      if (received + value.byteLength > bytes.byteLength) throw new Error("Workspace archive exceeds its declared size.");
+      bytes.set(value, received);
+      received += value.byteLength;
+      progress(received);
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  if (received !== bytes.byteLength) throw new Error("Workspace archive is incomplete.");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  if (hex !== release.archive.sha256) throw new Error("Workspace archive SHA-256 verification failed.");
+  return bytes.buffer;
+}
+
+export function validatePreparedArchive(files: Record<string, Uint8Array>, expected: PreparedWorkspace): void {
+  const text = new TextDecoder();
+  const metadata = JSON.parse(text.decode(files["_playground/prebuilt.json"]));
+  if (metadata.version !== expected.version || metadata.repository !== expected.repository ||
+      metadata.commit !== expected.commit || metadata.php !== expected.php ||
+      JSON.stringify(metadata.extensions) !== JSON.stringify(expected.extensions) ||
+      metadata.prepared?.database !== true || metadata.prepared?.frontend !== true) {
+    throw new Error("Workspace metadata does not match the reviewed release descriptor.");
+  }
+  for (const path of Object.keys(files)) {
+    if (path.includes("\\") || path.split("/").includes(".") ||
+        /^(\.env(?:$|[.](?!example$))|node_modules\/|\.composer\/|public\/hot$)/.test(path) ||
+        /^(bootstrap\/cache|storage\/(?:logs|framework\/(?:sessions|views|cache|testing)))\/(?!\.gitignore$|$)/.test(path) ||
+        /(^|\/)auth\.json$/i.test(path)) {
+      throw new Error("Workspace archive contains runtime state or an unsupported path.");
+    }
+  }
+  for (const path of ["artisan", "composer.json", "composer.lock", "vendor/autoload.php", "vendor/composer/installed.json",
+    "package.json", "package-lock.json", "public/index.php", "database/database.sqlite"]) {
+    if (!files[path]?.byteLength) throw new Error(`Missing prepared workspace file ${path}.`);
+  }
+  if (text.decode(files["database/database.sqlite"].subarray(0, 16)) !== "SQLite format 3\0") {
+    throw new Error("The prepared database is not SQLite.");
+  }
+
+  const manifestBytes = files["public/build/manifest.json"] ?? files["public/build/.vite/manifest.json"];
+  if (!manifestBytes) throw new Error("Missing prepared Vite manifest.");
+  const manifest = JSON.parse(text.decode(manifestBytes));
+  if (!manifest || typeof manifest !== "object" || !Object.values(manifest).length) throw new Error("Empty Vite manifest.");
+  for (const entry of Object.values(manifest) as any[]) {
+    if (!entry?.file || typeof entry.file !== "string") throw new Error("Invalid Vite manifest entry.");
+    for (const asset of [entry.file, ...(entry.css ?? []), ...(entry.assets ?? [])]) {
+      if (typeof asset !== "string" || !files[`public/build/${asset}`]?.byteLength) {
+        throw new Error("The prepared Vite manifest references a missing asset.");
+      }
+    }
+    for (const dependency of [...(entry.imports ?? []), ...(entry.dynamicImports ?? [])]) {
+      if (typeof dependency !== "string" || !Object.hasOwn(manifest, dependency)) {
+        throw new Error("The prepared Vite manifest references a missing entry.");
+      }
+    }
+  }
+}

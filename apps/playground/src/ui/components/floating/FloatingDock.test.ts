@@ -8,7 +8,6 @@ import { FloatingDock } from "./FloatingDock";
 describe("FloatingDock component", () => {
   const baseProps = {
     previewPath: "/",
-    setPreviewPath: vi.fn(),
     onNavigate: vi.fn(),
     onReload: vi.fn(),
     autoSaveStatus: "saved" as const,

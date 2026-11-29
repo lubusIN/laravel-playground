@@ -3,6 +3,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   validateDeploymentConfig,
+  allowsTrustedLocalPreview,
+  matchesTrustedPreviewRevision,
   isDedicatedDeployment,
   getDeploymentFeatures,
   isRepositoryAllowedInDeployment,
@@ -35,6 +37,51 @@ describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
       const res = validateDeploymentConfig({ VITE_PLAYGROUND_MODE: "standard" });
       expect(res.valid).toBe(true);
       expect(res.config.mode).toBe("standard");
+    });
+
+    it("allows local preview trust for the Vite worker and preserves the pinned dedicated build diagnostic", () => {
+      const standard = validateDeploymentConfig({});
+      expect(allowsTrustedLocalPreview(standard, "localhost", true)).toBe(true);
+      expect(allowsTrustedLocalPreview(standard, "127.0.0.1", true)).toBe(true);
+      expect(allowsTrustedLocalPreview(standard, "[::1]", true)).toBe(true);
+      expect(allowsTrustedLocalPreview(standard, "localhost", false)).toBe(false);
+      expect(allowsTrustedLocalPreview(standard, "localhost.example.test", true)).toBe(false);
+      expect(allowsTrustedLocalPreview(standard, "192.168.1.2", true)).toBe(false);
+
+      const dedicated = {
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+      };
+      const unpinned = validateDeploymentConfig({ ...dedicated, VITE_PLAYGROUND_REF: "testing/features" });
+      expect(allowsTrustedLocalPreview(unpinned, "localhost", false)).toBe(false);
+      const pinned = validateDeploymentConfig({ ...dedicated, VITE_PLAYGROUND_REF: "a".repeat(40) });
+      expect(allowsTrustedLocalPreview(pinned, "localhost", false)).toBe(true);
+      expect(allowsTrustedLocalPreview(pinned, "gymie-playground.lubus.in", true)).toBe(false);
+      expect(allowsTrustedLocalPreview({ ...pinned, valid: false }, "localhost", true)).toBe(false);
+    });
+
+    it("only accepts hosted trust on a dedicated deployment with a full pin and exact HTTPS origin", () => {
+      const commitSha = "41901d0aa47dc9fb66558a131e612ff86b0ce177";
+      const env = {
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_REF: commitSha,
+        VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN: "https://gymie-playground.lubus.in",
+      };
+      const { config, valid } = validateDeploymentConfig(env);
+      expect(valid).toBe(true);
+      expect(config.trustedPreviewOrigin).toBe(env.VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN);
+      const revision = { owner: "lubusIN", repo: "gymie", commitSha };
+      expect(matchesTrustedPreviewRevision(config, revision)).toBe(true);
+      expect(matchesTrustedPreviewRevision(config, { ...revision, owner: "another" })).toBe(false);
+      expect(matchesTrustedPreviewRevision(config, { ...revision, repo: "another" })).toBe(false);
+      expect(matchesTrustedPreviewRevision(config, { ...revision, commitSha: commitSha.slice(0, 10) })).toBe(false);
+      expect(matchesTrustedPreviewRevision(config, { ...revision, commitSha: "f".repeat(40) })).toBe(false);
+      expect(validateDeploymentConfig({ ...env, VITE_PLAYGROUND_REF: "testing/features" }).valid).toBe(false);
+      expect(validateDeploymentConfig({ ...env, VITE_PLAYGROUND_MODE: "standard" }).config.trustedPreviewOrigin).toBeUndefined();
+      for (const origin of ["http://example.com", "https://example.com/", "https://*.example.com", "https://user@example.com", "https://example.com?ref=main"]) {
+        expect(validateDeploymentConfig({ ...env, VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN: origin }).valid).toBe(false);
+      }
     });
 
     it("rejects invalid VITE_PLAYGROUND_MODE values", () => {
@@ -292,7 +339,6 @@ describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
         React.createElement(FloatingDock, {
           features: getDeploymentFeatures(dedicatedConfig),
           previewPath: "/dashboard",
-          setPreviewPath: vi.fn(),
           onNavigate: vi.fn(),
           onReload: vi.fn(),
           autoSaveStatus: "saved",

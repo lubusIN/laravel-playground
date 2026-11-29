@@ -20,7 +20,25 @@ export interface DeploymentConfig {
   mode: PlaygroundDeploymentMode;
   repository?: DedicatedRepositoryTarget;
   ref?: string;
+  trustedPreviewOrigin?: string;
   networking?: DeploymentNetworkingConfig;
+}
+
+export interface TrustedPreviewRevision {
+  owner: string;
+  repo: string;
+  commitSha: string;
+}
+
+export function matchesTrustedPreviewRevision(
+  config: DeploymentConfig,
+  revision: Partial<TrustedPreviewRevision> | null | undefined,
+): boolean {
+  return config.mode === "dedicated" &&
+    !!config.repository && /^[a-f0-9]{40}$/i.test(config.ref ?? "") &&
+    typeof revision?.owner === "string" && revision.owner.toLowerCase() === config.repository.owner.toLowerCase() &&
+    typeof revision.repo === "string" && revision.repo.toLowerCase() === config.repository.repo.toLowerCase() &&
+    typeof revision.commitSha === "string" && revision.commitSha.toLowerCase() === config.ref!.toLowerCase();
 }
 
 export interface DeploymentFeatures {
@@ -114,6 +132,17 @@ export interface DeploymentConfigValidationResult {
   valid: boolean;
   config: DeploymentConfig;
   errors: string[];
+}
+
+export function allowsTrustedLocalPreview(
+  deployment: DeploymentConfigValidationResult,
+  hostname: string,
+  isDevWorker: boolean,
+): boolean {
+  if (!deployment.valid || !["127.0.0.1", "localhost", "[::1]"].includes(hostname)) return false;
+  return isDevWorker || (
+    deployment.config.mode === "dedicated" && /^[a-f0-9]{40}$/i.test(deployment.config.ref ?? "")
+  );
 }
 
 export interface EffectiveLauncherParams {
@@ -257,6 +286,17 @@ export function validateDeploymentConfig(
     errors.push(parsedRef.error);
   }
 
+  const trustedPreviewOrigin = readEnvString(sourceEnv, "VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN");
+  if (trustedPreviewOrigin) {
+    const origin = URL.canParse(trustedPreviewOrigin) ? new URL(trustedPreviewOrigin) : null;
+    if (!origin || origin.protocol !== "https:" || origin.origin !== trustedPreviewOrigin || origin.hostname.includes("*")) {
+      errors.push("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN must be one exact HTTPS origin without a trailing slash.");
+    }
+    if (!/^[a-f0-9]{40}$/i.test(rawRef)) {
+      errors.push("A trusted preview requires VITE_PLAYGROUND_REF to be a full 40-character commit SHA.");
+    }
+  }
+
   // Optional deployment-level networking approval for dedicated deployments.
   // Support both canonical VITE_PLAYGROUND_NETWORK_* and legacy/alias VITE_PLAYGROUND_NETWORKING_*.
   const rawNetMode = (
@@ -276,9 +316,9 @@ export function validateDeploymentConfig(
   ).toLowerCase();
 
   let netMode: NetworkingMode = "disabled";
-  if (rawNetMode === "" || rawNetMode === "disabled") {
+  if (rawNetMode === "") {
     netMode = rawNetApproved === "true" ? "public" : "disabled";
-  } else if (rawNetMode === "public" || rawNetMode === "restricted") {
+  } else if (rawNetMode === "disabled" || rawNetMode === "public" || rawNetMode === "restricted") {
     netMode = rawNetMode;
   } else {
     errors.push(
@@ -335,6 +375,7 @@ export function validateDeploymentConfig(
       mode: "dedicated",
       repository: parsedRepo.target,
       ref: parsedRef.ref,
+      ...(trustedPreviewOrigin ? { trustedPreviewOrigin } : {}),
       ...(deploymentNetworking ? { networking: deploymentNetworking } : {}),
     },
     errors: [],

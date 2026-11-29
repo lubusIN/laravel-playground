@@ -362,7 +362,6 @@ describe("Composer Package Installation UI — Compact Activity Indicator", () =
     const html = renderToStaticMarkup(
       React.createElement(FloatingDock, {
         previewPath: "/",
-        setPreviewPath: vi.fn(),
         onNavigate: vi.fn(),
         onReload: vi.fn(),
         autoSaveStatus: "saved",

@@ -8,6 +8,8 @@
  * - Cross-Origin Resource Sharing (CORS) with CORP headers for cross-origin isolation
  */
 
+import { validateOutboundUrl } from "./_net_security.js";
+
 const ALLOWED_HOSTS = new Set([
   "packagist.org",
   "repo.packagist.org",
@@ -228,10 +230,23 @@ function corsHeaders(req) {
     "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, ETag, Last-Modified",
     "Access-Control-Max-Age": "86400",
     "Cross-Origin-Resource-Policy": "cross-origin",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+    "X-Content-Type-Options": "nosniff",
   };
 }
 
-export async function handleProxyRequest(request, env = {}) {
+function canonicalGitHubArchiveSha(from, to) {
+  if (from.origin !== "https://api.github.com" || to.origin !== from.origin || to.search || to.hash) return null;
+  const source = from.pathname.match(/^\/repos\/[^/]+\/[^/]+\/zipball\/([a-f0-9]{40})$/i)?.[1].toLowerCase();
+  const canonical = to.pathname.match(/^\/repositories\/[1-9]\d*\/zipball\/([a-f0-9]{40})$/i)?.[1].toLowerCase();
+  return source && source === canonical ? source : null;
+}
+
+export async function handleProxyRequest(
+  request,
+  env = {},
+  { fetchFn = fetch } = {}
+) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -278,8 +293,9 @@ export async function handleProxyRequest(request, env = {}) {
     });
   }
 
-  if (parsedTarget.protocol !== "https:" && parsedTarget.protocol !== "http:") {
-    return new Response(JSON.stringify({ error: "Only HTTP/HTTPS protocols are permitted." }), {
+  const targetCheck = validateOutboundUrl(parsedTarget);
+  if (!targetCheck.valid) {
+    return new Response(JSON.stringify({ error: targetCheck.error }), {
       status: 400,
       headers: { "Content-Type": "application/json", ...corsHeaders(request) },
     });
@@ -322,11 +338,41 @@ export async function handleProxyRequest(request, env = {}) {
   }
 
   try {
-    const upstreamResponse = await fetch(parsedTarget.toString(), {
-      method: request.method,
-      headers: upstreamHeaders,
-      redirect: "follow",
-    });
+    let next = parsedTarget;
+    let previous = null;
+    let canonicalArchiveSha = null;
+    let upstreamResponse;
+    const signal = AbortSignal.timeout(30_000);
+    for (let hop = 0; hop <= 5; hop++) {
+      // GitHub can canonicalize a renamed repository by ID before serving its archive.
+      const numericArchiveSha = deploymentConfig.mode === "dedicated" && previous && !canonicalArchiveSha
+        ? canonicalGitHubArchiveSha(previous, next)
+        : null;
+      const canonicalDownload = !canonicalArchiveSha || (
+        next.origin === "https://codeload.github.com" && !next.search && !next.hash &&
+        next.pathname.match(/^\/[^/]+\/[^/]+\/(?:legacy\.zip|zip)\/([a-f0-9]{40})$/i)?.[1].toLowerCase() === canonicalArchiveSha
+      );
+      if (!validateOutboundUrl(next).valid || !isHostAllowed(next.hostname) ||
+          !canonicalDownload || (!numericArchiveSha && !evaluateProxyTargetPolicy(next, deploymentConfig).allowed)) {
+        return new Response(JSON.stringify({ error: "Upstream redirect is outside the source proxy policy." }), {
+          status: 403,
+          headers: { "Content-Type": "application/json", ...corsHeaders(request) },
+        });
+      }
+      upstreamResponse = await fetchFn(next.toString(), {
+        method: request.method,
+        headers: upstreamHeaders,
+        redirect: "manual",
+        signal,
+      });
+      if (![301, 302, 303, 307, 308].includes(upstreamResponse.status)) break;
+      const location = upstreamResponse.headers.get("location");
+      await upstreamResponse.body?.cancel();
+      if (!location || hop === 5) throw new Error("Source proxy redirect limit reached.");
+      canonicalArchiveSha ??= numericArchiveSha;
+      previous = next;
+      next = new URL(location, next);
+    }
 
     const responseHeaders = new Headers(corsHeaders(request));
     const passthroughHeaders = [
@@ -337,7 +383,10 @@ export async function handleProxyRequest(request, env = {}) {
       "last-modified",
       "cache-control",
     ];
+    const contentEncoding = upstreamResponse.headers.get("content-encoding");
     for (const h of passthroughHeaders) {
+      // Fetch can decode the body while retaining the upstream encoded length.
+      if (h === "content-length" && contentEncoding && contentEncoding.toLowerCase() !== "identity") continue;
       const val = upstreamResponse.headers.get(h);
       if (val) responseHeaders.set(h, val);
     }
