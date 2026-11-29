@@ -281,6 +281,10 @@ if (!file_exists($core)) {
 require $core;
 `;
   await fs.writeFile(wrapperPath, wrapper, "utf8");
+  await fs.copyFile(
+    path.join(ROOT, "apps", "playground", "public", "licenses", "Adminer-Apache-2.0.txt"),
+    path.join(toolsDir, "adminer-LICENSE.txt")
+  );
 
   // Download Adminer core if missing (or if the user wants a fresh copy via --clean).
   if (await exists(corePath)) return;

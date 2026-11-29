@@ -70,3 +70,7 @@ The Workspace menu includes **Browser Build** in development. It sends only fron
 Prepare the runtime image as described in `tools/browser-runtime-spike/README.md`, then run `corepack pnpm browser-runtime` alongside `corepack pnpm dev`. Open **Workspace → Browser Build**, wait for “Runtime ready,” then click **Build assets**. For a deployed static app, set `VITE_BROWSER_RUNTIME_URL` at build time, serve the runtime assets separately, and configure the app host with COOP/COEP and a `cross-origin-isolated` Permissions-Policy allowing the runtime origin. This path is not validated for production or every browser.
 
 If Browser Build reports that the page is not cross-origin isolated, restart the dev server and hard reload the Playground tab. In DevTools, `window.crossOriginIsolated` must be `true`. For a static host, the Playground HTML response needs `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Permissions-Policy: cross-origin-isolated=(self "https://your-runtime-origin.example")`. The separate runtime must also allow cross-origin embedding (the included runtime server does this). Serve both over HTTPS in production; JavaScript cannot add these document headers after the page has loaded.
+
+## License
+
+Playground is licensed under the [MIT License](LICENSE). Bundled third-party assets retain their [license notices](apps/playground/public/THIRD-PARTY-NOTICES.txt).

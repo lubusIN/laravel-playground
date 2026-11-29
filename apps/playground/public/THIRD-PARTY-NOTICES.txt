@@ -1,0 +1,21 @@
+Third-party notices for Playground for Laravel
+
+Inter 4.0
+Copyright (c) 2016 The Inter Project Authors
+SIL Open Font License 1.1. See licenses/Inter-OFL-1.1.txt.
+Source: https://github.com/rsms/inter/tree/a521315959ee183f0c1195149335a0720edc403f
+
+JetBrains Mono 2.304
+Copyright 2020 The JetBrains Mono Project Authors
+SIL Open Font License 1.1. See licenses/JetBrainsMono-OFL-1.1.txt.
+Source: https://github.com/JetBrains/JetBrainsMono/tree/v2.304
+
+Vivari 1.1.3
+Copyright (c) 2026 Duc Trung Mai and Vivari contributors
+MIT License. See licenses/Vivari-MIT.txt.
+Source: https://github.com/maitrungduc1410/vivari/tree/cec9e817d925e13bd3a59f88e41d67b37a95c43a
+
+Adminer 4.8.1
+Copyright (c) 2007 Jakub Vrana
+Distributed under the Apache License, Version 2.0. See licenses/Adminer-Apache-2.0.txt.
+Source: https://github.com/vrana/adminer/releases/tag/v4.8.1
