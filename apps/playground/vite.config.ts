@@ -4,6 +4,8 @@ import { VitePWA } from "vite-plugin-pwa";
 import fs from "node:fs";
 import dns from "node:dns/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import tailwindConfig from "./tailwind.config";
@@ -12,9 +14,7 @@ import {
   injectBuildTimeBrandingHtml,
   resolveBuildTimeDedicatedBranding,
 } from "./src/setup/buildTimeBranding";
-// @ts-expect-error JS Cloudflare Function helper
-import { evaluateProxyTargetPolicy, isHostAllowed } from "../../functions/__composer_proxy__.js";
-// @ts-expect-error JS Cloudflare Function helper
+import { handleProxyRequest } from "../../functions/__composer_proxy__.js";
 import { handleNetProxyRequest } from "../../functions/__net_proxy__.js";
 import { isBlockedIpAddress } from "../../functions/_net_security.js";
 
@@ -205,18 +205,30 @@ function handleLocalPhp84Wasm(req: any, res: any, next: any) {
 function phpWasmIcuDataPlugin(options: { isBuild: boolean; icuUrl?: string; isWorker?: boolean }) {
   const VIRTUAL_ID = "virtual:php-wasm-icu-data";
   const RESOLVED_ID = "\0" + VIRTUAL_ID;
+  const BYTES_ID = "virtual:php-wasm-icu-bytes";
+  const RESOLVED_BYTES_ID = "\0" + BYTES_ID;
 
   return {
     name: "php-wasm-icu-data",
     enforce: "pre" as const,
     resolveId(id: string) {
+      if (id === BYTES_ID || id === RESOLVED_BYTES_ID) return RESOLVED_BYTES_ID;
       if (id.includes("shared/icu.dat") || id.includes("icu.dat?url") || id === VIRTUAL_ID) {
         return RESOLVED_ID;
       }
       return null;
     },
     load(id: string) {
-      if (id !== RESOLVED_ID) return null;
+      if (id === RESOLVED_ID) {
+        return `
+import { loadIcuData, ICU_CDN_FALLBACK } from "${BYTES_ID}";
+const url = await loadIcuData()
+  .then(bytes => URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" })))
+  .catch(() => ICU_CDN_FALLBACK);
+export default url;
+`;
+      }
+      if (id !== RESOLVED_BYTES_ID) return null;
 
       const configuredUrl = options.icuUrl ? JSON.stringify(options.icuUrl) : "null";
 
@@ -231,6 +243,7 @@ const CDN_FALLBACKS = [
   "https://cdn.jsdelivr.net/npm/@php-wasm/web@3.1.1/shared/icu.dat",
   "https://unpkg.com/@php-wasm/web@3.1.1/shared/icu.dat"
 ];
+export const ICU_CDN_FALLBACK = CDN_FALLBACKS[0];
 
 function isValidIcuBuffer(buf) {
   if (!buf || buf.byteLength !== EXPECTED_SIZE) return false;
@@ -274,7 +287,7 @@ async function tryFetchSplitParts(base) {
   }
 }
 
-async function resolveIcuData() {
+export async function loadIcuData() {
   // 1. Try persistent CacheStorage first for fast offline/reload loads
   if (typeof caches !== "undefined") {
     try {
@@ -282,10 +295,7 @@ async function resolveIcuData() {
       const matched = await cache.match(CACHE_KEY);
       if (matched) {
         const buf = await matched.arrayBuffer();
-        if (isValidIcuBuffer(buf)) {
-          const blob = new Blob([buf], { type: "application/octet-stream" });
-          return URL.createObjectURL(blob);
-        }
+        if (isValidIcuBuffer(buf)) return buf;
       }
     } catch {
       // cache lookup error is non-fatal
@@ -321,7 +331,7 @@ async function resolveIcuData() {
     }
   }
 
-  // If a valid buffer was retrieved from any source, cache it and return a Blob URL
+  // Keep the validated data available to later runtimes and offline recovery.
   if (validBuffer) {
     if (typeof caches !== "undefined") {
       try {
@@ -336,20 +346,11 @@ async function resolveIcuData() {
         // caching failure is non-fatal
       }
     }
-    try {
-      const blob = new Blob([validBuffer], { type: "application/octet-stream" });
-      return URL.createObjectURL(blob);
-    } catch {
-      // fallback to CDN URL string if Blob URL creation fails
-    }
+    return validBuffer;
   }
 
-  // Final fallback: return primary CDN URL directly
-  return CDN_FALLBACKS[0];
+  throw new Error("Unable to load valid ICU 74 data.");
 }
-
-const icuDataUrl = await resolveIcuData();
-export default icuDataUrl;
 `;
     },
     generateBundle(this: any) {
@@ -525,100 +526,80 @@ function devScopeFallback() {
   };
 }
 
+function prebuiltWorkspaceExperiment() {
+  const bundleDirectory = path.resolve(__dirname, process.env.PLAYGROUND_LOCAL_PREBUILT_DIR || "scratch/prebuilt");
+  const handler = async (req: any, res: any, next: () => void) => {
+    const filename = /^\/__prebuilt_workspace__\/(workspace\.(?:json|zip))$/.exec(req.url ?? "")?.[1];
+    if (!filename) return next();
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket?.remoteAddress) ||
+        !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(req.headers.host ?? "")) {
+      res.statusCode = 404;
+      return res.end();
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.statusCode = 405;
+      return res.end();
+    }
+    const file = path.join(bundleDirectory, filename);
+    try {
+      const info = await fs.promises.stat(file);
+      res.setHeader("Content-Type", filename.endsWith(".zip") ? "application/zip" : "application/json");
+      res.setHeader("Content-Length", info.size);
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method === "HEAD") return res.end();
+      await pipeline(fs.createReadStream(file), res);
+    } catch {
+      if (!res.headersSent && !res.destroyed) {
+        res.statusCode = 404;
+        res.end("Prepare the experimental workspace bundle first.");
+      }
+    }
+  };
+  return {
+    name: "prebuilt-workspace-experiment",
+    configureServer(server: any) { server.middlewares.use(handler); },
+    configurePreviewServer(server: any) { server.middlewares.use(handler); },
+  };
+}
+
 function restrictedComposerProxyPlugin(deploymentConfig: { mode: string; repository?: { fullName: string } }) {
   const handler = async (req: any, res: any, next: () => void) => {
     if (!req.url?.startsWith("/__composer_proxy__")) {
       return next();
     }
     try {
-      const parsedReq = new URL(req.url, "http://localhost");
-      const target = parsedReq.searchParams.get("url");
-      if (!target) {
-        res.statusCode = 200;
-        res.setHeader("Content-Type", "application/json");
-        res.end(
-          JSON.stringify({
-            service: "laravel-playground-composer-proxy",
-            status: "healthy",
-            mode: deploymentConfig.mode,
-            ...(deploymentConfig.mode === "dedicated" && deploymentConfig.repository?.fullName
-              ? { repository: deploymentConfig.repository.fullName.toLowerCase() }
-              : {}),
-          })
-        );
-        return;
-      }
-      let targetUrl: URL;
-      try {
-        targetUrl = new URL(target);
-      } catch {
-        res.statusCode = 400;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Invalid target url" }));
-        return;
-      }
-      if (targetUrl.protocol !== "https:" && targetUrl.protocol !== "http:") {
-        res.statusCode = 400;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Only http and https protocols allowed" }));
-        return;
-      }
-      if (!isHostAllowed(targetUrl.hostname)) {
-        res.statusCode = 403;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: `Host "${targetUrl.hostname}" not permitted by restricted proxy.` }));
-        return;
-      }
-      const policy = evaluateProxyTargetPolicy(targetUrl, {
-        mode: deploymentConfig.mode,
-        repository: deploymentConfig.repository?.fullName || "",
+      const request = new Request(new URL(req.url, "http://localhost"), {
+        method: req.method,
+        headers: req.headers,
       });
-      if (!policy.allowed) {
-        res.statusCode = 403;
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: policy.reason || "Target URL is not permitted in dedicated mode." }));
-        return;
-      }
-
-      const headers: Record<string, string> = {
-        "User-Agent": "Composer/2.10.3 (Laravel-Playground-Browser)",
-        Accept: req.headers["accept"] || "*/*"
-      };
-      if (req.headers["if-modified-since"]) {
-        headers["If-Modified-Since"] = String(req.headers["if-modified-since"]);
-      }
-      if (req.headers["if-none-match"]) {
-        headers["If-None-Match"] = String(req.headers["if-none-match"]);
-      }
-
-      const response = await fetch(targetUrl.toString(), {
-        method: req.method || "GET",
-        headers,
-        redirect: "follow"
+      const response = await handleProxyRequest(request, {
+        VITE_PLAYGROUND_MODE: deploymentConfig.mode,
+        VITE_PLAYGROUND_REPOSITORY: deploymentConfig.repository?.fullName,
       });
-
       res.statusCode = response.status;
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-
-      const ct = response.headers.get("content-type");
-      if (ct) res.setHeader("Content-Type", ct);
-      const lm = response.headers.get("last-modified");
-      if (lm) res.setHeader("Last-Modified", lm);
-      const et = response.headers.get("etag");
-      if (et) res.setHeader("ETag", et);
-
-      if (response.status === 304) {
+      response.headers.forEach((value, name) => res.setHeader(name, value));
+      if (!response.body) {
         res.end();
         return;
       }
-
-      const arrayBuffer = await response.arrayBuffer();
-      res.end(Buffer.from(arrayBuffer));
-    } catch (e: any) {
+      const reader = response.body.getReader();
+      async function* chunks() {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            yield value;
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+      }
+      await pipeline(Readable.from(chunks()), res);
+    } catch (error) {
+      if (res.headersSent || res.destroyed) return;
       res.statusCode = 502;
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: "Proxy fetch failed: " + e.message }));
+      res.end(JSON.stringify({ error: error instanceof Error ? error.message : "Proxy fetch failed." }));
     }
   };
 
@@ -633,16 +614,7 @@ function restrictedComposerProxyPlugin(deploymentConfig: { mode: string; reposit
   };
 }
 
-function playgroundNetProxyPlugin(deploymentConfig: {
-  mode: string;
-  repository?: { fullName: string };
-  networking?: {
-    mode: string;
-    approved: boolean;
-    allowedOrigins: string[];
-    allowWriteMethods: boolean;
-  };
-}) {
+function playgroundNetProxyPlugin(env: Record<string, string | undefined>) {
   const resolveAndValidateNodeDns = async (hostname: string) => {
     const clean = String(hostname || "").trim().replace(/^\[|\]$/g, "");
     if (!clean) return { ok: false, error: "Empty hostname." };
@@ -681,24 +653,6 @@ function playgroundNetProxyPlugin(deploymentConfig: {
       const fullUrl = new URL(req.url, `${proto}://${host}`).toString();
       const method = String(req.method || "GET").toUpperCase();
 
-      const bodyBuf =
-        method === "GET" || method === "HEAD" || method === "OPTIONS"
-          ? undefined
-          : await new Promise<Buffer>((resolve, reject) => {
-              const chunks: Buffer[] = [];
-              let total = 0;
-              req.on("data", (chunk: Buffer) => {
-                total += chunk.length;
-                if (total > 2 * 1024 * 1024) {
-                  reject(new Error("Request body too large"));
-                  return;
-                }
-                chunks.push(chunk);
-              });
-              req.on("end", () => resolve(Buffer.concat(chunks)));
-              req.on("error", reject);
-            });
-
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers || {})) {
         if (Array.isArray(v)) {
@@ -711,21 +665,10 @@ function playgroundNetProxyPlugin(deploymentConfig: {
       const fetchReq = new Request(fullUrl, {
         method,
         headers,
-        body: bodyBuf && bodyBuf.length > 0 ? new Uint8Array(bodyBuf) : undefined,
       });
 
-      const netDep = deploymentConfig.networking;
-      const deploymentPolicyOverride = {
-        deploymentMode: deploymentConfig.mode === "dedicated" ? "dedicated" : "standard",
-        networkingMode: netDep?.mode || (deploymentConfig.mode === "dedicated" ? "disabled" : "public"),
-        approved: deploymentConfig.mode === "dedicated" ? Boolean(netDep?.approved && netDep?.mode !== "disabled") : true,
-        allowedOrigins: netDep?.allowedOrigins || [],
-        allowWriteMethods: Boolean(netDep?.allowWriteMethods),
-      };
-
-      const proxyRes = await handleNetProxyRequest(fetchReq, {}, {
+      const proxyRes = await handleNetProxyRequest(fetchReq, env, {
         resolveAndValidateDns: resolveAndValidateNodeDns,
-        deploymentPolicyOverride,
       });
 
       res.statusCode = proxyRes.status;
@@ -757,6 +700,7 @@ function deploymentMetadataPlugin(
     mode: string;
     repository?: { owner: string; repo: string; fullName: string };
     ref?: string;
+    trustedPreviewOrigin?: string;
     networking?: {
       mode: string;
       approved: boolean;
@@ -796,6 +740,7 @@ function deploymentMetadataPlugin(
             mode: deploymentConfig.mode,
             repository: deploymentConfig.repository || null,
             ref: deploymentConfig.ref || null,
+            trustedPreviewOrigin: deploymentConfig.trustedPreviewOrigin || null,
             networking: deploymentConfig.networking || null,
           },
           null,
@@ -824,6 +769,7 @@ export default defineConfig(({ command, mode }) => {
   }
   const deploymentConfig = deploymentValidation.config;
   const icuUrl = mergedEnv.VITE_ICU_DATA_URL;
+  const prebuiltExperiment = mergedEnv.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true";
 
   return {
     plugins: [
@@ -832,8 +778,9 @@ export default defineConfig(({ command, mode }) => {
       phpWasmAssetUrlFix(),
       tailwindMonacoIntellisenseData(),
       devScopeFallback(),
+      ...(prebuiltExperiment ? [prebuiltWorkspaceExperiment()] : []),
       restrictedComposerProxyPlugin(deploymentConfig),
-      playgroundNetProxyPlugin(deploymentConfig),
+      playgroundNetProxyPlugin(mergedEnv),
       deploymentMetadataPlugin(
         deploymentConfig,
         isBuild,
@@ -883,7 +830,8 @@ export default defineConfig(({ command, mode }) => {
       target: "es2022",
       rollupOptions: {
         input: {
-          app: path.resolve(__dirname, "index.html")
+          app: path.resolve(__dirname, "index.html"),
+          ...(prebuiltExperiment ? { prebuilt: path.resolve(__dirname, "prebuilt-workspace.html") } : {}),
         }
       }
     },

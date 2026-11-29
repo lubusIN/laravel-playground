@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { PlaygroundApi } from "../../php/client";
+import { MAX_PROJECT_ARCHIVE_BYTES } from "../../setup/projectArchive";
 import { nodeRuntime as defaultNodeRuntime, type NodeRuntimeManager } from "../../node/nodeRuntime";
 import { analyzeZipArchive, getStepDisplayLabel } from "../../setup/projectAnalyzer";
 import { ProjectSetupOrchestrator } from "../../setup/projectSetupOrchestrator";
@@ -139,6 +140,9 @@ export function ImportZipModal({
     setError(null);
 
     try {
+      if (selectedFile.size > MAX_PROJECT_ARCHIVE_BYTES) {
+        throw new Error("Project ZIP exceeds the 64 MiB download limit.");
+      }
       const buffer = await selectedFile.arrayBuffer();
       setFileBuffer(buffer);
       const result = await analyzeZipArchive(buffer);
@@ -228,9 +232,8 @@ export function ImportZipModal({
     if (onPrepareImport) {
       try {
         const prep = await onPrepareImport(file);
-        if (prep) {
-          importedProjectId = prep.projectId;
-        }
+        if (!prep) throw new Error("Could not establish ownership of the import workspace.");
+        importedProjectId = prep.projectId;
       } catch (prepErr: any) {
         console.error("[ImportZipModal] onPrepareImport failed:", prepErr);
         setError(`Failed to initialize import workspace: ${prepErr?.message || String(prepErr)}`);
@@ -245,7 +248,9 @@ export function ImportZipModal({
         await activeApi.setCurrentProject(newId, snap, sess);
         importedProjectId = newId;
       } catch (err) {
-        console.warn("[ImportZipModal] setCurrentProject fallback failed:", err);
+        setError(err instanceof Error ? err.message : String(err));
+        setStage("failed");
+        return;
       }
     }
 

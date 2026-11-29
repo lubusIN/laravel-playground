@@ -320,7 +320,7 @@ export async function handlePhpWorkerFetch(
           body: reqBody as BodyInit | undefined,
           mode: "cors",
           credentials: "omit",
-          redirect: "follow",
+          redirect: "error",
           signal: controller.signal,
         });
       } finally {

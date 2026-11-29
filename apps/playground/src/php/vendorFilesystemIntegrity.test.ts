@@ -39,7 +39,7 @@ describe("Vendor Filesystem Integrity and Self-Healing Recovery", () => {
     });
 
     it("ensures restoreDependencies guards vendor entries and sanitizes vendor directory state", () => {
-      expect(workerContent).toContain("async function restoreDependencies(snapshotName?: string)");
+      expect(workerContent).toContain("restoreDependencies: (name) => restoreDependencies(name)");
       expect(workerContent).toContain("sanitizeVendorDirectoryState();");
     });
 
@@ -49,8 +49,7 @@ describe("Vendor Filesystem Integrity and Self-Healing Recovery", () => {
     });
 
     it("ensures loadSnapshot invokes sanitizeVendorDirectoryState after rebooting workspace", () => {
-      expect(workerContent).toContain("async function loadSnapshot(name: string): Promise<void>");
-      expect(workerContent).toContain("sanitizeVendorDirectoryState();");
+      expect(workerContent).toMatch(/await rebootWorkspace\(\{[\s\S]*?\}\);\s+sanitizeVendorDirectoryState\(\);/);
     });
 
     it("ensures rebootWorkspace invokes sanitizeVendorDirectoryState", () => {

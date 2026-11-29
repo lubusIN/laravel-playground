@@ -4,13 +4,12 @@ import { buildSetupStepDefinitions } from "./projectAnalyzer";
 import {
   areFingerprintsEqual,
   isSetupStateCurrent,
-  type PersistedSetupState,
 } from "./setupPersistence";
 import {
   checkGitHubRepoUpdateAvailable,
 } from "./githubLauncherService";
 import { computePlaygroundConfigHash, type PlaygroundConfigV1 } from "./playgroundConfig";
-import type { ProjectAnalysis, SetupStep } from "./types";
+import type { PersistedSetupState, ProjectAnalysis, SetupStep } from "./types";
 
 describe("Repository Configuration V1 (playground.json) Integration Suite", () => {
   const baseAnalysis: ProjectAnalysis = {
@@ -374,7 +373,9 @@ describe("Repository Configuration V1 (playground.json) Integration Suite", () =
       expect(res.success).toBe(true);
 
       const previewStep = orchestrator.getSteps().find((s) => s.id === "prepare_preview");
-      expect(previewStep?.logs.some((l) => l.includes("User not found with email: missing@example.com"))).toBe(true);
+      expect(previewStep?.logs).toEqual(expect.arrayContaining([
+        expect.stringContaining("User not found with email: missing@example.com"),
+      ]));
     });
   });
 

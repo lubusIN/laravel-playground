@@ -1,6 +1,6 @@
 import type { MemoryDiagnostic } from "../php/memoryDiagnostics";
 import type { ProjectPhpCompatibilityResult } from "../php/phpVersionCompatibility";
-import type { PlaygroundConfigV1, SetupStepConfig } from "./playgroundConfig";
+import type { ConfiguredSetupStep, PlaygroundConfigV1 } from "./playgroundConfig";
 
 export type SetupStepStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 
@@ -13,7 +13,7 @@ export interface SetupStep {
   logs?: string[];
   startedAt?: number;
   finishedAt?: number;
-  configStep?: SetupStepConfig;
+  configStep?: ConfiguredSetupStep;
   // Database metadata
   databaseSnapshotCreated?: boolean;
   pendingMigrationsCount?: number;
@@ -36,7 +36,7 @@ export interface SetupStepDefinition {
   label: string;
   description?: string;
   required?: boolean;
-  configStep?: SetupStepConfig;
+  configStep?: ConfiguredSetupStep;
 }
 
 export interface ProjectFingerprint {

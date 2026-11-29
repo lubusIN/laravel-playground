@@ -345,13 +345,13 @@ class Middleware {
       expect(content).toContain("if (clearOverlay || clearSettings) {\n    detectedLaravelTargetVersion = null;\n  }");
     });
 
-    it("verifies zip unpacking does not leak stale cachedRootfsBytes across multiple rootfs versions", () => {
+    it("keys compressed rootfs images by URL and keeps decoded entries local to unpacking", () => {
       const workerThreadPath = path.join(PLAYGROUND_ROOT, "src", "php", "worker-thread.ts");
       const content = fs.readFileSync(workerThreadPath, "utf-8");
 
-      expect(content).not.toContain("cachedRootfsBytes");
-      expect(content).not.toContain("cachedUnzippedRootfsEntries");
-      expect(content).toContain("cachedUnzippedEntriesByBytes.set(zipBytes, entries)");
+      expect(content).toContain("cachedZipBytesByUrl.get(url)");
+      expect(content).toContain("cachedZipBytesByUrl.set(url, buf)");
+      expect(content).not.toContain("cachedUnzippedEntriesByBytes");
     });
 
     it("verifies worker-thread synchronizes composer.json platform.php without hardcoding 8.3.0 for PHP 8.4", () => {

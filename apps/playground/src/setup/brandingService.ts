@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { unpackProjectArchive } from "./projectArchive";
 import type { PlaygroundApi } from "../php/client";
 import type { DeploymentConfig } from "./deploymentConfig";
 import { fetchRawGitHubAssetBytes, fetchRemotePlaygroundConfig } from "./linkGeneratorService";
@@ -874,7 +874,7 @@ export async function resolveBrandingFromZip(params: {
   let unzipped: Record<string, Uint8Array> | null = null;
   const getUnzipped = () => {
     if (!unzipped) {
-      unzipped = unzipSync(bytes);
+      unzipped = unpackProjectArchive(bytes);
     }
     return unzipped;
   };

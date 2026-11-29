@@ -1,4 +1,7 @@
 import { consumeAPI } from "@php-wasm/universal";
+import type { ProjectCheckpointChange } from "./checkpointStore";
+import type { PreparedWorkspace } from "../setup/prebuiltWorkspace";
+import type { TrustedPreviewRevision } from "../setup/deploymentConfig";
 import type { ProjectPhpCompatibilityResult } from "./phpVersionCompatibility";
 import type {
   TestCaseResult,
@@ -44,6 +47,18 @@ export interface FsOperationContext {
   sessionId?: string;
   operationId?: string;
 }
+
+export interface ProjectResumeContext {
+  projectId: string;
+  sessionId: string;
+  snapshotName: string;
+  phpVersion?: "8.3" | "8.4";
+}
+
+export type OverlayPersistenceResult =
+  | { status: "persisted" }
+  | { status: "skipped"; reason: "transition" | "unavailable" | "stale" }
+  | { status: "failed"; error: string; reason?: "ownership" };
 
 export interface ProjectLifecycleDiagnosticEntry {
   timestamp: number;
@@ -201,7 +216,10 @@ export type PlaygroundApi = {
   cancelTerminalInput(promptId?: string): Promise<void>;
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
-  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext }): Promise<ZipImportResult>;
+  importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<ZipImportResult>;
+  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void>;
+  discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
+  commitPreparedWorkspace(context: ProjectResumeContext, change: Extract<ProjectCheckpointChange, { kind: "add" }>): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -213,16 +231,18 @@ export type PlaygroundApi = {
   revertPaths(paths: string[], options?: { includeVendor?: boolean }): Promise<void>;
   getDiffTexts(path: string, options?: { includeVendor?: boolean }): Promise<{ baseline: string | null; current: string | null; note?: string }>;
   listSnapshots(): Promise<SnapshotMeta[]>;
-  saveSnapshot(name: string, options?: { includeVendor?: boolean }): Promise<void>;
+  saveSnapshot(name: string, options?: { includeVendor?: boolean; manual?: boolean }): Promise<void>;
   loadSnapshot(name: string): Promise<void>;
   deleteSnapshot(name: string): Promise<void>;
   renameSnapshot(oldName: string, newName: string): Promise<void>;
   duplicateSnapshot?(sourceName: string, targetName: string): Promise<void>;
+  duplicateProjectCheckpoint(source: { projectId: string; snapshotName: string; sessionId?: string }, change: Extract<ProjectCheckpointChange, { kind: "add" }>): Promise<void>;
+  deleteProjectCheckpoints(projectId: string, names: string[]): Promise<void>;
   exportSnapshot(name: string): Promise<ArrayBuffer>;
-  setCurrentProject?(projectId: string, snapshotName?: string, sessionId?: string): Promise<void>;
+  setCurrentProject?(projectId: string, snapshotName?: string, sessionId?: string, requireNew?: boolean): Promise<void>;
   getOwnerProjectId?(): Promise<{ projectId: string; sessionId: string }>;
   beginProjectTransition?(): Promise<void>;
-  endProjectTransition?(): Promise<void>;
+  endProjectTransition(context: ProjectResumeContext): Promise<void>;
   reset(options?: { laravelVersion?: "12.x" | "13.x" | string; phpVersion?: "8.3" | "8.4" | string }): Promise<void>;
   getSetupState(): Promise<any | null>;
   saveSetupState(state: any): Promise<void>;
@@ -230,8 +250,10 @@ export type PlaygroundApi = {
   exportZip(options?: { includeVendor?: boolean; includeSensitive?: boolean }): Promise<ArrayBuffer>;
   restoreDependencies?(snapshotName?: string): Promise<{ ok: boolean; error?: string }>;
   saveProjectDependencies?(projectId?: string): Promise<{ ok: boolean; count?: number; error?: string }>;
-  persistOverlayNow?(): Promise<void>;
-  request(req: unknown): Promise<unknown>;
+  persistOverlayNow(context?: FsOperationContext): Promise<OverlayPersistenceResult>;
+  request(req: unknown, scope?: string): Promise<unknown>;
+  hasCheckpointOwnership(): Promise<boolean>;
+  isPhpBusy(): Promise<boolean>;
   ensureAdminerTools?(): Promise<boolean>;
   setSessionCookie?(name: string, value: string): Promise<void>;
   getSessionCookies?(): Promise<Record<string, string>>;
@@ -242,6 +264,13 @@ export type PlaygroundApi = {
   getNetworkPolicy?(): Promise<any>;
   syncSwNetworkPolicy?(swPolicy: any): void;
 };
+
+type TrustedWorkspace = TrustedPreviewRevision & { projectId: string; sessionId: string };
+let trustedWorkspace: TrustedWorkspace | null = null;
+
+export function bindTrustedPreview(binding: TrustedWorkspace | null): void {
+  trustedWorkspace = binding;
+}
 
 let apiPromise: Promise<PlaygroundApi> | null = null;
 let scopeValue: string | null = null;
@@ -291,7 +320,12 @@ function emitStatus(status: PlaygroundStatus) {
 }
 
 export function getPlaygroundApi(): Promise<PlaygroundApi> {
-  if (!apiPromise) apiPromise = create();
+  if (!apiPromise) {
+    apiPromise = create().catch(error => {
+      apiPromise = null;
+      throw error;
+    });
+  }
   return apiPromise;
 }
 
@@ -341,6 +375,31 @@ async function create(): Promise<PlaygroundApi> {
   const promptListeners = new Set<(prompt: TerminalPromptEvent) => void>();
   const composerOutputListeners = new Set<(event: ComposerOutputEvent) => void>();
   const worker = new Worker(new URL("./worker-thread.ts", import.meta.url), { type: "module" });
+  const api = consumeAPI<PlaygroundApi>(worker as any);
+  try {
+    // Module failures arrive on the Worker rather than on its RPC channel.
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
+      const onMessage = (event: MessageEvent) => {
+        if (event.data?.type !== "playground/scope") return;
+        scopeValue = event.data.scope;
+        cleanup();
+        resolve();
+      };
+      const onError = (event: ErrorEvent) => {
+        cleanup();
+        reject(new Error(event.message || "Could not start the PHP worker. Retry to load it again."));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+    });
+  } catch (error) {
+    worker.terminate();
+    throw error;
+  }
   worker.addEventListener("message", (event) => {
     const data = event.data as any;
     if (data && data.type === "playground/log" && data.entry) {
@@ -366,7 +425,15 @@ async function create(): Promise<PlaygroundApi> {
       return;
     }
     if (data && data.type === "playground/scope" && typeof data.scope === "string") {
+      const previous = scopeValue;
       scopeValue = data.scope;
+      if (previous && previous !== scopeValue) {
+        const target = navigator.serviceWorker?.controller;
+        target?.postMessage({ type: "playground/disconnect", scope: previous, token: connectionToken });
+        connectedScope = null;
+        latestSwNetworkPolicy = null;
+      }
+      window.dispatchEvent(new CustomEvent("lp:preview-scope", { detail: data }));
       connectToServiceWorker({ force: true }).catch(() => {});
       return;
     }
@@ -404,7 +471,6 @@ async function create(): Promise<PlaygroundApi> {
       return;
     }
   });
-  const api = consumeAPI<PlaygroundApi>(worker as any);
   (api as any).syncSwNetworkPolicy = (swPolicy: any) => {
     latestSwNetworkPolicy = swPolicy;
     const postToTarget = (target: ServiceWorker | null | undefined) => {
@@ -455,7 +521,8 @@ async function create(): Promise<PlaygroundApi> {
       if (data && data.type === "playground/connected") {
         // Best-effort; SW stores the mapping.
         const scope = typeof data.scope === "string" ? data.scope : "";
-        if (scope) connectedScope = scope;
+        if (scope !== scopeValue) return;
+        connectedScope = scope;
         const ctrl = navigator.serviceWorker.controller as any;
         connectedControllerScriptUrl = typeof ctrl?.scriptURL === "string" ? ctrl.scriptURL : connectedControllerScriptUrl;
         return;
@@ -479,11 +546,32 @@ async function create(): Promise<PlaygroundApi> {
       }
       if (!data || data.type !== "playground/request" || !data.requestId || !data.req) return;
       if (!connectionToken || data.token !== connectionToken) return;
-      if (!scopeValue || data.scope !== scopeValue) return;
+      const requestScope = data.scope;
+      const target = event.source ?? navigator.serviceWorker.controller;
+      const respond = (response: unknown, trustedPreviewRevision?: TrustedPreviewRevision) => {
+        target?.postMessage({
+          type: "playground/response", requestId: String(data.requestId), scope: requestScope,
+          token: connectionToken, response, trustedPreviewRevision,
+        });
+      };
+      const rejectRetiredScope = () => respond({
+        httpStatusCode: 409,
+        headers: { "content-type": ["text/plain; charset=utf-8"], "cache-control": ["no-store"] },
+        bytes: new TextEncoder().encode("This preview belongs to an inactive workspace."),
+      });
+      if (!scopeValue || requestScope !== scopeValue) {
+        rejectRetiredScope();
+        return;
+      }
 
       try {
         const started = performance.now();
-        let result = await (api as any).request(data.req);
+        const binding = trustedWorkspace;
+        let result = await (api as any).request(data.req, requestScope);
+        if (requestScope !== scopeValue) {
+          rejectRetiredScope();
+          return;
+        }
         if (result && typeof (result as any).toRawData === "function") {
           result = (result as any).toRawData();
         }
@@ -553,16 +641,20 @@ async function create(): Promise<PlaygroundApi> {
         } catch {
           // ignore
         }
-        const target = (event as any).source ?? navigator.serviceWorker.controller ?? (await navigator.serviceWorker.ready).active;
-        target?.postMessage({
-          type: "playground/response",
-          requestId: String(data.requestId),
-          scope: scopeValue,
-          token: connectionToken,
-          response: result
-        });
+        const owner = binding && binding === trustedWorkspace
+          ? await (api as PlaygroundApi).getOwnerProjectId?.().catch(() => null)
+          : null;
+        const trustedPreviewRevision = binding === trustedWorkspace &&
+          owner && binding && owner.projectId === binding.projectId && owner.sessionId === binding.sessionId
+          ? { owner: binding.owner, repo: binding.repo, commitSha: binding.commitSha }
+          : undefined;
+        if (requestScope === scopeValue) respond(result, trustedPreviewRevision);
+        else rejectRetiredScope();
       } catch (e) {
-        const target = (event as any).source ?? navigator.serviceWorker.controller ?? (await navigator.serviceWorker.ready).active;
+        if (requestScope !== scopeValue) {
+          rejectRetiredScope();
+          return;
+        }
         const msg = String(e);
         try {
           window.dispatchEvent(
@@ -596,16 +688,10 @@ async function create(): Promise<PlaygroundApi> {
           message: `request handler crashed: ${msg}`,
           data: { error: msg }
         });
-        target?.postMessage({
-          type: "playground/response",
-          requestId: String(data.requestId),
-          scope: scopeValue,
-          token: connectionToken,
-          response: {
-            httpStatusCode: 500,
-            headers: { "content-type": ["text/plain; charset=utf-8"] },
-            bytes: new TextEncoder().encode(hint)
-          }
+        respond({
+          httpStatusCode: 500,
+          headers: { "content-type": ["text/plain; charset=utf-8"] },
+          bytes: new TextEncoder().encode(hint),
         });
       }
     });

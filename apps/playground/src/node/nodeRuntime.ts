@@ -1,11 +1,20 @@
 import { Vivari } from "@vivari/core";
 import type { NodeRuntimeStatus, NodeSpawnOptions, NodeExecutionResult, NodeRuntimeInfo } from "./types";
 
+const profiling = import.meta.env.VITE_PLAYGROUND_PROFILE_PHP === "true";
+
+export function profileNode(event: string, data: Record<string, unknown>) {
+  if (profiling) window.dispatchEvent(new CustomEvent("lp:node-profile", { detail: { event, ...data } }));
+}
+
 export class NodeRuntimeManager {
   private vivari: Vivari | null = null;
   private status: NodeRuntimeStatus = "idle";
   private bootPromise: Promise<Vivari> | null = null;
   private currentProcess: { kill: () => void } | null = null;
+  private activeSpawns = 0;
+  private projectOperation = false;
+  private switchingProject = false;
 
   getStatus(): NodeRuntimeStatus {
     return this.status;
@@ -13,6 +22,28 @@ export class NodeRuntimeManager {
 
   isReady(): boolean {
     return this.status === "ready" && this.vivari !== null;
+  }
+
+  isBusy(): boolean {
+    return this.projectOperation || this.switchingProject || this.activeSpawns > 0 || this.bootPromise !== null;
+  }
+
+  async runProjectOperation<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.projectOperation || this.switchingProject) {
+      throw new Error("Node is busy with another workspace operation. Try again when it finishes.");
+    }
+    this.projectOperation = true;
+    try {
+      return await operation();
+    } finally {
+      this.projectOperation = false;
+    }
+  }
+
+  reserveProjectSwitch(): (() => void) | null {
+    if (this.isBusy()) return null;
+    this.switchingProject = true;
+    return () => { this.switchingProject = false; };
   }
 
   async ensureBooted(): Promise<Vivari> {
@@ -38,6 +69,7 @@ export class NodeRuntimeManager {
     }
 
     this.status = "booting";
+    const started = performance.now();
     this.bootPromise = (async () => {
       try {
         console.log("[NodeRuntime] Booting Vivari (serviceWorkerUrl: false)...");
@@ -47,6 +79,7 @@ export class NodeRuntimeManager {
         });
         this.vivari = instance;
         this.status = "ready";
+        profileNode("boot", { durationMs: performance.now() - started });
         console.log("[NodeRuntime] Vivari booted successfully!");
         return instance;
       } catch (err) {
@@ -54,10 +87,10 @@ export class NodeRuntimeManager {
         this.vivari = null;
         console.error("[NodeRuntime] Boot failed:", err);
         throw err;
-      } finally {
-        this.bootPromise = null;
       }
-    })();
+    })().finally(() => {
+      this.bootPromise = null;
+    });
 
     return this.bootPromise;
   }
@@ -67,7 +100,22 @@ export class NodeRuntimeManager {
     args: string[] = [],
     options: NodeSpawnOptions = {}
   ): Promise<NodeExecutionResult> {
+    if (this.switchingProject) throw new Error("Wait for the project switch to finish before running Node commands.");
+    this.activeSpawns++;
+    try {
+      return await this.spawnAndDrain(command, args, options);
+    } finally {
+      this.activeSpawns--;
+    }
+  }
+
+  private async spawnAndDrain(command: string, args: string[], options: NodeSpawnOptions): Promise<NodeExecutionResult> {
+    options.signal?.throwIfAborted();
     const vivari = await this.ensureBooted();
+    options.signal?.throwIfAborted();
+    const started = performance.now();
+    const action = [command, ...args.slice(0, 2)].join(" ");
+    profileNode("command-start", { action });
 
     let stdout = "";
     let stderr = "";
@@ -114,8 +162,8 @@ export class NodeRuntimeManager {
     const streamPromise = Promise.all([readOutput(), readStdout(), readStderr()]);
 
     try {
-      const exitCode = await proc.exit;
-      await streamPromise;
+      const exitCode = await proc.exit.finally(() => streamPromise);
+      profileNode("command-end", { action, exitCode, durationMs: performance.now() - started });
       return {
         exitCode: exitCode ?? 0,
         stdout,
@@ -137,7 +185,6 @@ export class NodeRuntimeManager {
       } catch (e) {
         console.warn("[NodeRuntime] Kill error:", e);
       }
-      this.currentProcess = null;
     }
   }
 
@@ -150,8 +197,8 @@ export class NodeRuntimeManager {
 
   async getInfo(): Promise<NodeRuntimeInfo> {
     await this.ensureBooted();
-    const nodeRes = await this.spawn("node", ["--version"]);
-    const npmRes = await this.spawn("npm", ["--version"]);
+    const nodeRes = await this.spawn("node", ["--version"], { cwd: "/" });
+    const npmRes = await this.spawn("npm", ["--version"], { cwd: "/" });
     return {
       nodeVersion: nodeRes.stdout.trim(),
       npmVersion: npmRes.stdout.trim(),
@@ -160,7 +207,11 @@ export class NodeRuntimeManager {
   }
 
   async cleanProject(): Promise<void> {
+    if (this.projectOperation || this.activeSpawns || this.bootPromise) {
+      throw new Error("Wait for active Node work before clearing the project.");
+    }
     if (!this.vivari) return;
+    this.projectOperation = true;
     try {
       if (await this.vivari.fs.exists("/project")) {
         await this.vivari.fs.rm("/project", { recursive: true });
@@ -168,11 +219,16 @@ export class NodeRuntimeManager {
       }
     } catch (e) {
       console.warn("[NodeRuntime] cleanProject error:", e);
+      throw e;
+    } finally {
+      this.projectOperation = false;
     }
   }
 
   async reboot(): Promise<Vivari> {
-    this.cancelCurrentCommand();
+    if (this.activeSpawns || this.bootPromise || this.switchingProject) {
+      throw new Error("Wait for active Node commands to finish before restarting the runtime.");
+    }
     if (this.vivari) {
       try {
         this.vivari.teardown();
@@ -185,17 +241,21 @@ export class NodeRuntimeManager {
     return this.ensureBooted();
   }
 
-  async dispose(): Promise<void> {
-    this.cancelCurrentCommand();
+  async dispose(): Promise<boolean> {
+    if (this.activeSpawns || this.bootPromise || this.projectOperation || this.switchingProject) return false;
+    const hadRuntime = this.vivari !== null;
     if (this.vivari) {
       try {
         this.vivari.teardown();
       } catch (e) {
         console.warn("[NodeRuntime] Teardown error:", e);
+        return false;
       }
       this.vivari = null;
     }
     this.status = "disposed";
+    profileNode("dispose", { hadRuntime });
+    return true;
   }
 }
 

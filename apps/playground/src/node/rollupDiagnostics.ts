@@ -150,7 +150,8 @@ export async function isStaleNativePackage(pkgName: string, fs: any): Promise<bo
  */
 export async function verifyRollupInstallation(
   nodeRuntime: NodeRuntimeManager,
-  fs: any
+  fs: any,
+  signal?: AbortSignal
 ): Promise<{ valid: boolean; error?: string }> {
   const hasPkgJson = await fs.exists("/project/node_modules/rollup/package.json").catch(() => false);
   if (!hasPkgJson) {
@@ -181,7 +182,7 @@ export async function verifyRollupInstallation(
     const res = await nodeRuntime.spawn(
       "node",
       ["-e", "console.log(require.resolve('rollup/parseAst'))"],
-      { cwd: "/project" }
+      { cwd: "/project", ...(signal ? { signal } : {}) }
     );
     if (res.exitCode !== 0) {
       return {

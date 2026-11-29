@@ -1,9 +1,15 @@
 import { expect, test } from "@playwright/test";
 
+test.skip(!process.env.E2E || process.env.PLAYGROUND_E2E_DEDICATED === "1", "Requires the standard PHP-WASM workspace.");
+
 test.describe("Interactive Artisan Commands in Laravel Playground", () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => !!(window as any).__lpApi, { timeout: 45_000 });
+    test.setTimeout(90_000);
+    await page.goto("/");
+    await page.getByText("New Project", { exact: true }).click();
+    await page.getByRole("button", { name: "Create Project", exact: true }).click();
+    await expect(page.frameLocator('iframe[title="preview"]').getByRole("heading", { name: "Let's get started" }))
+      .toBeVisible({ timeout: 45_000 });
   });
 
   test("runs non-interactive commands without regressions", async ({ page }) => {

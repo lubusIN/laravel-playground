@@ -369,7 +369,7 @@ export function Header({
             </svg>
             <span className="hidden sm:inline">Saving…</span>
           </div>
-        ) : dirty || saveStatus === "unsaved" ? (
+        ) : saveStatus === "unsaved" || (dirty && saveStatus !== "failed") ? (
           <button
             type="button"
             onClick={onSave}

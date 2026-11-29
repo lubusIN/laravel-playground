@@ -1,7 +1,10 @@
-import type { PlaygroundApi } from "../php/client";
-import type { NodeRuntimeManager } from "./nodeRuntime";
-import { isStaleNativePackage, inspectRollupStage, verifyRollupInstallation } from "./rollupDiagnostics";
+import type { FsOperationContext, PlaygroundApi } from "../php/client";
+import { profileNode, type NodeRuntimeManager } from "./nodeRuntime";
+import type { NodeExecutionResult } from "./types";
+import { isStaleNativePackage, verifyRollupInstallation } from "./rollupDiagnostics";
 import { NAPI_WASM_PACKAGE_JSON, NAPI_WASM_INDEX_JS } from "./napiWasmBundle";
+import GITIGNORE_MATCHER from "ignore/index.js?raw";
+import GITIGNORE_LICENSE from "ignore/LICENSE-MIT?raw";
 
 export interface SyncFromNodeResult {
   manifestCopied: boolean;
@@ -29,6 +32,11 @@ export interface BuildResult {
   manifest?: Record<string, ManifestEntry>;
   error?: string;
 }
+
+type CommandOptions = { onOutput?: (chunk: string) => void; signal?: AbortSignal };
+
+const installedInputs = new WeakMap<object, string>();
+const mirroredSources = new WeakMap<object, Set<string>>();
 
 const CONFIG_FILES = [
   "package.json",
@@ -123,7 +131,11 @@ export function extractFrontendReferences(content: string): string[] {
   // 2. Tailwind @source directives: @source '...'
   const sourceRe = /@source\s+['"]([^'"]+)['"]/g;
   while ((m = sourceRe.exec(content)) !== null) {
-    refs.add(m[1]);
+    refs.add(m[1].startsWith(".") || m[1].startsWith("/") ? m[1] : `./${m[1]}`);
+  }
+  const sourceRootRe = /@(?:import|tailwind)\s+[^;\n]*\bsource\(\s*['"]([^'"]+)['"]\s*\)/g;
+  while ((m = sourceRootRe.exec(content)) !== null) {
+    refs.add(m[1].startsWith(".") || m[1].startsWith("/") ? m[1] : `./${m[1]}`);
   }
 
   // 3. CSS url(...) assets (fonts, images, SVGs)
@@ -466,6 +478,29 @@ export function cleanPackageLockFromVivari(raw: string): string {
 export const TAILWIND_OXIDE_JS_SCANNER = `
 const fs = require('node:fs');
 const path = require('node:path');
+const matcherModule = { exports: {} };
+(function(module) {
+/*! ${GITIGNORE_LICENSE} */
+${GITIGNORE_MATCHER}
+})(matcherModule);
+const createIgnoreMatcher = matcherModule.exports;
+const globToRegex = ${globToRegex.toString()};
+const dependencyDirectories = new Set(['.git', 'node_modules', 'vendor']);
+const ignoredFiles = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'composer.lock']);
+const publicRoot = path.resolve('public');
+
+function isGeneratedDirectory(dir) {
+  if (path.dirname(dir) !== publicRoot) return false;
+  if (path.basename(dir) === 'build' || fs.existsSync(path.join(dir, '.vite', 'manifest.json'))) return true;
+  // Laravel's Vite plugin can publish its manifest without the .vite directory.
+  try {
+    const entries = Object.values(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')));
+    return entries.length > 0 && entries.every(entry => entry && typeof entry.file === 'string') &&
+      entries.some(entry => entry.isEntry === true);
+  } catch {
+    return false;
+  }
+}
 
 class Scanner {
   constructor(opts = {}) {
@@ -499,16 +534,7 @@ class Scanner {
 
     for (const src of this.sources) {
       if (!src) continue;
-      const targetSet = src.negated ? negatedFiles : filesToScan;
-      const { rootDir, globPattern } = this._resolveSource(src.base, src.pattern);
-      this._walk(rootDir, globPattern, targetSet, src.pattern && src.pattern.includes('vendor'));
-    }
-
-    if (filesToScan.size === 0) {
-      for (const d of ['resources', 'app', 'routes']) {
-        const full = path.resolve(d);
-        this._walk(full, '**/*', filesToScan, false);
-      }
+      this._scanSource(src, src.negated ? negatedFiles : filesToScan);
     }
 
     for (const neg of negatedFiles) {
@@ -561,92 +587,85 @@ class Scanner {
     return results;
   }
 
-  _resolveSource(base, pattern) {
-    if (!pattern) return { rootDir: path.resolve(base || '.'), globPattern: '**/*' };
-    let clean = pattern.trim();
-    if (clean.startsWith('!')) clean = clean.slice(1).trim();
-    const parts = clean.split('/');
-    const prefixParts = [];
-    const globParts = [];
-    let foundWildcard = false;
-    for (const p of parts) {
-      if (!foundWildcard && (p.includes('*') || p.includes('?') || p.includes('{'))) {
-        foundWildcard = true;
-      }
-      if (foundWildcard) {
-        globParts.push(p);
-      } else {
-        prefixParts.push(p);
-      }
-    }
-    const rootDir = path.resolve(base || '.', ...prefixParts);
-    const globPattern = globParts.length > 0 ? globParts.join('/') : '';
-    return { rootDir, globPattern };
-  }
-
-  _walk(target, globPattern, fileSet, allowVendor = false) {
+  _scanSource(src, fileSet) {
+    const pattern = src.pattern || '**/*';
+    const parts = pattern.split('/');
+    const wildcard = parts.findIndex(part => /[*?{]/.test(part));
+    const rootDir = path.resolve(src.base || '.', wildcard < 0 ? pattern : parts.slice(0, wildcard).join('/') || '.');
+    const glob = wildcard < 0 ? null : globToRegex(parts.slice(wildcard).join('/'));
     try {
-      if (!fs.existsSync(target)) return;
-      const stat = fs.statSync(target);
+      const stat = fs.statSync(rootDir);
       if (stat.isFile()) {
-        if (this._isScannable(target) && this._matchesGlob(target, globPattern)) {
-          fileSet.add(target);
-        }
+        if (!glob) fileSet.add(rootDir);
         return;
       }
       if (!stat.isDirectory()) return;
-
-      const entries = fs.readdirSync(target, { withFileTypes: true });
-      for (const entry of entries) {
-        const full = path.join(target, entry.name);
-        if (entry.isDirectory()) {
-          if (
-            entry.name === 'node_modules' ||
-            entry.name === '.git' ||
-            entry.name === 'storage' ||
-            entry.name === 'cache' ||
-            entry.name === '.vite'
-          ) {
-            continue;
-          }
-          if (entry.name === 'vendor' && !allowVendor) {
-            continue;
-          }
-          this._walk(full, globPattern, fileSet, allowVendor);
-        } else if (entry.isFile() && this._isScannable(entry.name) && this._matchesGlob(full, globPattern)) {
-          fileSet.add(full);
-        }
-      }
     } catch {
-      // ignore
+      return;
+    }
+
+    // Oxide uses automatic discovery for directory and **/* sources. A specific glob
+    // or an explicitly targeted dependency directory can include otherwise ignored files.
+    const automatic = !src.negated && (wildcard < 0 || parts.slice(wildcard).join('/') === '**/*');
+    const external = rootDir.split('/').some(part => dependencyDirectories.has(part));
+    const relativeToPublic = path.relative(publicRoot, rootDir).split('/');
+    if (automatic && relativeToPublic[0] && relativeToPublic[0] !== '..' &&
+        isGeneratedDirectory(path.join(publicRoot, relativeToPublic[0]))) return;
+    const matchers = [];
+    if (automatic && !external) {
+      const parents = [];
+      for (let dir = path.dirname(rootDir); dir !== path.dirname(dir); dir = path.dirname(dir)) parents.unshift(dir);
+      for (const dir of parents) {
+        this._addIgnoreRules(dir, matchers);
+      }
+      if (this._isIgnored(rootDir, true, matchers)) return;
+    }
+    this._walk(rootDir, rootDir, glob, fileSet, automatic, external, matchers);
+  }
+
+  _addIgnoreRules(dir, matchers) {
+    try {
+      const rules = fs.readFileSync(path.join(dir, '.gitignore'), 'utf8');
+      if (rules) matchers.push({ dir, matcher: createIgnoreMatcher({ ignorecase: false }).add(rules) });
+    } catch {
+      // Most directories have no local rules.
     }
   }
 
-  _matchesGlob(filePath, globPattern) {
-    if (!globPattern || globPattern === '**/*' || globPattern === '*' || globPattern === '') return true;
-    let cleanPattern = globPattern;
-    if (cleanPattern.startsWith('**/')) {
-      cleanPattern = cleanPattern.slice(3);
+  _isIgnored(target, directory, matchers) {
+    let ignored = false;
+    for (const { dir, matcher } of matchers) {
+      const relative = path.relative(dir, target) + (directory ? '/' : '');
+      const result = matcher.test(relative);
+      if (result.ignored || result.unignored) ignored = result.ignored;
     }
-    if (cleanPattern.includes('{')) {
-      const start = cleanPattern.indexOf('{');
-      const end = cleanPattern.indexOf('}');
-      if (start !== -1 && end > start) {
-        const exts = cleanPattern.slice(start + 1, end).split(',').map(e => {
-          const t = e.trim();
-          return t.startsWith('.') ? t.slice(1) : t;
-        });
-        return exts.some(ext => filePath.endsWith('.' + ext));
+    return ignored;
+  }
+
+  _walk(target, rootDir, glob, fileSet, automatic, external, inheritedRules) {
+    let entries;
+    try {
+      entries = fs.readdirSync(target, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const rules = [...inheritedRules];
+    if (automatic && !external) this._addIgnoreRules(target, rules);
+    for (const entry of entries) {
+      const full = path.join(target, entry.name);
+      const directory = entry.isDirectory();
+      if (entry.name === '.git') continue;
+      if (automatic) {
+        if (directory && (dependencyDirectories.has(entry.name) || isGeneratedDirectory(full))) continue;
+        if (!directory && (ignoredFiles.has(entry.name) || /\\.(?:css|scss|sass|less|styl)$/.test(entry.name) || !this._isScannable(entry.name))) continue;
+        if (!external && this._isIgnored(full, directory, rules)) continue;
+      }
+      if (directory) {
+        this._walk(full, rootDir, glob, fileSet, automatic, external, rules);
+      } else if (entry.isFile() && (!glob || glob.test(path.relative(rootDir, full)))) {
+        fileSet.add(full);
       }
     }
-    if (globPattern.endsWith('.blade.php')) return filePath.endsWith('.blade.php');
-    if (globPattern.endsWith('.php')) return filePath.endsWith('.php');
-    if (globPattern.endsWith('.js')) return filePath.endsWith('.js');
-    if (globPattern.endsWith('.ts')) return filePath.endsWith('.ts');
-    if (globPattern.endsWith('.vue')) return filePath.endsWith('.vue');
-    if (globPattern.endsWith('.html')) return filePath.endsWith('.html');
-    if (globPattern.endsWith('.css')) return filePath.endsWith('.css');
-    return true;
   }
 
   _isScannable(filename) {
@@ -788,13 +807,8 @@ class Scanner {
   get globs() { return this.js.globs; }
   get normalizedSources() { return this.js.normalizedSources; }
   scan() {
-    const jsCandidates = this.js.scan();
-    let wasiCandidates = [];
-    if (this.wasi) {
-      try { wasiCandidates = this.wasi.scan(); } catch (e) {}
-    }
-    const combined = new Set([...jsCandidates, ...wasiCandidates]);
-    return Array.from(combined);
+    // Vivari's project filesystem is visible to the JS scanner.
+    return this.js.scan();
   }
   scanFiles(input) {
     const jsCandidates = this.js.scanFiles(input);
@@ -847,13 +861,8 @@ class Scanner {
   get globs() { return this.js.globs; }
   get normalizedSources() { return this.js.normalizedSources; }
   scan() {
-    const jsCandidates = this.js.scan();
-    let wasiCandidates = [];
-    if (this.wasi) {
-      try { wasiCandidates = this.wasi.scan(); } catch (e) {}
-    }
-    const combined = new Set([...jsCandidates, ...wasiCandidates]);
-    return Array.from(combined);
+    // Vivari's project filesystem is visible to the JS scanner.
+    return this.js.scan();
   }
   scanFiles(input) {
     const jsCandidates = this.js.scanFiles(input);
@@ -1031,7 +1040,7 @@ export class ProjectSyncService {
   /**
    * Synchronize project configuration and frontend source files from PHP-WASM to Vivari.
    */
-  async syncToNode(options?: { isInstall?: boolean }): Promise<void> {
+  async syncToNode(options?: { isInstall?: boolean; script?: string }): Promise<string | null> {
     const vivari = await this.nodeRuntime.ensureBooted();
     const fs = vivari.fs;
 
@@ -1077,14 +1086,18 @@ export class ProjectSyncService {
 
     // 1. Sync root config files
     const existingConfigFiles: string[] = [];
+    let packageJson: string | undefined;
+    let packageLock: string | undefined;
     for (const file of CONFIG_FILES) {
       const workspacePath = `/workspace/${file}`;
       const targetPath = `/project/${file}`;
       try {
         let text = await this.api.readText(workspacePath);
         if (file === "package.json") {
+          packageJson = text;
           text = preparePackageJsonForVivari(text);
         } else if (file === "package-lock.json") {
+          packageLock = text;
           text = preparePackageLockForVivari(text);
         }
         await fs.writeFile(targetPath, text);
@@ -1109,7 +1122,9 @@ export class ProjectSyncService {
     }
 
     // 2. Discover all project files
-    const allProjectFiles = await this.api.allFiles().catch(() => []);
+    const discoveryStarted = performance.now();
+    const workspaceFiles = await this.api.allFiles().catch(() => null);
+    const allProjectFiles = workspaceFiles ?? [];
     const resourceFiles = allProjectFiles.filter(
       (p) => p.startsWith("/workspace/resources/") && !p.includes(".git/")
     );
@@ -1125,15 +1140,22 @@ export class ProjectSyncService {
     });
 
     // 3. Discover vendor frontend files if API supports it
-    let vendorFrontendFiles: string[] = [];
-    if (typeof this.api.listVendorFrontendFiles === "function") {
-      vendorFrontendFiles = await this.api.listVendorFrontendFiles().catch(() => []);
-    }
+    const vendorFiles = await this.api.listVendorFrontendFiles?.().catch(() => null);
+    const vendorFrontendFiles = vendorFiles ?? [];
 
     // 4. Dependency-aware reference resolution
+    const script = options?.script;
+    if (script) {
+      const relative = script.replace(/^\/project\//, "").replace(/^\.\//, "");
+      const path = resolveReferencePath(`./${relative}`, "/workspace/package.json");
+      if (path && allProjectFiles.includes(path)) templateFiles.push(path);
+    }
     const queue: string[] = [...existingConfigFiles, ...templateFiles];
     const visited = new Set<string>();
-    const toSync = new Set<string>(templateFiles);
+    const toSync = new Set<string>([
+      ...templateFiles,
+      ...allProjectFiles.filter((file) => file.endsWith("/.gitignore") && !file.includes("/.git/")),
+    ]);
     const referencedVendorPkgs = new Set<string>();
 
     const TEXT_EXTS = new Set([
@@ -1254,6 +1276,27 @@ export class ProjectSyncService {
     }
 
     // 6. Transfer all discovered files to /project (with incremental caching)
+    const mirrored = mirroredSources.get(fs) ?? new Set<string>();
+    mirroredSources.set(fs, mirrored);
+    const discovered = new Set([...allProjectFiles, ...vendorFrontendFiles]);
+    for (const path of mirrored) {
+      if (!(path.startsWith("/workspace/vendor/") ? vendorFiles : workspaceFiles)) continue;
+      if (discovered.has(path)) continue;
+      const target = "/project" + path.slice("/workspace".length);
+      if (await fs.exists(target)) {
+        // Discovery can omit files. Delete only a former PHP source confirmed absent.
+        if (await this.api.readBinary(path).catch(() => undefined) !== null) continue;
+        await fs.rm(target, { force: true });
+      }
+      mirrored.delete(path);
+      this.syncedFilesCache.delete(path);
+    }
+    profileNode("discovery", {
+      durationMs: performance.now() - discoveryStarted,
+      workspacePaths: allProjectFiles.length,
+      vendorPaths: vendorFrontendFiles.length,
+      selectedPaths: toSync.size,
+    });
     for (const workspacePath of toSync) {
       const relative = workspacePath.slice("/workspace".length);
       const target = `/project${relative}`;
@@ -1268,6 +1311,7 @@ export class ProjectSyncService {
           await fs.writeFile(target, text);
           this.syncedFilesCache.set(workspacePath, text);
         }
+        mirrored.add(workspacePath);
       } catch {
         // Fallback for binary assets (images, fonts, etc.)
         try {
@@ -1279,6 +1323,7 @@ export class ProjectSyncService {
               await fs.writeFile(target, bin);
               this.syncedFilesCache.set(workspacePath, binKey);
             }
+            mirrored.add(workspacePath);
           }
         } catch {
           // ignore non-existent or unreadable file
@@ -1342,36 +1387,21 @@ export class ProjectSyncService {
     await ensureTailwindOxideShim(fs).catch(() => {});
     await ensureLightningCssCompatibility(fs).catch(() => {});
     await ensureViteCompatibilityShim(fs).catch(() => {});
+    return packageJson == null ? null : JSON.stringify([packageJson, packageLock ?? null]);
   }
 
   /**
-   * Validate generated manifest and synchronize build artifacts and package lockfile from Vivari to PHP-WASM.
+   * Validate the generated manifest and publish the build artifacts to PHP-WASM.
    */
-  async syncFromNode(options?: { requireManifest?: boolean }): Promise<SyncFromNodeResult> {
+  async syncFromNode(options?: { requireManifest?: boolean; owner?: FsOperationContext }): Promise<SyncFromNodeResult> {
+    const started = performance.now();
     const vivari = await this.nodeRuntime.ensureBooted();
     const fs = vivari.fs;
     const requireManifest = options?.requireManifest ?? true;
+    const owner = options?.owner ?? await this.api.getOwnerProjectId?.();
 
-    let packageJsonUpdated = false;
-    let packageLockUpdated = false;
-
-    // 1. Check if package.json changed in Vivari (e.g. user ran npm install <pkg>)
-    try {
-      if (await fs.exists("/project/package.json")) {
-        const pkgNode = await fs.readFile("/project/package.json", "utf-8");
-        const pkgPhp = await this.api.readText("/workspace/package.json").catch(() => null);
-        const cleanedPkgNode = cleanPackageJsonFromVivari(pkgNode, pkgPhp || undefined);
-        if (pkgPhp !== null && cleanedPkgNode.trim() !== pkgPhp.trim()) {
-          await this.api.writeText("/workspace/package.json", cleanedPkgNode);
-          packageJsonUpdated = true;
-        }
-      }
-    } catch (e) {
-      console.warn("[ProjectSync] Error checking package.json:", e);
-    }
-
-    // Note: We deliberately do NOT sync runtime-adapted package-lock.json back into /workspace
-    // to avoid permanently modifying imported users' package configuration.
+    const packageJsonUpdated = await this.syncPackageJson(owner);
+    // The runtime-adapted lockfile stays in Vivari. The workspace lockfile is the source for the next install.
 
     // 2. Validate Vite manifest
     let manifestPath: string | null = null;
@@ -1432,7 +1462,8 @@ export class ProjectSyncService {
       throw new Error("Vite manifest.json is empty");
     }
 
-    // Validate that each referenced output file actually exists and is non-empty
+    // Publish the manifests after every referenced output is present in PHP.
+    const pendingAssets = new Set<string>();
     for (const [key, entry] of entries) {
       if (!entry.file) {
         throw new Error(`Manifest entry '${key}' is missing required 'file' property`);
@@ -1443,29 +1474,19 @@ export class ProjectSyncService {
           `Manifest entry '${key}' references file '${entry.file}' which does not exist in build output`
         );
       }
+      for (const path of [entry.file, ...(entry.css ?? []), ...(entry.assets ?? [])]) {
+        pendingAssets.add(`${wsBuildDir}/${path}`);
+      }
     }
 
-    // 3. Transactionally copy assets to PHP-WASM
-    await this.api.mkdir(wsBuildDir).catch(() => {});
-    await this.api.mkdir(`${wsBuildDir}/assets`).catch(() => {});
-    await this.api.mkdir(`${wsBuildDir}/.vite`).catch(() => {});
-
-    // Copy manifest(s)
-    await this.api.writeText(`${wsBuildDir}/manifest.json`, manifestText);
-    await this.api.writeText(`${wsBuildDir}/.vite/manifest.json`, manifestText);
+    await this.api.mkdir(wsBuildDir, owner);
+    await this.api.mkdir(`${wsBuildDir}/.vite`, owner);
 
     // Recursively copy all files under buildDir to wsBuildDir
     const copiedAssets: string[] = [];
 
     const copyBuildDir = async (vfsDir: string, wsDir: string) => {
-      let entries: string[] = [];
-      try {
-        entries = await fs.readdir(vfsDir);
-      } catch {
-        return;
-      }
-
-      for (const entry of entries) {
+      for (const entry of await fs.readdir(vfsDir)) {
         if (vfsDir === buildDir && (entry === "manifest.json" || entry === ".vite")) {
           continue;
         }
@@ -1473,214 +1494,179 @@ export class ProjectSyncService {
         const vfsEntryPath = `${vfsDir}/${entry}`;
         const wsEntryPath = `${wsDir}/${entry}`;
 
-        try {
-          const bytes = await fs.readFile(vfsEntryPath);
-          if (bytes && bytes.length > 0) {
-            await this.api.writeBinary(wsEntryPath, bytes);
-            copiedAssets.push(entry);
-          }
-        } catch {
-          // If readFile fails, vfsEntryPath is a directory
-          await this.api.mkdir(wsEntryPath).catch(() => {});
+        const bytes = await fs.readFile(vfsEntryPath).catch(() => null);
+        if (bytes === null) {
+          await this.api.mkdir(wsEntryPath, owner);
           await copyBuildDir(vfsEntryPath, wsEntryPath);
+        } else if (bytes.length > 0) {
+          await this.api.writeBinary(wsEntryPath, bytes, owner);
+          pendingAssets.delete(wsEntryPath);
+          copiedAssets.push(entry);
         }
       }
     };
 
     await copyBuildDir(buildDir, wsBuildDir);
+    if (pendingAssets.size) throw new Error(`Build did not publish asset ${pendingAssets.values().next().value}`);
+    await this.api.writeText(`${wsBuildDir}/manifest.json`, manifestText, owner);
+    await this.api.writeText(`${wsBuildDir}/.vite/manifest.json`, manifestText, owner);
 
     // 4. Remove /workspace/public/hot so Laravel does not attempt dev server routing
     try {
-      await this.api.deletePath("/workspace/public/hot");
+      await this.api.deletePath("/workspace/public/hot", owner);
     } catch {
       // hot file was not present, which is normal
     }
 
     // 5. Persist build output durably into IndexedDB workspace overlay
-    if (typeof (this.api as any).persistOverlayNow === "function") {
-      try {
-        await (this.api as any).persistOverlayNow();
-      } catch (persistErr) {
-        console.warn("[ProjectSync] Failed to persist build overlay to IndexedDB:", persistErr);
-      }
+    const checkpoint = await this.api.persistOverlayNow?.(owner);
+    if (checkpoint && checkpoint.status !== "persisted") {
+      throw new Error("Could not save the build artifacts to the current workspace checkpoint.");
     }
 
+    profileNode("artifacts", { durationMs: performance.now() - started, copied: copiedAssets.length });
     return {
       manifestCopied: true,
       copiedAssets,
       packageJsonUpdated,
-      packageLockUpdated,
+      packageLockUpdated: false,
     };
   }
 
-  /**
-   * Execute npm run build with full validation and asset transfer.
-   */
-  async build(options?: {
-    onOutput?: (chunk: string) => void;
-    saveEditorChanges?: () => Promise<void>;
-    skipInstall?: boolean;
-  }): Promise<BuildResult> {
-    let combinedOutput = "";
+  private async syncPackageJson(owner?: FsOperationContext): Promise<boolean> {
+    const fs = this.nodeRuntime.getFs();
+    if (!await fs.exists("/project/package.json")) return false;
+    const pkgNode = await fs.readFile("/project/package.json", "utf-8");
+    const pkgPhp = await this.api.readText("/workspace/package.json", owner).catch(() => null);
+    if (pkgPhp === null) return false;
+    const cleanedPkgNode = cleanPackageJsonFromVivari(pkgNode, pkgPhp);
+    if (cleanedPkgNode.trim() === pkgPhp.trim()) return false;
+    await this.api.writeText("/workspace/package.json", cleanedPkgNode, owner);
+    return true;
+  }
 
-    const appendOutput = (chunk: string) => {
-      combinedOutput += chunk;
-      options?.onOutput?.(chunk);
-    };
+  async runCommand(command: string, args: string[], options: CommandOptions = {}): Promise<NodeExecutionResult & { assetsBuilt?: boolean }> {
+    if (args.length === 1 && ["-v", "--version", "-h", "--help"].includes(args[0])) {
+      return this.nodeRuntime.spawn(command, args, { ...options, cwd: "/" });
+    }
 
-    try {
-      // 1. Save active editor changes if requested
-      if (options?.saveEditorChanges) {
-        await options.saveEditorChanges();
+    const [action, script] = args;
+    if (["npm", "pnpm", "yarn"].includes(command) && action === "run" && script === "build") {
+      const result = await this.build({ ...options, command, args });
+      return { exitCode: result.exitCode, stdout: "", stderr: result.error ?? "", output: result.output, assetsBuilt: result.success };
+    }
+
+    return this.nodeRuntime.runProjectOperation(async () => {
+      if (["npm", "pnpm", "yarn"].includes(command) && ["install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "upgrade", "up"].includes(action)) {
+        const owner = await this.api.getOwnerProjectId?.();
+        const result = await this.install(command, args, options);
+        if (result.exitCode === 0 && await this.syncPackageJson(owner)) {
+          const checkpoint = await this.api.persistOverlayNow?.(owner);
+          if (checkpoint && checkpoint.status !== "persisted") throw new Error("Could not save package changes to the current workspace checkpoint.");
+          const packageJson = await this.api.readText("/workspace/package.json", owner);
+          const packageLock = await this.api.readText("/workspace/package-lock.json", owner).catch(() => null);
+          const fs = this.nodeRuntime.getFs();
+          if (installedInputs.has(fs)) installedInputs.set(fs, JSON.stringify([packageJson, packageLock]));
+          options.onOutput?.("[node] Synchronized package changes to the workspace.\n");
+        }
+        return result;
       }
 
-      // 2. Synchronize project files to Vivari
-      appendOutput("[build] Syncing frontend files to Node runtime...\n");
-      await this.syncToNode();
+      const preload = command === "node" && ["-r", "--require", "--import", "--loader"].includes(action);
+      const entry = command === "node" && action && !action.startsWith("-") ? action : undefined;
+      const inputs = await this.syncToNode({ script: entry ?? (preload ? script : undefined) });
+      const usesDependencies = command === "npx" ||
+        (command === "node" ? Boolean(entry || preload) :
+          ["run", "run-script", "test", "start", "exec", "ls", "list"].includes(action));
+      if (usesDependencies) await this.ensureDependencies(inputs, options);
+      return this.nodeRuntime.spawn(command, args, { ...options, cwd: "/project" });
+    });
+  }
 
-      const fs = this.nodeRuntime.getFs();
-      // Stage 4: After syncing workspace files into Vivari for the next command
-      await inspectRollupStage(4, "After syncing workspace files into Vivari for next command", fs);
+  async installForSetup(options: CommandOptions): Promise<NodeExecutionResult> {
+    return this.nodeRuntime.runProjectOperation(() => this.install("npm", ["install"], options, true));
+  }
 
-      const hasVite = await fs.exists("/project/node_modules/vite");
+  private async install(command: string, args: string[], options: CommandOptions, retryCache = false): Promise<NodeExecutionResult> {
+    options.signal?.throwIfAborted();
+    const installsFiles = !args.includes("--dry-run") && !args.includes("--package-lock-only");
+    const inputs = await this.syncToNode({ isInstall: installsFiles });
+    let fs = this.nodeRuntime.getFs();
+    installedInputs.delete(fs);
+    const spawnOptions = { ...options, cwd: "/project", env: { npm_config_prefer_offline: "false" } };
+    let result = await this.nodeRuntime.spawn(command, args, spawnOptions);
 
-      // 3. Ensure dependencies are installed
-      if (!hasVite) {
-        if (options?.skipInstall) {
-          appendOutput("[build] Dependencies not found. Auto Build skipped (manual build required to install dependencies).\n");
-          return {
-            success: false,
-            exitCode: 1,
-            output: combinedOutput,
-            error: "Dependencies not installed. Run manual build first."
-          };
-        }
+    if (retryCache && result.exitCode !== 0 && /ENODATA|TAR_BAD_ARCHIVE|Cache input stream was empty/.test(result.stdout + result.stderr)) {
+      options.signal?.throwIfAborted();
+      options.onOutput?.("[npm] Cache corruption detected. Restarting the Node runtime before retrying.\n");
+      await this.nodeRuntime.reboot();
+      this.syncedFilesCache.clear();
+      await this.syncToNode({ isInstall: true });
+      fs = this.nodeRuntime.getFs();
+      await this.nodeRuntime.spawn("npm", ["cache", "clean", "--force"], spawnOptions).catch(() => {});
+      result = await this.nodeRuntime.spawn(command, args, spawnOptions);
+    }
 
-        // Stage 1: Before npm install
-        await inspectRollupStage(1, "Before npm install", fs);
-
-        await this.syncToNode({ isInstall: true });
-
-        appendOutput("[build] Dependencies not found. Running npm install...\n");
-        let installResult = await this.nodeRuntime.spawn("npm", ["install"], {
-          cwd: "/project",
-          onOutput: appendOutput,
-        });
-
-        // Stage 2: Immediately after npm finishes, before any workspace synchronization
-        await inspectRollupStage(2, "Immediately after npm finishes (before sync)", fs);
-
-        if (installResult.exitCode !== 0) {
-          const errOutput = (installResult.stderr || "") + " " + (installResult.stdout || "");
-          if (
-            errOutput.includes("ENODATA") ||
-            errOutput.includes("TAR_BAD_ARCHIVE") ||
-            errOutput.includes("Cache input stream was empty")
-          ) {
-            appendOutput("[build] Cache corruption detected. Resetting Node runtime and clearing cache...\n");
-            await this.nodeRuntime.reboot();
-            await this.syncToNode({ isInstall: true });
-            await this.nodeRuntime.spawn("npm", ["cache", "clean", "--force"], { cwd: "/project" }).catch(() => {});
-            appendOutput("[build] Retrying npm install...\n");
-            installResult = await this.nodeRuntime.spawn("npm", ["install"], {
-              cwd: "/project",
-              onOutput: appendOutput,
-            });
-          }
-        }
-
-        if (installResult.exitCode !== 0) {
-          return {
-            success: false,
-            exitCode: installResult.exitCode,
-            output: combinedOutput,
-            error: `npm install failed with exit code ${installResult.exitCode}`,
-          };
-        }
-
-        // Verify complete Rollup files and resolution
-        const rollupCheck = await verifyRollupInstallation(this.nodeRuntime, fs);
-        if (!rollupCheck.valid) {
-          return {
-            success: false,
-            exitCode: 1,
-            output: combinedOutput,
-            error: rollupCheck.error,
-          };
-        }
-
-        await ensureTailwindOxideShim(fs).catch(() => {});
-        await ensureLightningCssCompatibility(fs).catch(() => {});
-        await ensureViteCompatibilityShim(fs).catch(() => {});
-
-        // Stage 3: After syncing Vivari files back to workspace
-        await inspectRollupStage(3, "After syncing Vivari files back to workspace", fs);
-      }
-
-      // Stage 5: Immediately before executing npm run build
-      await inspectRollupStage(5, "Immediately before executing npm run build", fs);
+    options.signal?.throwIfAborted();
+    if (result.exitCode === 0 && installsFiles) {
       await ensureTailwindOxideShim(fs).catch(() => {});
       await ensureLightningCssCompatibility(fs).catch(() => {});
       await ensureViteCompatibilityShim(fs).catch(() => {});
-
-      // 4. Run real npm run build
-      appendOutput("[build] Executing npm run build...\n");
-      const buildResult = await this.nodeRuntime.spawn("npm", ["run", "build"], {
-        cwd: "/project",
-        env: { NAPI_RS_FORCE_WASI: "true" },
-        onOutput: appendOutput,
-      });
-
-      if (buildResult.exitCode !== 0) {
-        return {
-          success: false,
-          exitCode: buildResult.exitCode,
-          output: combinedOutput,
-          error: `Build failed with exit code ${buildResult.exitCode}`,
-        };
+      if (await fs.exists("/project/node_modules/vite")) {
+        const rollup = await verifyRollupInstallation(this.nodeRuntime, fs, options.signal);
+        if (!rollup.valid) throw new Error(rollup.error || "Rollup installation verification failed");
       }
+      options.signal?.throwIfAborted();
+      if (inputs !== null) installedInputs.set(fs, inputs);
+    }
+    return result;
+  }
 
-      // 5. Validate manifest and copy assets back to PHP-WASM
-      appendOutput("[build] Validating and syncing build artifacts to Laravel...\n");
-      const syncResult = await this.syncFromNode();
+  private async ensureDependencies(inputs: string | null, options: CommandOptions, forBuild = false): Promise<void> {
+    options.signal?.throwIfAborted();
+    if (inputs === null) return;
+    const fs = this.nodeRuntime.getFs();
+    if (installedInputs.get(fs) === inputs && await fs.exists(forBuild ? "/project/node_modules/vite" : "/project/node_modules")) return;
+    options.onOutput?.("[node] Restoring project dependencies with npm install…\n");
+    const result = await this.install("npm", ["install"], options, true);
+    if (result.exitCode !== 0) throw new Error(result.stderr || result.stdout || `npm install failed with exit code ${result.exitCode}`);
+  }
 
-      appendOutput(
-        `[build] Assets synchronized and saved (${syncResult.copiedAssets.length} asset files). Build completed successfully!\n`
-      );
-
-      // Read final manifest for return value
-      let manifestText = "";
-      try {
-        manifestText = await this.api.readText("/workspace/public/build/manifest.json");
-      } catch {
-        try {
-          manifestText = await this.api.readText("/workspace/public/build/.vite/manifest.json");
-        } catch {
-          // ignore
+  async build(options: CommandOptions & { saveEditorChanges?: () => Promise<void>; command?: string; args?: string[] } = {}): Promise<BuildResult> {
+    let output = "";
+    const onOutput = (chunk: string) => {
+      output += chunk;
+      options.onOutput?.(chunk);
+    };
+    try {
+      return await this.nodeRuntime.runProjectOperation(async () => {
+        await options.saveEditorChanges?.();
+        options.signal?.throwIfAborted();
+        const owner = await this.api.getOwnerProjectId?.();
+        onOutput("[build] Syncing frontend files to Node runtime…\n");
+        const inputs = await this.syncToNode();
+        await this.ensureDependencies(inputs, { ...options, onOutput }, true);
+        onOutput("[build] Executing frontend build…\n");
+        const result = await this.nodeRuntime.spawn(options.command ?? "npm", options.args ?? ["run", "build"], {
+          cwd: "/project",
+          env: { NAPI_RS_FORCE_WASI: "true" },
+          onOutput,
+          signal: options.signal,
+        });
+        options.signal?.throwIfAborted();
+        if (result.exitCode !== 0) {
+          return { success: false, exitCode: result.exitCode, output, error: `Build failed with exit code ${result.exitCode}` };
         }
-      }
-      let manifest: any = {};
-      try {
-        if (manifestText) manifest = JSON.parse(manifestText);
-      } catch {
-        // ignore
-      }
-
-      return {
-        success: true,
-        exitCode: 0,
-        output: combinedOutput,
-        manifest,
-      };
-    } catch (err: any) {
-      const errorMsg = err?.message || String(err);
-      appendOutput(`[build error] ${errorMsg}\n`);
-      return {
-        success: false,
-        exitCode: 1,
-        output: combinedOutput,
-        error: errorMsg,
-      };
+        const synced = await this.syncFromNode({ owner });
+        onOutput(`[build] Assets synchronized (${synced.copiedAssets.length} files).\n`);
+        const manifestText = await this.api.readText("/workspace/public/build/manifest.json")
+          .catch(() => this.api.readText("/workspace/public/build/.vite/manifest.json")).catch(() => "{}");
+        return { success: true, exitCode: 0, output, manifest: JSON.parse(manifestText) };
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      onOutput(`[build error] ${message}\n`);
+      return { success: false, exitCode: 1, output, error: message };
     }
   }
 }

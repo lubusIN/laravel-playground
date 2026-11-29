@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { unpackProjectArchive } from "./projectArchive";
 import type { PlaygroundApi } from "../php/client";
 import { normalizeAllowedOriginPattern } from "../../../../functions/_net_security.js";
 
@@ -855,7 +855,7 @@ export function discoverPlaygroundConfigFromZip(
 ): PlaygroundConfigDiscoveryResult {
   try {
     const bytes = zipBuffer instanceof Uint8Array ? zipBuffer : new Uint8Array(zipBuffer);
-    const unzipped = unzipSync(bytes);
+    const unzipped = unpackProjectArchive(bytes);
     const keys = Object.keys(unzipped);
     const topPrefix = getZipTopDirPrefix(keys);
 

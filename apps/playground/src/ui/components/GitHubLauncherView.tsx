@@ -25,6 +25,7 @@ export interface GitHubLauncherViewProps {
   error?: string | null;
   logs: string[];
   onRetry: () => void;
+  onUseSource?: () => void;
   onBackToPlayground: () => void;
 }
 
@@ -157,6 +158,7 @@ export function GitHubLauncherView({
   error = null,
   logs = [],
   onRetry,
+  onUseSource,
   onBackToPlayground,
 }: GitHubLauncherViewProps) {
   const { branding, resolving: contextResolving } = useBranding();
@@ -758,6 +760,11 @@ export function GitHubLauncherView({
               );
             })}
           </ol>
+          {onUseSource && (
+            <button type="button" onClick={onUseSource} className="mt-4 text-xs text-zinc-300 underline hover:text-white">
+              Use source installation
+            </button>
+          )}
         </div>
 
         {/* Collapsible Technical Details (Repository, Ref, Commit SHA, preview route, logs) */}

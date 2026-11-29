@@ -33,6 +33,22 @@ corepack pnpm dev
 
 Open the URL printed by Vite.
 
+### Trusted application previews on localhost
+
+For applications you trust, such as a reviewed Gymie import, add this line to
+`apps/playground/.env.development.local`:
+
+```dotenv
+VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW=true
+```
+
+Run `corepack pnpm dev` and open `http://localhost:5173/`. If Vite is already running,
+reload the page after the server picks up the setting. Saved projects and assets
+remain available.
+
+This opt-in lets preview scripts use the local Playground shell's browser
+storage and APIs. Standard hosted previews retain the opaque sandbox.
+
 ## Notes
 - If `rootfs.zip` is missing, the playground boots a tiny stub filesystem to validate the SW/worker plumbing (not real Laravel).
 - The preview runs under a per-tab scoped path (e.g. `/preview/<scope>/`) so multiple tabs can run independently.

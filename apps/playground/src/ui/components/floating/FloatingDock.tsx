@@ -20,7 +20,6 @@ export type FloatingPanelKind =
 
 export function FloatingDock({
   previewPath,
-  setPreviewPath,
   onNavigate,
   onReload,
   autoSaveStatus,
@@ -43,10 +42,9 @@ export function FloatingDock({
   features = STANDARD_DEPLOYMENT_FEATURES,
 }: {
   previewPath: string;
-  setPreviewPath: (path: string) => void;
-  onNavigate: () => void;
+  onNavigate: (path: string) => void;
   onReload: () => void;
-  autoSaveStatus: "saved" | "saving" | "unsaved";
+  autoSaveStatus: "saved" | "saving" | "unsaved" | "failed";
   dirty: boolean;
   onSave: () => void;
   view: "preview" | "code" | "split";
@@ -77,6 +75,7 @@ export function FloatingDock({
     features.apiTester ||
     features.exportProject;
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [addressDraft, setAddressDraft] = useState<string | null>(null);
   const newMenuRef = useRef<HTMLDivElement | null>(null);
   const newButtonRef = useRef<HTMLButtonElement | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
@@ -306,12 +305,14 @@ export function FloatingDock({
         <div className="flex flex-1 min-w-0 items-center rounded-lg border border-white/10 bg-[#2e333d] px-3.5 py-1.5 focus-within:border-[var(--brand-primary)] focus-within:ring-1 focus-within:ring-[var(--brand-primary-ring)] transition shadow-inner">
           <input
             className="w-full min-w-0 bg-transparent text-[13px] text-slate-100 placeholder-slate-400 outline-none"
-            value={previewPath}
-            onChange={(e) => setPreviewPath(e.target.value)}
+            value={addressDraft ?? previewPath}
+            onChange={(e) => setAddressDraft(e.target.value)}
+            onBlur={() => setAddressDraft(null)}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                onNavigate();
+                onNavigate(e.currentTarget.value);
+                setAddressDraft(null);
               }
             }}
             placeholder="/hello-from-playground/"

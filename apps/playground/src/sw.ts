@@ -5,6 +5,7 @@ import {
   evaluateOutboundRequestPolicy,
   type SwScopeNetworkPolicy,
 } from "./networking/networkPolicy";
+import { allowsTrustedLocalPreview, getDeploymentConfigValidation, matchesTrustedPreviewRevision } from "./setup/deploymentConfig";
 
 type PlaygroundConnection = {
   clientId: string;
@@ -29,6 +30,15 @@ self.__precacheManifest = self.__WB_MANIFEST;
 const connections = new Map<string, PlaygroundConnection>();
 const pendingReplies = new Map<string, PendingReply>();
 const previewClients = new Map<string, { scope: string; basePath: string }>();
+
+const deployment = getDeploymentConfigValidation();
+const trustedLocalPreview = import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW === "true" &&
+  allowsTrustedLocalPreview(
+    deployment,
+    self.location.hostname,
+    import.meta.env.DEV && self.location.pathname === "/sw-dev.js",
+  );
+const hostedTrustEnabled = deployment.valid && deployment.config.trustedPreviewOrigin === self.location.origin;
 
 let previewOutboundAllowlist = new Set<string>();
 const DEFAULT_SW_NETWORK_POLICY: SwScopeNetworkPolicy = {
@@ -379,6 +389,16 @@ self.addEventListener("message", async (event: ExtendableMessageEvent) => {
     return;
   }
 
+  if (data.type === "playground/disconnect") {
+    const connection = connections.get(data.scope);
+    if (connection && connection.clientId === source?.id && connection.token === data.token) {
+      connections.delete(data.scope);
+      scopeNetworkPolicies.delete(data.scope);
+      lastNeedConnectAt.delete(data.scope);
+    }
+    return;
+  }
+
   if (data.type === "playground/response") {
     const requestId = typeof data.requestId === "string" ? data.requestId : "";
     const scope = typeof data.scope === "string" ? data.scope : "";
@@ -389,7 +409,11 @@ self.addEventListener("message", async (event: ExtendableMessageEvent) => {
     if (pending.scope !== scope || pending.token !== token || pending.clientId !== source.id) return;
     clearTimeout(pending.timeoutId);
     pendingReplies.delete(requestId);
-    pending.resolve(data.response);
+    const sourceUrl = hostedTrustEnabled && source.type === "window" ? new URL(source.url) : null;
+    const trustedPreview = sourceUrl?.origin === self.location.origin &&
+      (sourceUrl.pathname === "/" || sourceUrl.pathname === "/index.html") &&
+      matchesTrustedPreviewRevision(deployment.config, data.trustedPreviewRevision);
+    pending.resolve({ raw: data.response, trustedPreview });
     return;
   }
 });
@@ -417,6 +441,11 @@ self.addEventListener("fetch", (event: FetchEvent) => {
 
   // 1. Direct preview scope from URL pathname
   const direct = parsePreviewScopeFromPathname(url.pathname);
+  const isShellClient = event.clientId
+    ? Array.from(connections.values()).some((connection) => connection.clientId === event.clientId)
+    : false;
+  // The shell can explicitly fetch a scoped asset without becoming a preview client.
+  if (isShellClient && !direct) return;
   let scope = direct?.scope ?? null;
   let basePath = direct?.basePath ?? null;
   let scopeSource: "direct" | "referrer" | "client" | null = direct ? "direct" : null;
@@ -449,14 +478,8 @@ self.addEventListener("fetch", (event: FetchEvent) => {
     scopeSource = "client";
   }
 
-  // Do not intercept non-preview host traffic:
-  // If the request originates from a known main app client window, do not treat it as a preview request.
-  const isKnownMainAppClient = event.clientId
-    ? Array.from(connections.values()).some((c) => c.clientId === event.clientId)
-    : false;
-
   // Fast-path: if neither scope nor potential preview client, let Vite/host handle synchronously
-  const mightBePreviewClient = !scope && !!event.clientId && !isKnownMainAppClient && url.origin === self.location.origin;
+  const mightBePreviewClient = !scope && !!event.clientId && url.origin === self.location.origin;
   if (!scope && !mightBePreviewClient) {
     return;
   }
@@ -487,8 +510,8 @@ self.addEventListener("fetch", (event: FetchEvent) => {
         return fetch(event.request);
       }
 
-      // Register this client for future preview subresource requests (e.g. dynamic imports, fonts, images)
-      if (event.clientId) {
+      // A scoped URL alone does not identify the document requesting it.
+      if (event.clientId && !isShellClient && scopeSource !== "direct") {
         previewClients.set(event.clientId, { scope, basePath });
       }
 
@@ -570,7 +593,7 @@ self.addEventListener("fetch", (event: FetchEvent) => {
               mode: "cors",
               credentials: "omit",
               cache: event.request.cache === "only-if-cached" ? "default" : event.request.cache,
-              redirect: "follow",
+              redirect: "error",
               signal: controller.signal,
             });
           } finally {
@@ -771,7 +794,7 @@ self.addEventListener("fetch", (event: FetchEvent) => {
         }
       });
 
-      const raw = await waitForReply(requestId, scope, conn.token, connected.client.id);
+      const { raw, trustedPreview } = await waitForReply(requestId, scope, conn.token, connected.client.id);
 
       // Allow embedding the preview in a same-origin iframe (do not allow cross-origin framing).
       raw.headers["x-frame-options"] = ["SAMEORIGIN"];
@@ -797,6 +820,10 @@ self.addEventListener("fetch", (event: FetchEvent) => {
 
       const body = [101, 103, 204, 205, 304].includes(raw.httpStatusCode) ? null : raw.bytes;
       const headers = toFetchHeaders(raw.headers);
+      // Also isolate project documents opened directly, outside the shell iframe.
+      const sameOrigin = trustedPreview || trustedLocalPreview ? " allow-same-origin" : "";
+      headers.append("Content-Security-Policy", `sandbox allow-scripts allow-forms allow-downloads${sameOrigin}; frame-ancestors 'self'`);
+      headers.set("X-Content-Type-Options", "nosniff");
       headers.set("x-laravel-playground-sw", "1");
       headers.set("Cross-Origin-Embedder-Policy", "require-corp");
       headers.set("Cross-Origin-Resource-Policy", "cross-origin");
