@@ -320,6 +320,8 @@ export async function handlePhpWorkerFetch(
           body: reqBody as BodyInit | undefined,
           mode: "cors",
           credentials: "omit",
+          // Cross-origin redirect locations are opaque to browser fetch. Only the
+          // allowlisted server proxy can validate every redirect hop.
           redirect: "error",
           signal: controller.signal,
         });

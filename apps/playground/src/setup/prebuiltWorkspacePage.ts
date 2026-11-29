@@ -61,31 +61,43 @@ async function launch(signal: AbortSignal) {
   const projectId = generateGitHubProjectId(owner, repo, release.commit, release.commit);
   const snapshotName = generateProjectSnapshotName(projectId);
   const context = { projectId, snapshotName, sessionId: crypto.randomUUID(), phpVersion: release.php };
-  mark("restore-start");
-  await api.stagePreparedWorkspace(zip, release, context);
-  mark("restore-end");
+  let previewPath: string;
+  let displayName: string;
+  try {
+    mark("restore-start");
+    await api.stagePreparedWorkspace(zip, release, context);
+    mark("restore-end");
 
-  const { config, framework, previewPath } = await validatePreparedWorkspace(api, release);
-  mark("verified");
+    const verified = await validatePreparedWorkspace(api, release);
+    const { config, framework } = verified;
+    previewPath = verified.previewPath;
+    displayName = config.name || release.repository;
+    mark("verified");
 
-  if (loadProjectRecords().length) throw new Error("A workspace was opened during verification. Open normal Playground.");
-  const now = Date.now();
-  const record: ProjectRecord = {
-    id: projectId, name: config.name || release.repository, snapshotName, createdAt: now, lastOpenedAt: now,
-    projectType: "github", gitHubRepo: { owner, repo, ref: release.commit, commitSha: release.commit, targetPath: previewPath },
-    environment: { phpVersion: release.php, laravelVersion: framework + ".x", database: "sqlite" },
-  };
-  await api.commitPreparedWorkspace(context, {
-    id: crypto.randomUUID(), kind: "add", record, active: true,
-    workspace: { previewPath, activeFile: "/workspace/routes/web.php", openFiles: ["/workspace/routes/web.php"] },
-  });
+    if (loadProjectRecords().length) throw new Error("A workspace was opened during verification. Open normal Playground.");
+    const now = Date.now();
+    const record: ProjectRecord = {
+      id: projectId, name: displayName, snapshotName, createdAt: now, lastOpenedAt: now,
+      projectType: "github", gitHubRepo: { owner, repo, ref: release.commit, commitSha: release.commit, targetPath: previewPath },
+      environment: { phpVersion: release.php, laravelVersion: framework + ".x", database: "sqlite" },
+    };
+    await api.commitPreparedWorkspace(context, {
+      id: crypto.randomUUID(), kind: "add", record, active: true,
+      workspace: { previewPath, activeFile: "/workspace/routes/web.php", openFiles: ["/workspace/routes/web.php"] },
+    });
+  } catch (error) {
+    await api.discardPreparedWorkspace(context).catch(discardError => {
+      console.warn("Could not discard the staged workspace:", discardError);
+    });
+    throw error;
+  }
   await reconcileProjectCheckpointRecords();
   mark("checkpoint");
   const frame = document.createElement("iframe");
   frame.title = "preview";
   frame.src = (await api.getPreviewUrl()).replace(/\/$/, "") + previewPath;
   document.body.append(frame);
-  status.textContent = `${config.name || release.repository} workspace restored. Open normal Playground to use its editor and tools.`;
+  status.textContent = `${displayName} workspace restored. Open normal Playground to use its editor and tools.`;
 }
 
 if (import.meta.env.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true" &&

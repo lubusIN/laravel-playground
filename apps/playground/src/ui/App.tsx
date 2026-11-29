@@ -1,4 +1,4 @@
-import { CHECKPOINT_WRITER_CHANNEL } from "../php/checkpointStore";
+import { CHECKPOINT_WRITER_CHANNEL, hasReservedSnapshotPrefix } from "../php/checkpointStore";
 import Editor from "@monaco-editor/react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -2892,13 +2892,13 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       }
 
       const finalName = discoveredName || "Imported Project";
-      const newId = preallocatedProjectId || importPreppedProjectRef.current?.projectId || generateProjectId();
-      const snapName = importPreppedProjectRef.current?.snapshotName || generateProjectSnapshotName(newId);
-
-      // Ensure worker context matches
-      if (api.setCurrentProject) {
-        await api.setCurrentProject(newId, snapName, activeSessionIdRef.current);
+      const prepared = importPreppedProjectRef.current;
+      const owner = await api.getOwnerProjectId?.();
+      if (!prepared || preallocatedProjectId !== prepared.projectId ||
+          owner?.projectId !== prepared.projectId || owner.sessionId !== activeSessionIdRef.current) {
+        throw new Error("The import workspace no longer owns the active runtime.");
       }
+      const { projectId: newId, snapshotName: snapName } = prepared;
 
       try {
         await api.saveSnapshot(snapName);
@@ -5275,7 +5275,9 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
 
   function assertManualSnapshotName(name: string): void {
     const normalized = (value: string) => value.trim().replace(/\s+/g, " ").slice(0, 80);
-    if (loadProjectRecords().some(record => getProjectSnapshotCandidates(record).some(candidate => normalized(candidate) === normalized(name)))) {
+    const snapshotName = normalized(name);
+    if (hasReservedSnapshotPrefix(snapshotName)) throw new Error("Snapshot names cannot start with proj-snap- or proj-vendor-.");
+    if (loadProjectRecords().some(record => getProjectSnapshotCandidates(record).some(candidate => normalized(candidate) === snapshotName))) {
       throw new Error("This checkpoint belongs to a project. Use the project controls to manage it.");
     }
   }
@@ -5285,12 +5287,16 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
     assertManualSnapshotName(name);
     await requireWorkspaceIdle(api);
     setSnapshotsLoading(true);
+    const editor = editorRef.current;
+    editor?.updateOptions({ readOnly: true });
     try {
       cancelPendingAutoSave();
 
       // 1. If backup requested, save current state before restoring
       if (backupCurrent) {
-        if (dirtyRef.current) await saveFile();
+        if ((dirtyRef.current && !await saveFile()) || unsavedFiles().size) {
+          throw new Error("Save or resolve your unsaved files before backing up and restoring this snapshot.");
+        }
         const existingNames = snapshots.map((s) => s.name);
         const backupName = generateDefaultSnapshotName(existingNames);
         await api.saveSnapshot(backupName);
@@ -5340,6 +5346,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       // 7. Refresh snapshots list
       setSnapshots(await api.listSnapshots());
     } finally {
+      editor?.updateOptions({ readOnly: false });
       setSnapshotsLoading(false);
     }
   }

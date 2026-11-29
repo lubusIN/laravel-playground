@@ -1525,7 +1525,7 @@ export class ProjectSyncService {
         if (bytes === null) {
           await this.api.mkdir(wsEntryPath, owner);
           await copyBuildDir(vfsEntryPath, wsEntryPath);
-        } else if (bytes.length > 0) {
+        } else {
           await replaceOutput(wsEntryPath, bytes);
           pendingAssets.delete(wsEntryPath);
           copiedAssets.push(entry);
@@ -1544,12 +1544,26 @@ export class ProjectSyncService {
         throw new Error("Could not save the build artifacts to the current workspace checkpoint.");
       }
     } catch (error) {
-      for (const [path, bytes] of Array.from(previous).reverse()) {
+      if (previous.size) {
         try {
-          if (bytes === null) await this.api.deletePath(path, owner);
-          else await this.api.writeBinary(path, bytes, owner);
+          const restoreErrors: unknown[] = [];
+          for (const [path, bytes] of Array.from(previous).reverse()) {
+            try {
+              if (bytes === null) await this.api.deletePath(path, owner);
+              else await this.api.writeBinary(path, bytes, owner);
+            } catch (restoreError) {
+              restoreErrors.push(restoreError);
+            }
+          }
+          if (restoreErrors.length) throw restoreErrors[0];
+          const restored = await this.api.persistOverlayNow?.(owner);
+          if (restored && restored.status !== "persisted") {
+            throw new Error(restored.status === "failed" ? restored.error : restored.reason);
+          }
         } catch (rollbackError) {
-          console.warn("Could not restore previous build output", path, rollbackError);
+          const failure = error instanceof Error ? error.message : String(error);
+          const reason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new Error(`${failure} Previous build recovery could not be saved: ${reason}`);
         }
       }
       throw error;
@@ -1577,7 +1591,7 @@ export class ProjectSyncService {
     return true;
   }
 
-  async runCommand(command: string, args: string[], options: CommandOptions = {}): Promise<NodeExecutionResult & { assetsBuilt?: boolean }> {
+  async runCommand(command: string, args: string[], options: CommandOptions = {}): Promise<NodeExecutionResult & { assetsBuilt?: boolean; packageJsonUpdated?: boolean }> {
     if (args.length === 1 && ["-v", "--version", "-h", "--help"].includes(args[0])) {
       return this.nodeRuntime.spawn(command, args, { ...options, cwd: "/" });
     }
@@ -1605,6 +1619,7 @@ export class ProjectSyncService {
           const fs = this.nodeRuntime.getFs();
           if (installedInputs.has(fs)) installedInputs.set(fs, JSON.stringify([packageJson, packageLock]));
           options.onOutput?.("[node] Synchronized package changes to the workspace.\n");
+          return { ...result, packageJsonUpdated: true };
         }
         return result;
       }

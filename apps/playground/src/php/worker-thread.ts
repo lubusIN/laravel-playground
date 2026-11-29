@@ -2,6 +2,7 @@
 
 import { unzipSync, zipSync } from "fflate";
 import { loadWebRuntime } from "@php-wasm/web";
+import { journalFSEvents } from "@php-wasm/fs-journal";
 import { loadIcuData } from "virtual:php-wasm-icu-bytes";
 import {
   PHP_NET_PROXY_PREFIX,
@@ -14,7 +15,7 @@ import {
 import { unpackProjectArchive } from "../setup/projectArchive";
 import { canActivatePreparedWorkspace, validatePreparedArchive, type PreparedWorkspace } from "../setup/prebuiltWorkspace";
 import { checkpointWrite, readCheckpointKeys, requireCheckpointWriter, ownerKey, writerKey,
-  changeKey, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
+  changeKey, hasReservedSnapshotPrefix, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
 import type { ZipImportResult } from "./client";
 import type { EffectiveNetworkPolicy } from "../networking/networkPolicy";
 import {
@@ -2342,6 +2343,19 @@ function isVendorCheckpointPath(path: string): boolean {
   return path === "/workspace/vendor" || path.startsWith("/workspace/vendor/");
 }
 
+function observeVendorWrites(runtime: PHP): void {
+  journalFSEvents(runtime, "/", entry => {
+    if (php !== runtime || !workspaceRestored || persistSuspended || isTransitioningProject) return;
+    const absolute = (path: string) => normalizePosixPath(
+      path.startsWith("/") ? path : `${runtime[__private__dont__use].FS.cwd()}/${path}`,
+    );
+    if (isVendorCheckpointPath(absolute(entry.path)) ||
+        (entry.operation === "RENAME" && isVendorCheckpointPath(absolute(entry.toPath)))) {
+      markVendorDirty();
+    }
+  });
+}
+
 function recordVendorCheckpoint(vendor: NamedSnapshot | null | undefined, revision: number): void {
   if (vendor === undefined) return;
   projectHasDependencyArchive = Boolean(vendor);
@@ -3357,6 +3371,7 @@ async function init(importRuntime?: { phpVersion?: "8.3" | "8.4" }, suppliedChec
       await yieldToEvents();
       const runtimeId = await createPhpRuntime(activePhpTargetVersion);
       php = new PHP(runtimeId);
+      observeVendorWrites(php);
       registerPhpBridge(php);
 
       // Dynamically detect active runtime PHP version
@@ -4050,7 +4065,7 @@ async function getOwnerProjectId(): Promise<{ projectId: string; sessionId: stri
 }
 
 function assertManualCheckpoint(name: string, owner?: string, snapshot?: NamedSnapshot): void {
-  if (name.startsWith("proj-snap-") || name.startsWith("proj-vendor-") ||
+  if (hasReservedSnapshotPrefix(name) ||
       owner || snapshot?.projectId || name === currentProjectSnapshotName) {
     throw new Error("This checkpoint belongs to a project. Use the project controls to manage it.");
   }

@@ -95,6 +95,10 @@ export function notifyCheckpointWriterChange(projectId: string): void {
   }
 }
 
+export function hasReservedSnapshotPrefix(name: string): boolean {
+  return name.startsWith("proj-snap-") || name.startsWith("proj-vendor-");
+}
+
 export class CheckpointOwnershipError extends Error {}
 
 export async function isCheckpointWriterCurrent(writer: CheckpointWriter): Promise<boolean> {

@@ -170,6 +170,7 @@ describe("ProjectSyncService", () => {
     mockPhpFs.set(build + "/.vite/manifest.json", "previous manifest");
     mockVfs.set("/project/public/build/manifest.json", JSON.stringify({ app: { file: "assets/app.js" } }));
     mockVfs.set("/project/public/build/assets/app.js", new TextEncoder().encode("new asset"));
+    mockApi.persistOverlayNow = vi.fn().mockResolvedValue({ status: "persisted" });
     vi.mocked(mockApi.writeText!).mockImplementationOnce(async (path, text) => { mockPhpFs.set(path, text); })
       .mockRejectedValueOnce(new Error("manifest write failed"));
     const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
@@ -178,6 +179,17 @@ describe("ProjectSyncService", () => {
     expect(mockPhpFs.get(build + "/assets/app.js")).toBe("previous asset");
     expect(mockPhpFs.get(build + "/manifest.json")).toBe("previous manifest");
     expect(mockPhpFs.get(build + "/.vite/manifest.json")).toBe("previous manifest");
+    expect(mockApi.persistOverlayNow).toHaveBeenCalledOnce();
+  });
+
+  it("publishes an empty referenced output from the build", async () => {
+    const manifest = { app: { file: "assets/empty.js" } };
+    mockVfs.set("/project/public/build/manifest.json", JSON.stringify(manifest));
+    mockVfs.set("/project/public/build/assets/empty.js", new Uint8Array(0));
+    const service = new ProjectSyncService(mockApi as PlaygroundApi, mockRuntime as NodeRuntimeManager);
+
+    await expect(service.syncFromNode()).resolves.toMatchObject({ manifest, copiedAssets: ["empty.js"] });
+    expect(mockPhpFs.get("/workspace/public/build/assets/empty.js")).toBe("");
   });
 
   it("returns the manifest published in a custom build directory", async () => {

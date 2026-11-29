@@ -344,22 +344,16 @@ describe("ImportZipModal Component", () => {
       expect(html).toContain("Cancel Setup");
     });
 
-    it("ensures 'Open Playground' and 'Retry Step' are present during 'failed' stage", () => {
-      const failedSteps: SetupStep[] = [
-        ...baseSteps.slice(0, 4),
-        { id: "database_migrate", label: "Run database migrations", status: "failed", error: "Migration error" }
-      ];
-
+    it("offers retry without allowing setup completion when import preparation failed", () => {
       const html = renderToStaticMarkup(
         React.createElement(ImportZipModal, {
           ...defaultProps,
           initialStage: "failed",
-          initialSteps: failedSteps
         })
       );
 
-      expect(html).toContain("Open Playground");
-      expect(html).toContain("Retry Migration");
+      expect(html).not.toContain("Open Playground");
+      expect(html).toContain("Retry Import");
     });
 
     it("displays a concise failure summary and View Logs action when Composer install fails", () => {

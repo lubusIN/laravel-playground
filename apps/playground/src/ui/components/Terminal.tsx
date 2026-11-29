@@ -821,6 +821,15 @@ export function Terminal({
         setLines((prev) => [...prev, stripAnsi(result.stderr).trimEnd()]);
       }
       setLines((prev) => [...prev, `Process exited with code ${result.exitCode}`]);
+      if (result.packageJsonUpdated) {
+        fileChangeNotifier.notify({
+          projectId: projectId || getActiveProjectId() || "default",
+          path: "/workspace/package.json",
+          operation: "update",
+          source: "terminal",
+          timestamp: Date.now(),
+        });
+      }
       if (result.assetsBuilt) onAfterRun();
     } catch (error) {
       if (!controller.signal.aborted) setLines((prev) => [...prev, `[error] ${String(error)}`]);

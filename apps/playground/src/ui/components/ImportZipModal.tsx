@@ -305,6 +305,7 @@ export function ImportZipModal({
 
   async function finishSetup(selectedFile?: File, projectId?: string) {
     try {
+      if (onPrepareImport && !projectId) throw new Error("Prepare the import workspace before finishing setup.");
       await onSetupComplete?.(selectedFile, projectId);
       setStage("completed");
       return true;
@@ -317,7 +318,10 @@ export function ImportZipModal({
 
   // Retry a failed step
   const handleRetry = async () => {
-    if (!orchestrator) return;
+    if (!orchestrator) {
+      await handleImportAndSetUp();
+      return;
+    }
     const failedStep = steps.find((s) => s.status === "failed");
     setError(null);
     setStage("running");
@@ -1586,21 +1590,23 @@ export function ImportZipModal({
                 </>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
-                    onClick={async () => {
-                      if (file && await finishSetup(file, importedProjectIdRef.current || undefined)) onClose();
-                    }}
-                  >
-                    Open Playground
-                  </button>
+                  {importedProjectIdRef.current && (
+                    <button
+                      type="button"
+                      className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition shadow-xs"
+                      onClick={async () => {
+                        if (file && await finishSetup(file, importedProjectIdRef.current || undefined)) onClose();
+                      }}
+                    >
+                      Open Playground
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="rounded-lg bg-[#ff2d20] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#e02619] active:scale-[0.98] transition"
                     onClick={handleRetry}
                   >
-                    {isMigrationFailure ? "Retry Migration" : "Retry Step"}
+                    {isMigrationFailure ? "Retry Migration" : orchestrator ? "Retry Step" : "Retry Import"}
                   </button>
                 </>
               )}
