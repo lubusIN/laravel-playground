@@ -1,0 +1,6 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -102 +102 @@
+-			"/assets/kernel-worker-BA3cFdCA.js",
++			"/assets/kernel-worker-BA3cFdCA-packs-r2.js",

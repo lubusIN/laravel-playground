@@ -7600,16 +7600,47 @@ function initTransferList(info, fsPort) {
 }
 //#endregion
 //#region ../kernel-host/load-real-npm.js
-const NPM_VFS_ROOT = "/usr/lib/node_modules/npm";
+// Playground versions the downloaded archives and installed tools together.
+const PLAYGROUND_PACK_REVISION = "r2";
+const PACKAGE_TOOLS_DIR = "/usr/lib/node_modules";
+const NPM_VFS_ROOT = `${PACKAGE_TOOLS_DIR}/npm-${PLAYGROUND_PACK_REVISION}`;
+const PNPM_VFS_ROOT = `${PACKAGE_TOOLS_DIR}/pnpm-${PLAYGROUND_PACK_REVISION}`;
+function packMarker(root) {
+	return root + "/.playground-pack-ready";
+}
+function hasPlaygroundPack(kernel, root, entry) {
+	return kernel.isFile(packMarker(root)) && kernel.isFile(root + entry);
+}
+function removePackEntries(kernel, path) {
+	// Do not follow links in an obsolete installation into a saved project.
+	if (kernel.fs.lstat(path).kind !== "dir") {
+		kernel.unlink(path);
+		return;
+	}
+	for (const entry of kernel.readdir(path)) removePackEntries(kernel, path + "/" + entry);
+	kernel.rmdir(path);
+}
+function checkPackageToolsParents(kernel) {
+	for (const parent of ["/usr", "/usr/lib", PACKAGE_TOOLS_DIR]) {
+		if (kernel.exists(parent) && kernel.fs.lstat(parent).kind !== "dir") {
+			throw new Error("Unexpected symbolic link in Vivari package-manager directory");
+		}
+	}
+}
+function discardObsoletePack(kernel, root) {
+	if (!kernel.exists(root)) return;
+	checkPackageToolsParents(kernel);
+	removePackEntries(kernel, root);
+}
 const NPM_SHIM = `// Vivari: real npm shim — see packages/kernel-host/load-real-npm.js.
-require(${JSON.stringify("/usr/lib/node_modules/npm/bin/npm-cli.js")});
+require(${JSON.stringify(NPM_VFS_ROOT + "/bin/npm-cli.js")});
 `;
 const NPX_SHIM = `// Vivari: real npx shim — see packages/kernel-host/load-real-npm.js.
-require(${JSON.stringify("/usr/lib/node_modules/npm/bin/npx-cli.js")});
+require(${JSON.stringify(NPM_VFS_ROOT + "/bin/npx-cli.js")});
 `;
 /** True once the real npm tree is present in the VFS (e.g. restored from OPFS). */
 function hasRealNpm(kernel) {
-	return kernel.isFile("/usr/lib/node_modules/npm/bin/npm-cli.js");
+	return hasPlaygroundPack(kernel, NPM_VFS_ROOT, "/bin/npm-cli.js");
 }
 async function gunzip$4(bytes) {
 	const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -7649,11 +7680,14 @@ function applyRealNpmShims(kernel) {
 */
 async function loadRealNpm(kernel, packBytes) {
 	const { version, files } = await decodeNpmPack(packBytes);
+	checkPackageToolsParents(kernel);
+	discardObsoletePack(kernel, NPM_VFS_ROOT);
 	await kernel.writeFilesBatch(files.map((f) => ({
-		path: "/usr/lib/node_modules/npm/" + f.path,
+		path: NPM_VFS_ROOT + "/" + f.path,
 		bytes: f.bytes
 	})));
 	const stubbed = stubNodeGyp(kernel, NPM_VFS_ROOT);
+	kernel.writeFile(packMarker(NPM_VFS_ROOT), PLAYGROUND_PACK_REVISION);
 	applyRealNpmShims(kernel);
 	return {
 		version,
@@ -7679,7 +7713,7 @@ async function ensureRealNpm(kernel, fetchPackBytes) {
 		};
 	}
 	const packBytes = await fetchPackBytes();
-	if (!packBytes) return null;
+	if (!packBytes) throw new Error("The current Playground npm archive is unavailable");
 	return {
 		...await loadRealNpm(kernel, packBytes),
 		restored: false
@@ -7770,16 +7804,16 @@ async function ensureRealYarn(kernel, fetchPackBytes) {
 //#endregion
 //#region ../kernel-host/load-real-pnpm.js
 const PNPM_SHIM = `// Vivari: real pnpm shim — see packages/kernel-host/load-real-pnpm.js.
-require(${JSON.stringify("/usr/lib/node_modules/pnpm/bin/pnpm.cjs")});
+require(${JSON.stringify(PNPM_VFS_ROOT + "/bin/pnpm.cjs")});
 `;
 const PNPX_SHIM = `// Vivari: real pnpx shim — see packages/kernel-host/load-real-pnpm.js.
-require(${JSON.stringify("/usr/lib/node_modules/pnpm/bin/pnpx.cjs")});
+require(${JSON.stringify(PNPM_VFS_ROOT + "/bin/pnpx.cjs")});
 `;
 /** True once the real pnpm tree is present in the VFS (e.g. restored from OPFS).
 *  Checks the big bundle, not just the tiny bin, so a half-written tree isn't
 *  mistaken for a complete one. */
 function hasRealPnpm(kernel) {
-	return kernel.isFile("/usr/lib/node_modules/pnpm/dist/pnpm.cjs");
+	return hasPlaygroundPack(kernel, PNPM_VFS_ROOT, "/dist/pnpm.cjs");
 }
 async function gunzip$2(bytes) {
 	const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -7819,10 +7853,13 @@ function applyRealPnpmShims(kernel) {
 */
 async function loadRealPnpm(kernel, packBytes) {
 	const { version, files } = await decodePnpmPack(packBytes);
+	checkPackageToolsParents(kernel);
+	discardObsoletePack(kernel, PNPM_VFS_ROOT);
 	await kernel.writeFilesBatch(files.map((f) => ({
-		path: "/usr/lib/node_modules/pnpm/" + f.path,
+		path: PNPM_VFS_ROOT + "/" + f.path,
 		bytes: f.bytes
 	})));
+	kernel.writeFile(packMarker(PNPM_VFS_ROOT), PLAYGROUND_PACK_REVISION);
 	applyRealPnpmShims(kernel);
 	return {
 		version,
@@ -7845,7 +7882,7 @@ async function ensureRealPnpm(kernel, fetchPackBytes) {
 		};
 	}
 	const packBytes = await fetchPackBytes();
-	if (!packBytes) return null;
+	if (!packBytes) throw new Error("The current Playground pnpm archive is unavailable");
 	return {
 		...await loadRealPnpm(kernel, packBytes),
 		restored: false
@@ -8191,9 +8228,13 @@ const memPending = /* @__PURE__ */ new Map();
 const procWorkers = /* @__PURE__ */ new Map();
 let procMemSeq = 1;
 const procMemPending = /* @__PURE__ */ new Map();
-const REAL_NPM_ASSET = "vendor/npm-pack.bin";
+const REAL_NPM_ASSET = `vendor/npm-pack-${PLAYGROUND_PACK_REVISION}.bin`;
 const REAL_YARN_ASSET = "vendor/yarn-pack.bin";
-const REAL_PNPM_ASSET = "vendor/pnpm-pack.bin";
+const REAL_PNPM_ASSET = `vendor/pnpm-pack-${PLAYGROUND_PACK_REVISION}.bin`;
+const PLAYGROUND_PACK_SHA256 = {
+	[REAL_NPM_ASSET]: "560c92960a16a80bc26f1b6e745a61fea68298390c3f9a218ae2f445fc5f8962",
+	[REAL_PNPM_ASSET]: "37ed4632acf9cdfa8b359d9d7f6413ec264d9666d7dc6d7b5d4126b54129c7c8"
+};
 const REAL_COREPACK_ASSET = "vendor/corepack-pack.bin";
 const REAL_TSGO_ASSET = "vendor/tsgo-pack.bin";
 const DEPCACHE_MANIFEST = "vendor/depcache/index.json";
@@ -9644,6 +9685,9 @@ async function boot() {
 	kernel.mkdirp("/home/user/.cache/yarn");
 	kernel.mkdirp("/home/user/.local/share/pnpm/store");
 	kernel.mkdirp("/home/user/.cache/corepack");
+	// Retire the old package-manager trees before commands can resolve their entrypoints.
+	discardObsoletePack(kernel, PACKAGE_TOOLS_DIR + "/npm");
+	discardObsoletePack(kernel, PACKAGE_TOOLS_DIR + "/pnpm");
 	post("kernel-online", {});
 	registerLazyTools();
 	post("ready", {});
@@ -9656,7 +9700,14 @@ async function boot() {
 async function fetchVendorAsset(assetPath) {
 	const r = await fetch(vendorUrl(assetPath));
 	if (!r.ok) return null;
-	return new Uint8Array(await r.arrayBuffer());
+	const data = new Uint8Array(await r.arrayBuffer());
+	const expected = PLAYGROUND_PACK_SHA256[assetPath];
+	if (expected) {
+		const hash = await crypto.subtle.digest("SHA-256", data);
+		const actual = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+		if (expected !== actual) throw new Error("Playground package-manager archive failed integrity verification");
+	}
+	return data;
 }
 function registerLazyTools() {
 	const lazyTool = (names, label, ensure, asset, notice) => {

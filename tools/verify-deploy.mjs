@@ -109,10 +109,11 @@ if (fs.existsSync(headersPath)) {
 
 // 3. Check Vivari runtime assets
 console.log("\n--- Checking Vivari & npm Runtime Assets ---");
-checkFile("vendor/npm-pack.bin");
+checkFile("vendor/npm-pack-r2.bin");
 checkFile("vendor/corepack-pack.bin");
-checkFile("vendor/pnpm-pack.bin");
+checkFile("vendor/pnpm-pack-r2.bin");
 checkFile("vendor/yarn-pack.bin");
+checkFile("assets/kernel-worker-BA3cFdCA-packs-r2.js");
 
 const hasVivariWorker = files.some((f) => f.relPath.includes("process-worker") || f.relPath.includes("kernel-worker"));
 if (hasVivariWorker) {

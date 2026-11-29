@@ -26,13 +26,21 @@ The Pages Functions import their own policy and delivery modules. Source maps fo
 
 ## Browser package-manager archives
 
-The committed Vivari assets are distributed separately from the workspace lockfile. The worker fetches them on first use of the corresponding package manager. Existing Vivari filesystems can also restore installed tools from browser storage.
+The separately shipped Vivari archives required a second update outside Dependabot’s workspace lockfile coverage. Revision r2 retains npm 10.9.2 and pnpm 9.15.9.
 
-- npm 10.9.2 ships brace-expansion 2.0.1 and Minimatch 9.0.5. pnpm 9.15.9 has the same external copies.
-- pnpm also inlines brace-expansion 1.1.11 and 2.0.1, Minimatch 3.1.2 and 5.1.6, Picomatch 2.3.1, and Lodash 4.17.21 in its generated CLI.
-- Imported workspace patterns can reach the affected globbing code when a user runs npm or pnpm, creating a browser-worker availability risk. The bundle inventory confirms Lodash is present. This review did not establish a path from imported data to its affected templating operation.
-- These assets are outside Dependabot's lockfile coverage. A vetted refresh needs to cover both package-manager archives and verify what returning sessions restore. The browser-tooling risk remains open and is a blocker for the public-release recommendation.
+| Package | Affected archived versions | Shipped versions after refresh |
+| --- | --- | --- |
+| brace-expansion | 1.1.11, 2.0.1 | 1.1.20, 2.1.6 |
+| Minimatch | 3.1.2, 5.1.6, 9.0.5 | 3.1.4, 5.1.8, 9.0.9 |
+| Picomatch | 2.3.1 | 2.3.2 |
+| Lodash | 4.17.21 | 4.18.1 |
+
+Inspection covered both decoded archives and pnpm’s inline CommonJS modules. Each affected copy was replaced with the corresponding patched package. New worker and archive URLs bypass the old HTTP cache keys. The worker checks the archive digests, retires stale tool directories, and reuses only completed installations at the current Vivari revision. [Regeneration and verification](../tools/vivari-packs/README.md)
 
 ## Verification
 
 A frozen install and registry audit completed with zero high or critical findings in the workspace lockfile. The experimental fixture installed its pinned versions, emitted its Vite manifest and assets, and had zero high or critical findings in a separate npm audit. Standard and dedicated production builds passed on Node 20 and 22. The 131 targeted Playground tests, 19 release delivery and lifecycle checks, and the fixture Dockerfile check passed. Chromium verified Gymie activation, Livewire HTTP 200, and saved workspace precedence. A separate Vite development smoke confirmed the live browser runtime fetches both npm and pnpm archives.
+
+For r2, both archive files reproduced byte-for-byte from the pinned inputs. The refreshed npm and pnpm CLIs each installed the Vite and Tailwind fixture and emitted the utility authored in Blade. Chromium verified both workspace installs on a fresh profile and a profile with the previous tools in OPFS. The returning profile kept its Gymie source change, SQLite row and Vivari file through reload. Chromium also rejected old archive bytes at the r2 URL, installed the correct revision on retry, and built Gymie's Vite assets with a Tailwind utility authored in Blade. All 63 targeted sync and Tailwind tests passed.
+
+The standard production build contains the r2 worker and pack files. The deployment verifier passed with the generated Laravel 13 starter archive supplied locally. Generate that starter before running the verifier from a clean checkout.

@@ -173,7 +173,7 @@ The production deployment requires the following assets in `apps/playground/dist
 - **Headers & Manifest**: `_headers`, `manifest.webmanifest`.
 - **Laravel Filesystem**: `rootfs.zip` (base Laravel 12 rootfs), `rootfs-sample.json` (fallback stub).
 - **Composer Runtime**: `composer.zip` and `composer.phar` (official Composer 2.10.3 runner in PHP-WASM).
-- **Vivari npm Runtime**: `vendor/npm-pack.bin`, `vendor/pnpm-pack.bin`, `vendor/yarn-pack.bin`, `vendor/corepack-pack.bin`, and worker scripts in `assets/`.
+- **Vivari package managers** use `vendor/npm-pack-r2.bin`, `vendor/pnpm-pack-r2.bin`, `vendor/yarn-pack.bin`, `vendor/corepack-pack.bin` and worker scripts in `assets/`. [Archive generation](../tools/vivari-packs/README.md)
 - **PHP-WASM Binaries**: `assets/php_8_3-*.wasm` and `assets/worker-thread-*.js`.
 
 ---
