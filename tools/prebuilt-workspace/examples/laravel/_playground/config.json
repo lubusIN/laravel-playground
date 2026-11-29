@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "name": "Laravel demo",
+  "runtime": { "php": "8.4", "extensions": ["pdo_sqlite"] },
+  "setup": {
+    "steps": [
+      { "type": "composer-install" },
+      { "type": "artisan", "command": "migrate", "args": ["--seed"] },
+      { "type": "npm-install" },
+      { "type": "npm-build" }
+    ]
+  }
+}

@@ -142,16 +142,24 @@ export function githubApi(repository, token, fetcher = fetch) {
   };
 }
 
-export async function verifyPreparationRun(github, repository, runId) {
+export async function verifyPreparationRun(github, repository, runId, tooling) {
   if (!RUN_ID.test(runId)) throw new Error("Supply a numeric preparation run ID.");
-  const [repo, run] = await Promise.all([github(""), github(`/actions/runs/${runId}`)]);
-  if (run.id !== Number(runId) || run.path?.split("@")[0] !== ".github/workflows/prebuilt-workspace.yml" ||
-      run.conclusion !== "success" || run.event !== "workflow_dispatch" ||
-      run.head_branch !== repo.default_branch || run.head_repository?.full_name.toLowerCase() !== repository.toLowerCase() ||
-      !SOURCE_SHA.test(run.head_sha)) {
-    throw new Error("Expected a successful preparation run from this repository's default branch.");
+  if (!isRepository(tooling?.repository) || !SOURCE_SHA.test(tooling.sha)) {
+    throw new Error("An exact Playground tooling revision is required.");
   }
-  return run.head_sha;
+  const [repo, run] = await Promise.all([github(""), github(`/actions/runs/${runId}`)]);
+  const caller = repository.toLowerCase();
+  const reusable = `${tooling.repository.toLowerCase()}/.github/workflows/prebuilt-workspace.yml@${tooling.sha}`;
+  if (repo.full_name?.toLowerCase() !== caller || run.repository?.full_name?.toLowerCase() !== caller ||
+      run.id !== Number(runId) ||
+      run.conclusion !== "success" || run.event !== "workflow_dispatch" ||
+      run.head_branch !== repo.default_branch || run.head_repository?.full_name?.toLowerCase() !== caller ||
+      !SOURCE_SHA.test(run.head_sha) || !run.referenced_workflows?.some(
+        workflow => workflow.sha === tooling.sha && workflow.path?.toLowerCase() === reusable,
+      )) {
+    throw new Error("Expected a successful default-branch preparation run in the application repository using this pinned Playground workflow.");
+  }
+  return { commit: run.head_sha, visibility: repo.visibility };
 }
 
 async function readArtifact(directory, name, max) {
@@ -165,16 +173,24 @@ async function readArtifact(directory, name, max) {
   }
 }
 
-export async function publishBundle(github, repository, artifact, approval, checkImmutability = () => github("/immutable-releases")) {
+export async function publishBundle(github, repository, artifact, {
+  approved, publicDistributionApproved, tooling, checkImmutability = () => github("/immutable-releases"),
+}) {
   const { expectedSha, approvedSha, directory, runId } = artifact;
-  if (SHA256.test(expectedSha) === false || approvedSha !== expectedSha || approval !== true) {
+  if (SHA256.test(expectedSha) === false || approvedSha !== expectedSha || approved !== true) {
     throw new Error("Publishing requires approval for the exact reviewed archive SHA-256.");
+  }
+  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling);
+  if (visibility !== "private" && publicDistributionApproved !== true) {
+    throw new Error("Non-private release distribution requires dependency and licensing approval.");
   }
   const repositoryState = await checkImmutability();
   if (repositoryState?.enabled !== true) throw new Error("Enable immutable releases before publishing bundles.");
-  const playgroundCommit = await verifyPreparationRun(github, repository, runId);
   const metadata = await readArtifact(directory, DESCRIPTOR, 16_384);
   const source = preparedDescriptor(JSON.parse(metadata));
+  if (source.repository.toLowerCase() !== repository.toLowerCase() || source.commit !== commit) {
+    throw new Error("Preparation artifact must identify the application repository and exact source revision from the run.");
+  }
   const zip = await readArtifact(directory, ZIP, MAX_ARCHIVE_BYTES);
   if (source.archive.sha256 !== expectedSha || zip.length !== source.archive.bytes || sha256(zip) !== expectedSha) {
     throw new Error("Preparation artifact differs from the reviewed bytes.");
@@ -187,8 +203,8 @@ export async function publishBundle(github, repository, artifact, approval, chec
   const draft = await github("/releases", {
     method: "POST",
     body: { tag_name: key, name: `Playground workspace · ${source.repository} · ${source.commit.slice(0, 12)} · ${runId}`,
-      target_commitish: playgroundCommit, draft: true, prerelease: true, make_latest: "false",
-      body: MANAGED + JSON.stringify({ ...source, preparationRun: runId, playgroundCommit }) },
+      target_commitish: commit, draft: true, prerelease: true, make_latest: "false",
+      body: MANAGED + JSON.stringify({ ...source, preparationRun: runId, playgroundCommit: tooling.sha }) },
   });
   if (!isId(draft.id) || draft.draft !== true || draft.tag_name !== key) throw new Error("GitHub did not create the expected draft.");
   const upload = async (filename, data, contentType) => {
@@ -279,19 +295,20 @@ async function run() {
   const env = process.env;
   const repository = env.GITHUB_REPOSITORY;
   const github = githubApi(repository, env.GH_TOKEN);
+  const tooling = { repository: env.TOOLING_REPOSITORY, sha: env.TOOLING_SHA };
   if (command === "verify-run") {
-    if (!/^workspace-[a-z0-9-]+$/.test(env.ARTIFACT_NAME)) throw new Error("Invalid preparation artifact name.");
-    await verifyPreparationRun(github, repository, env.ARTIFACT_RUN);
+    await verifyPreparationRun(github, repository, env.ARTIFACT_RUN, tooling);
     return;
   }
   if (command === "publish") {
-    if (env.PRIVATE_RELEASE_REPOSITORY !== "true" && env.PUBLIC_DISTRIBUTION_APPROVED !== "true") {
-      throw new Error("Public release distribution requires dependency and licensing approval.");
-    }
-    const readSettings = githubApi(repository, env.GH_IMMUTABILITY_READ_TOKEN);
     const result = await publishBundle(github, repository, {
       directory: env.ARTIFACT_DIR, runId: env.ARTIFACT_RUN, expectedSha: env.EXPECTED_SHA, approvedSha: env.APPROVED_SHA,
-    }, env.EXECUTE_RELEASE_CHANGE === "true", () => readSettings("/immutable-releases"));
+    }, {
+      approved: env.EXECUTE_RELEASE_CHANGE === "true",
+      publicDistributionApproved: env.PUBLIC_DISTRIBUTION_APPROVED === "true",
+      tooling,
+      checkImmutability: () => githubApi(repository, env.GH_IMMUTABILITY_READ_TOKEN)("/immutable-releases"),
+    });
     console.log(JSON.stringify(result, null, 2));
     return;
   }

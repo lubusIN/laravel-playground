@@ -36,7 +36,7 @@ async function start(key = releaseKey) {
   await page.getByRole("button", { name: "Restore prepared workspace" }).click();
 }
 
-async function verifyLauncher() {
+function trackPreparedRequests() {
   const releasePaths = [];
   const sourceArchives = [];
   page.on("request", request => {
@@ -44,16 +44,25 @@ async function verifyLauncher() {
     if (path.startsWith(RELEASE_PATH)) releasePaths.push(path);
     if (decodeURIComponent(request.url()).includes("/zipball/")) sourceArchives.push(path);
   });
+  return { releasePaths, sourceArchives };
+}
+
+function assertPreparedRequests(releasePaths, sourceArchives) {
+  assert.equal(releasePaths.length, 3);
+  assert.equal(releasePaths[0], RELEASE_PATH);
+  assert.ok(releasePaths[1].endsWith("/workspace.json"));
+  assert.ok(releasePaths[2].endsWith("/workspace.zip"));
+  assert.deepEqual(sourceArchives, []);
+}
+
+async function verifyLauncher() {
+  const { releasePaths, sourceArchives } = trackPreparedRequests();
   const open = async () => {
     assert.ok((await page.goto(origin, { waitUntil: "domcontentloaded" })).ok());
     await heading("Dashboard").waitFor({ timeout: 90000 });
   };
   await open();
-  assert.equal(releasePaths.length, 3);
-  assert.equal(releasePaths[0], RELEASE_PATH);
-  assert.ok(releasePaths[1].endsWith("/workspace.json"));
-  assert.ok(releasePaths[2].endsWith("/workspace.zip"));
-  assert.equal(sourceArchives.length, 0);
+  assertPreparedRequests(releasePaths, sourceArchives);
   const fingerprint = await readKeyFingerprint();
   await preview.getByRole("link", { name: "Members", exact: true }).first().click();
   await heading("Members").waitFor();
@@ -80,6 +89,23 @@ async function verifyLauncher() {
     return [await api.readText("/workspace/approved-activation.txt"), result.rows?.[0]?.value];
   }), ["saved", "saved"]);
   report("approved launcher and saved workspace precedence", { livewire: 200, sourceArchives: 0, preparedRequestsAfterReload: 0 });
+}
+
+async function verifyPreparedSmoke() {
+  const { releasePaths, sourceArchives } = trackPreparedRequests();
+  const previewResponse = page.waitForResponse(response =>
+    response.request().isNavigationRequest() && response.fromServiceWorker() && response.ok() &&
+    response.url().startsWith(new URL("/preview/", origin).href), { timeout: 90_000 });
+  const [shell] = await Promise.all([page.goto(origin, { waitUntil: "domcontentloaded" }), previewResponse]);
+  assert.ok(shell?.ok());
+  assertPreparedRequests(releasePaths, sourceArchives);
+  await readKeyFingerprint();
+  assert.deepEqual(await page.evaluate(async () => {
+    const api = await window.__getPlaygroundApi();
+    const database = await api.sqliteQuery("PRAGMA quick_check");
+    return [await api.hasCheckpointOwnership(), database.ok, database.rows?.[0]?.quick_check];
+  }), [true, true, "ok"]);
+  report("prepared application preview", { releaseRequests: 3, sourceArchives: 0, database: "ok", checkpointOwned: true });
 }
 
 function readKeyFingerprint() {
@@ -278,7 +304,8 @@ async function verifyExperiment() {
 }
 
 try {
-  if (process.argv.includes("--launcher")) await verifyLauncher();
+  if (process.argv.includes("--prepared-smoke")) await verifyPreparedSmoke();
+  else if (process.argv.includes("--launcher")) await verifyLauncher();
   else await verifyExperiment();
 } finally {
   await context.close();

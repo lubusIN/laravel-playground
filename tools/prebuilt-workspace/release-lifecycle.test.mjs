@@ -6,13 +6,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { applyRetention, deploymentReferences, planRetention, publishBundle, verifyReleaseDelivery } from "./release-lifecycle.mjs";
 
-const repository = "sample/playground";
+const repository = "sample/app";
 const commit = "a".repeat(40);
 const playgroundCommit = "b".repeat(40);
+const tooling = { repository: "sample/playground", sha: playgroundCommit };
+const approval = { approved: true, tooling };
 const key = run => `playground-${commit}-${run}`;
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const bundle = Buffer.from([80, 75, 3, 4]);
-const manifest = { version: 1, repository: "sample/app", commit, php: "8.4", extensions: ["intl"],
+const manifest = { version: 1, repository, commit, php: "8.4", extensions: ["intl"],
   prepared: { database: true, frontend: true }, archive: { bytes: bundle.length, sha256: digest(bundle) } };
 
 function githubRelease(id, bytes = 47_579_178) {
@@ -117,9 +119,9 @@ test("delivery preflight checks descriptor identity and consumes a matching full
     url.endsWith(".json") ? describe() : new Response("1234")), /integrity/);
 });
 
-async function publicationFixture() {
+async function publicationFixture(source = manifest) {
   const directory = await mkdtemp(join(tmpdir(), "lp-release-test-"));
-  const metadata = JSON.stringify(manifest);
+  const metadata = JSON.stringify(source);
   await writeFile(join(directory, "workspace.json"), metadata);
   await writeFile(join(directory, "workspace.zip"), bundle);
   return { artifact: { directory, runId: "10", expectedSha: digest(bundle), approvedSha: digest(bundle) }, metadata };
@@ -129,12 +131,19 @@ function fakeGitHub(metadata, failure) {
   const operations = [];
   const assets = [];
   const run = {
-    id: 10, path: ".github/workflows/prebuilt-workspace.yml", conclusion: "success", event: "workflow_dispatch",
-    head_branch: "main", head_repository: { full_name: repository }, head_sha: playgroundCommit,
+    id: 10, path: ".github/workflows/release-demo.yml", conclusion: "success", event: "workflow_dispatch",
+    head_branch: failure === "branch" ? "preview" : "main",
+    repository: { full_name: failure === "foreign-run" ? "elsewhere/app" : repository },
+    head_repository: { full_name: failure === "fork" ? "fork/app" : repository },
+    head_sha: commit,
+    referenced_workflows: [{
+      path: `${tooling.repository}/.github/workflows/prebuilt-workspace.yml@${failure === "unpinned" ? "main" : tooling.sha}`,
+      sha: failure === "tooling" ? commit : tooling.sha,
+    }],
   };
   return { operations, github: (path, options = {}) => {
     if (path === "/immutable-releases") return { enabled: failure !== "mutable" };
-    if (path === "") return { default_branch: "main" };
+    if (path === "") return { full_name: repository, default_branch: "main", visibility: failure === "public" ? "public" : "private" };
     if (path === "/actions/runs/10") return { ...run, conclusion: failure === "generation" ? "failure" : "success" };
     if (path.startsWith("/releases?")) return failure === "existing" ? [{ id: 10, tag_name: key(10), draft: true }] : [];
     if (path.startsWith("/git/ref/tags/")) return null;
@@ -143,7 +152,9 @@ function fakeGitHub(metadata, failure) {
       assert.equal(options.body.draft, true);
       assert.equal(options.body.prerelease, true);
       assert.equal(options.body.make_latest, "false");
-      assert.equal(options.body.target_commitish, playgroundCommit);
+      assert.equal(options.body.target_commitish, commit);
+      assert.equal(options.body.tag_name, key(10));
+      assert.equal(JSON.parse(options.body.body.split("\n").at(-1)).playgroundCommit, tooling.sha);
       return { id: 10, draft: true, tag_name: key(10) };
     }
     if (path.includes("/assets?")) {
@@ -161,24 +172,39 @@ function fakeGitHub(metadata, failure) {
 
 test("publication requires approval, a successful source build, and an unused immutable release identity", async () => {
   const { artifact, metadata } = await publicationFixture();
-  for (const failure of ["mutable", "generation", "existing"]) {
+  for (const failure of ["mutable", "generation", "existing", "foreign-run", "fork", "branch", "tooling", "unpinned"]) {
     const { github, operations } = fakeGitHub(metadata, failure);
-    await assert.rejects(publishBundle(github, repository, artifact, true));
+    await assert.rejects(publishBundle(github, repository, artifact, approval));
     assert.deepEqual(operations, []);
   }
   const { github, operations } = fakeGitHub(metadata);
-  await assert.rejects(publishBundle(github, repository, artifact, false), /requires approval/);
-  await assert.rejects(publishBundle(github, repository, { ...artifact, approvedSha: "a".repeat(64) }, true), /requires approval/);
+  await assert.rejects(publishBundle(github, repository, artifact, { ...approval, approved: false }), /requires approval/);
+  await assert.rejects(publishBundle(github, repository, { ...artifact, approvedSha: "a".repeat(64) }, approval), /requires approval/);
   assert.deepEqual(operations, []);
-  const published = await publishBundle(github, repository, artifact, true);
+  const published = await publishBundle(github, repository, artifact, approval);
   assert.equal(published.releaseRepository, repository);
   assert.equal(published.assetId, 100);
   assert.deepEqual(operations.map(item => item[1]), ["POST", "POST", "POST", "PATCH"]);
 });
 
+test("publication blocks a different caller or source revision and defaults to no public distribution", async () => {
+  for (const source of [{ ...manifest, repository: "sample/other" }, { ...manifest, commit: tooling.sha }]) {
+    const { artifact, metadata } = await publicationFixture(source);
+    const { github, operations } = fakeGitHub(metadata);
+    await assert.rejects(publishBundle(github, repository, artifact, approval), /exact source revision/);
+    assert.deepEqual(operations, []);
+  }
+  const { artifact, metadata } = await publicationFixture();
+  const { github, operations } = fakeGitHub(metadata, "public");
+  await assert.rejects(publishBundle(github, repository, artifact, approval), /licensing approval/);
+  assert.deepEqual(operations, []);
+  const released = await publishBundle(github, repository, artifact, { ...approval, publicDistributionApproved: true });
+  assert.equal(released.releaseRepository, repository);
+});
+
 test("failed publishing leaves the draft for review, with no activation or deletion", async () => {
   const { artifact, metadata } = await publicationFixture();
   const { github, operations } = fakeGitHub(metadata, "upload");
-  await assert.rejects(publishBundle(github, repository, artifact, true), /Failed upload/);
+  await assert.rejects(publishBundle(github, repository, artifact, approval), /Failed upload/);
   assert.deepEqual(operations.map(item => item[1]), ["POST", "POST"]);
 });

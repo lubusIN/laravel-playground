@@ -13,7 +13,7 @@ const sqlite = (sql) => execFileSync("sqlite3", [workingDb, sql], { encoding: "u
 if (sqlite("SELECT COUNT(*) FROM users WHERE email='test@example.com'") !== "1") {
   throw new Error("Gymie demo user is missing.");
 }
-const demoCleanup = await readFile(new URL("./recipes/gymie.sql", import.meta.url), "utf8");
+const demoCleanup = await readFile(new URL("./examples/gymie/_playground/sanitize.sql", import.meta.url), "utf8");
 sqlite(`
   PRAGMA secure_delete=ON;
   BEGIN;
