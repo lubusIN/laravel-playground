@@ -1,0 +1,119 @@
+name: Manage Playground bundle releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Publish a reviewed build or check retention
+        type: choice
+        options: [retention, publish]
+        default: retention
+      dry_run:
+        description: Report only without publishing or deleting
+        type: boolean
+        default: true
+      active_release:
+        description: Newly activated Playground release key for the retention check
+        type: string
+      retain:
+        description: Target per application (0 disables cleanup)
+        type: number
+        default: 3
+      plan_sha256:
+        description: Exact dry-run plan ID required to apply cleanup
+        type: string
+      preparation_run:
+        description: Successful build run ID (publish only)
+        type: string
+      artifact:
+        description: Artifact name from the preparation run (publish only)
+        type: string
+        default: workspace-gymie
+      archive_sha256:
+        description: Reviewed archive digest (publish only)
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: playground-bundle-releases-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    if: inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Report retained and eligible releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_RELEASE: ${{ inputs.active_release }}
+          RETAIN: ${{ inputs.retain }}
+          PLAYGROUND_DEPLOYMENT_ORIGINS: ${{ vars.PLAYGROUND_DEPLOYMENT_ORIGINS }}
+          PLAYGROUND_PROTECTED_RELEASES: ${{ vars.PLAYGROUND_PROTECTED_RELEASES }}
+        run: node tools/prebuilt-workspace/release-lifecycle.mjs plan
+
+  publish:
+    if: "!inputs.dry_run && inputs.operation == 'publish' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    runs-on: ubuntu-24.04
+    environment: playground-release
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the successful preparation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_RUN: ${{ inputs.preparation_run }}
+          ARTIFACT_NAME: ${{ inputs.artifact }}
+        run: node tools/prebuilt-workspace/release-lifecycle.mjs verify-run
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.preparation_run }}
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/bundle
+      - name: Publish the reviewed archive as an immutable prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_IMMUTABILITY_READ_TOKEN: ${{ secrets.PLAYGROUND_IMMUTABILITY_READ_TOKEN }}
+          ARTIFACT_RUN: ${{ inputs.preparation_run }}
+          ARTIFACT_DIR: ${{ runner.temp }}/bundle
+          EXPECTED_SHA: ${{ inputs.archive_sha256 }}
+          APPROVED_SHA: ${{ vars.PLAYGROUND_APPROVED_ARCHIVE_SHA256 }}
+          PRIVATE_RELEASE_REPOSITORY: ${{ github.event.repository.private }}
+          PUBLIC_DISTRIBUTION_APPROVED: ${{ vars.PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED }}
+          EXECUTE_RELEASE_CHANGE: 'true'
+        run: node tools/prebuilt-workspace/release-lifecycle.mjs publish
+
+  cleanup:
+    if: "!inputs.dry_run && inputs.operation == 'retention' && inputs.retain > 0 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    runs-on: ubuntu-24.04
+    environment: playground-release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Recheck activation and remove only approved retired releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_RELEASE: ${{ inputs.active_release }}
+          RETAIN: ${{ inputs.retain }}
+          APPROVED_PLAN: ${{ inputs.plan_sha256 }}
+          PLAYGROUND_DEPLOYMENT_ORIGINS: ${{ vars.PLAYGROUND_DEPLOYMENT_ORIGINS }}
+          PLAYGROUND_PROTECTED_RELEASES: ${{ vars.PLAYGROUND_PROTECTED_RELEASES }}
+          EXECUTE_RELEASE_CHANGE: ${{ vars.PLAYGROUND_RELEASE_CLEANUP_ENABLED }}
+        run: node tools/prebuilt-workspace/release-lifecycle.mjs cleanup

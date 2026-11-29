@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { handleReleaseRequest } from "../../functions/_prebuilt_release_delivery.mjs";
+import { RELEASE_PATH, releaseAssetPath, releaseBrowserUrl } from "../../functions/_prebuilt_releases.mjs";
+
+const bytes = new Uint8Array([80, 75, 3, 4]);
+const sha256 = createHash("sha256").update(bytes).digest("hex");
+const commit = "a".repeat(40);
+const key = `playground-${commit}-123`;
+const release = {
+  key, version: 1, repository: "sample/app", commit, php: "8.4", extensions: ["intl", "pdo_sqlite"],
+  prepared: { database: true, frontend: true }, releaseRepository: "sample/releases",
+  releaseId: 7, assetId: 8, tag: key, filename: "workspace.zip",
+  archive: { bytes: bytes.length, sha256 },
+};
+const base = "https://playground.example" + RELEASE_PATH;
+const zipUrl = `${base}/${key}/workspace.zip`;
+const index = { version: 1, active: key, previous: null, releases: [release] };
+const env = { PLAYGROUND_PREBUILT_RELEASES: JSON.stringify(index), PLAYGROUND_RELEASE_READ_TOKEN: "test-only token" };
+const readyZip = (body = bytes, headers = {}) => new Response(body, { headers: { "Content-Type": "application/zip", ...headers } });
+const call = (fetcher, options, url = zipUrl, ms = 2000) => handleReleaseRequest({
+  request: new Request(url, options), env,
+}, fetcher, ms);
+const noFetch = () => assert.fail("Unapproved requests must not call GitHub");
+const redirect = new Response(null, { status: 302, headers: { Location: "https://release-assets.githubusercontent.com/asset?signature=example" } });
+
+test("exposes only the approved descriptor and compact deployment references", async () => {
+  const registry = await call(noFetch, {}, base);
+  assert.equal(registry.headers.get("Cache-Control"), "no-store, no-transform");
+  assert.deepEqual(await registry.json(), {
+    version: 1, active: key, previous: null, releases: [{ key, releaseRepository: "sample/releases", releaseId: 7, assetId: 8 }],
+  });
+  const descriptor = await call(noFetch, {}, `${base}/${key}/workspace.json`);
+  const value = await descriptor.json();
+  assert.equal(value.archive.url, "./workspace.zip");
+  assert.equal(value.archive.sha256, sha256);
+  assert.equal(value.token, undefined);
+  assert.equal(descriptor.headers.get("Access-Control-Allow-Origin"), null);
+  const head = await call(noFetch, { method: "HEAD" });
+  assert.equal(head.headers.get("X-Workspace-Bytes"), "4");
+  assert.equal(await head.text(), "");
+});
+
+test("rejects disabled delivery, incomplete metadata, unknown releases and query-controlled upstreams before fetching", async () => {
+  const input = request => handleReleaseRequest({ request: new Request(zipUrl), env: request }, noFetch);
+  assert.equal((await input({})).status, 404);
+  for (const entry of [{ ...release, releaseRepository: "sample/.." }, { ...release, commit: "b".repeat(40) },
+    { ...release, archive: { ...release.archive, bytes: 1 + 64 * 1024 * 1024 } }]) {
+    assert.equal((await input({ PLAYGROUND_PREBUILT_RELEASES: JSON.stringify({ ...index, releases: [entry] }) })).status, 503);
+  }
+  assert.equal((await call(noFetch, {}, zipUrl.replace("-123", "-124"))).status, 404);
+  assert.equal((await call(noFetch, {}, zipUrl + "?repo=other/unapproved")).status, 400);
+  assert.equal((await call(noFetch, { method: "POST" })).status, 405);
+  assert.equal((await call(noFetch, { headers: { "Content-Length": "8" } })).status, 413);
+  assert.equal((await call(noFetch, { headers: { Range: "bytes=0-1" } })).status, 416);
+  assert.equal((await call(noFetch, { headers: { "Sec-Fetch-Site": "same-site" } })).status, 403);
+  assert.equal((await call(noFetch, { headers: { Origin: "https://other.example" } })).status, 403);
+});
+
+test("accepts direct binary replies and streams chunks before the upstream completes", async () => {
+  let upstream;
+  let requestCount = 0;
+  const fetcher = (url, options) => {
+    requestCount++;
+    assert.equal(url.pathname, releaseAssetPath(release));
+    assert.equal(url.origin, "https://api.github.com");
+    assert.equal(options.headers.Authorization, "Bearer test-only token");
+    assert.equal(options.cache, "no-store");
+    return readyZip(new ReadableStream({ start(controller) { upstream = controller; } }));
+  };
+  const response = await call(fetcher);
+  const reader = response.body.getReader();
+  upstream.enqueue(bytes.slice(0, 2));
+  assert.deepEqual((await reader.read()).value, bytes.slice(0, 2));
+  upstream.enqueue(bytes.slice(2));
+  upstream.close();
+  assert.deepEqual((await reader.read()).value, bytes.slice(2));
+  assert.equal((await reader.read()).done, true);
+  assert.equal(requestCount, 1);
+  assert.equal(response.headers.get("Content-Type"), "application/zip");
+  assert.match(response.headers.get("Content-Disposition"), /attachment/);
+});
+
+test("validates JSON fallback metadata and strips credentials on both subsequent requests", async () => {
+  const visited = [];
+  const fetcher = (url, options) => {
+    visited.push(String(url));
+    if (visited.length !== 1) assert.equal(options.headers.Authorization, undefined);
+    if (visited.length === 1) return Response.json({
+      id: 8, state: "uploaded", name: "workspace.zip", size: 4, digest: "sha256:" + sha256,
+      browser_download_url: releaseBrowserUrl(release),
+    });
+    if (visited.length === 2) return redirect;
+    return readyZip();
+  };
+  assert.deepEqual(new Uint8Array(await (await call(fetcher)).arrayBuffer()), bytes);
+  assert.deepEqual(visited, [
+    `https://api.github.com${releaseAssetPath(release)}`, releaseBrowserUrl(release),
+    "https://release-assets.githubusercontent.com/asset?signature=example",
+  ]);
+  for (const invalid of [Response.json({ id: 7 }), Response.json({ data: "x".repeat(17_000) })]) {
+    assert.equal((await call(() => invalid)).status, 502);
+  }
+});
+
+test("allows one exact download-host redirect and blocks unexpected hosts and second redirects", async () => {
+  let calls = 0;
+  const response = await call((_, options) => {
+    if (++calls === 1) return redirect;
+    assert.equal(options.headers.Authorization, undefined);
+    return readyZip();
+  });
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+  assert.equal(calls, 2);
+  for (const location of ["https://example.invalid/file", "https://user@release-assets.githubusercontent.com/file",
+    "http://release-assets.githubusercontent.com/file", "https://release-assets.githubusercontent.com.invalid/file"]) {
+    let count = 0;
+    const denied = await call(() => {
+      count++;
+      return new Response(null, { status: 302, headers: { Location: location } });
+    });
+    assert.equal(denied.status, 502);
+    assert.equal(count, 1);
+  }
+  assert.equal((await call(() => redirect)).status, 502);
+});
+
+test("returns safe statuses for missing assets, GitHub outages and upstream rate limits", async () => {
+  for (const [status, expected, headers] of [[404, 404], [410, 404], [500, 502], [403, 502], [429, 503],
+    [403, 503, { "X-RateLimit-Remaining": "0" }]]) {
+    const response = await call(() => new Response("upstream data", { status, headers }));
+    assert.equal(response.status, expected);
+    assert.doesNotMatch(await response.text(), /upstream data|test-only token/);
+    if (expected === 503) assert.ok(response.headers.has("Retry-After"));
+  }
+});
+
+test("rejects incorrect declared length, compression, and non-binary content", async () => {
+  for (const headers of [{ "Content-Length": "3" }, { "Content-Length": "67108865" },
+    { "Content-Encoding": "gzip" }, { "Content-Type": "text/html" }]) {
+    assert.equal((await call(() => readyZip(bytes, headers))).status, 502);
+  }
+});
+
+test("fails truncated, oversized and interrupted bodies even with no upstream Content-Length", async () => {
+  for (const body of [bytes.slice(0, 3), new Uint8Array([1, 2, 3, 4, 5]),
+    new ReadableStream({ start(controller) { controller.error(new Error("Upstream disconnected")); } })]) {
+    const result = await call(() => readyZip(body));
+    assert.equal(result.status, 200);
+    await assert.rejects(result.arrayBuffer());
+  }
+});
+
+test("enforces the same deadline before headers and during a stalled body", async () => {
+  const slow = (_, { signal }) => new Promise((resolve, reject) =>
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  assert.equal((await call(slow, {}, zipUrl, 10)).status, 504);
+  const stalled = await call(() => readyZip(new ReadableStream({})), {}, zipUrl, 10);
+  await assert.rejects(stalled.arrayBuffer(), /deadline/);
+});
+
+test("aborting the client request or cancelling the streamed response releases the upstream", async () => {
+  for (const cancelRequest of [true, false]) {
+    const source = new AbortController();
+    let upstreamSignal;
+    let cancelled = false;
+    const response = await call((_, options) => {
+      upstreamSignal = options.signal;
+      return readyZip(new ReadableStream({ cancel() { cancelled = true; } }));
+    }, { signal: source.signal });
+    if (cancelRequest) {
+      source.abort();
+      await assert.rejects(response.arrayBuffer());
+    } else {
+      await response.body.cancel();
+    }
+    assert.equal(upstreamSignal.aborted, true);
+    assert.equal(cancelled, true);
+  }
+});
+
+test("bounds open downloads in one isolate without adding upstream traffic", async () => {
+  const active = [];
+  for (let i = 0; i < 4; i++) {
+    active.push(await call(() => readyZip(new ReadableStream({}))));
+  }
+  assert.equal((await call(noFetch)).status, 429);
+  await Promise.all(active.map(response => response.body.cancel()));
+  assert.equal((await (await call(() => readyZip())).arrayBuffer()).byteLength, 4);
+});

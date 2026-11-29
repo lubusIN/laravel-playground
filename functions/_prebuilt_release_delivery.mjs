@@ -1,0 +1,197 @@
+import {
+  RELEASE_PATH, RELEASE_KEY, readReleaseRegistry, readBoundedJson, matchesAsset, releaseAssetPath, releaseBrowserUrl,
+} from "./_prebuilt_releases.mjs";
+
+const MAX_BODY_TIME_MS = 60_000;
+const MAX_ACTIVE_DOWNLOADS = 4;
+let activeDownloads = 0;
+const headers = {
+  "Cache-Control": "no-store, no-transform",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Content-Security-Policy": "sandbox; default-src 'none'",
+  "X-Content-Type-Options": "nosniff",
+};
+const zipHeaders = {
+  ...headers, "Content-Type": "application/zip", "Content-Disposition": 'attachment; filename="workspace.zip"',
+  "Accept-Ranges": "none",
+};
+
+class DeliveryError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function discard(response) {
+  void response.body?.cancel().catch(() => {});
+}
+
+function checkedStatus(response) {
+  if (response.status === 404 || response.status === 410) {
+    throw new DeliveryError(404, "Release asset is unavailable.");
+  }
+  if (response.status === 429 || (response.status === 403 &&
+      (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
+    throw new DeliveryError(503, "Release provider rate limited the request.");
+  }
+  if (response.status !== 200) throw new DeliveryError(502, "Release provider did not return the expected asset.");
+}
+
+function assetRedirect(response) {
+  const location = response.headers.get("Location") ?? "";
+  discard(response);
+  if (!location || location.length > 8192) throw new DeliveryError(502, "Unexpected release asset redirect.");
+  const target = new URL(location);
+  if (target.origin !== "https://release-assets.githubusercontent.com" || target.username || target.password || target.hash) {
+    throw new DeliveryError(502, "Unexpected release asset redirect.");
+  }
+  return target;
+}
+
+async function getUpstream(release, token, signal, fetcher) {
+  const options = { method: "GET", redirect: "manual", cache: "no-store", signal };
+  const publicHeaders = { Accept: "application/octet-stream", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
+  const api = new URL(releaseAssetPath(release), "https://api.github.com");
+  let response = await fetcher(api, { ...options, headers: {
+    ...publicHeaders, "X-GitHub-Api-Version": "2022-11-28",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  } });
+  const type = response.headers.get("Content-Type") ?? "";
+  if (response.status === 200 && /(?:application\/json|\+json)(?:;|$)/i.test(type)) {
+    // Anonymous GitHub calls may return asset metadata instead of binary content.
+    if (!matchesAsset(await readBoundedJson(response, 16_384), release)) {
+      throw new DeliveryError(502, "Release provider metadata differs from the approved asset.");
+    }
+    response = await fetcher(releaseBrowserUrl(release), { ...options, headers: publicHeaders });
+  }
+  if ([301, 302, 303, 307, 308].includes(response.status)) {
+    response = await fetcher(assetRedirect(response), { ...options, headers: publicHeaders });
+  }
+  try {
+    checkedStatus(response);
+    const length = response.headers.get("Content-Length");
+    const contentType = (response.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+    const encoding = response.headers.get("Content-Encoding");
+    if (!response.body || !["application/zip", "application/octet-stream", "application/x-zip-compressed"].includes(contentType) ||
+        (encoding && encoding.toLowerCase() !== "identity") ||
+        (length !== null && (!/^[0-9]+$/.test(length) || Number(length) !== release.archive.bytes))) {
+      throw new DeliveryError(502, "Release provider returned an unexpected length or content type.");
+    }
+    return response;
+  } catch (error) {
+    discard(response);
+    throw error;
+  }
+}
+
+async function download(request, release, token, fetcher, deadline) {
+  if (activeDownloads >= MAX_ACTIVE_DOWNLOADS) throw new DeliveryError(429, "Release download capacity reached.");
+  activeDownloads++;
+  const abort = new AbortController();
+  const onDisconnect = () => abort.abort(request.signal.reason);
+  request.signal.addEventListener("abort", onDisconnect, { once: true });
+  if (request.signal.aborted) onDisconnect();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    abort.abort(new Error("Release download deadline exceeded."));
+  }, deadline);
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    activeDownloads--;
+    clearTimeout(timer);
+    request.signal.removeEventListener("abort", onDisconnect);
+  };
+  try {
+    const response = await getUpstream(release, token, abort.signal, fetcher);
+    abort.signal.throwIfAborted();
+    const reader = response.body.getReader();
+    let bytes = 0;
+    const body = new ReadableStream({
+      start(controller) {
+        abort.signal.addEventListener("abort", () => {
+          controller.error(abort.signal.reason);
+          void reader.cancel(abort.signal.reason).catch(() => {});
+          finish();
+        }, { once: true });
+      },
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (abort.signal.aborted) return;
+          if (done) {
+            if (bytes !== release.archive.bytes) throw new Error("Release asset ended before its approved length.");
+            finish();
+            controller.close();
+            return;
+          }
+          bytes += value.byteLength;
+          if (bytes > release.archive.bytes) throw new Error("Release asset exceeded its approved length.");
+          controller.enqueue(value);
+        } catch (error) {
+          if (!abort.signal.aborted) abort.abort(error);
+        }
+      },
+      cancel(reason) {
+        finish();
+        abort.abort(reason);
+      },
+    });
+    return new Response(body, { headers: { ...zipHeaders, "X-Workspace-Bytes": String(release.archive.bytes) } });
+  } catch (error) {
+    finish();
+    abort.abort();
+    if (timedOut) throw new DeliveryError(504, "Release download deadline exceeded.");
+    throw error;
+  }
+}
+
+export async function handleReleaseRequest({ request, env }, fetcher = fetch, deadline = MAX_BODY_TIME_MS) {
+  const respond = (status, body, extra) => new Response(request.method === "HEAD" ? null : body, {
+    status, headers: { ...headers, ...extra },
+  });
+  try {
+    const url = new URL(request.url);
+    if (url.search) return respond(400, "Unexpected release request parameters.");
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return respond(405, "Method not allowed.", { Allow: "GET, HEAD" });
+    }
+    if (request.headers.has("Transfer-Encoding") || Number(request.headers.get("Content-Length")) !== 0) {
+      return respond(413, "Release requests do not accept a body.");
+    }
+    if (request.headers.has("Range")) return respond(416, "Partial release downloads are unavailable.");
+    const source = request.headers.get("Sec-Fetch-Site");
+    const origin = request.headers.get("Origin");
+    if ((source && source !== "same-origin" && source !== "none") || (origin && origin !== url.origin)) {
+      return respond(403, "Cross-origin release access is unavailable.");
+    }
+    if (!env?.PLAYGROUND_PREBUILT_RELEASES) return respond(404, "Release delivery is disabled.");
+    let registry;
+    try {
+      registry = readReleaseRegistry(env.PLAYGROUND_PREBUILT_RELEASES);
+    } catch {
+      return respond(503, "Approved release configuration is unavailable.");
+    }
+    const json = value => respond(200, JSON.stringify(value), { "Content-Type": "application/json; charset=utf-8" });
+    if (url.pathname === RELEASE_PATH || url.pathname === RELEASE_PATH + "/") {
+      return json({ version: 1, active: registry.active, previous: registry.previous,
+        releases: [...registry.releases.values()].map(({ key, releaseRepository, releaseId, assetId }) =>
+          ({ key, releaseRepository, releaseId, assetId })) });
+    }
+    const [key, filename, ...rest] = url.pathname.slice(RELEASE_PATH.length + 1).split("/");
+    const entry = url.pathname.startsWith(RELEASE_PATH + "/") && RELEASE_KEY.test(key) && registry.releases.get(key);
+    if (!entry || rest.length || !["workspace.json", "workspace.zip"].includes(filename)) {
+      return respond(404, "Release bundle is not approved.");
+    }
+    if (filename === "workspace.json") return json({ ...entry, archive: { ...entry.archive, url: "./workspace.zip" } });
+    if (request.method === "HEAD") return respond(200, null, { ...zipHeaders, "X-Workspace-Bytes": String(entry.archive.bytes) });
+    return await download(request, entry, env.PLAYGROUND_RELEASE_READ_TOKEN, fetcher, deadline);
+  } catch (error) {
+    const status = error instanceof DeliveryError ? error.status : 502;
+    return respond(status, error instanceof DeliveryError ? error.message : "Release asset could not be delivered.",
+      status === 503 || status === 429 ? { "Retry-After": "60" } : undefined);
+  }
+}

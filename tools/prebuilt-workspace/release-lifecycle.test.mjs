@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { applyRetention, deploymentReferences, planRetention, publishBundle, verifyReleaseDelivery } from "./release-lifecycle.mjs";
+
+const repository = "sample/playground";
+const commit = "a".repeat(40);
+const playgroundCommit = "b".repeat(40);
+const key = run => `playground-${commit}-${run}`;
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const bundle = Buffer.from([80, 75, 3, 4]);
+const manifest = { version: 1, repository: "sample/app", commit, php: "8.4", extensions: ["intl"],
+  prepared: { database: true, frontend: true }, archive: { bytes: bundle.length, sha256: digest(bundle) } };
+
+function githubRelease(id, bytes = 47_579_178) {
+  const source = { ...manifest, archive: { ...manifest.archive, bytes } };
+  return {
+    id, tag_name: key(id), author: { login: "github-actions[bot]" }, draft: false, prerelease: true, immutable: true,
+    published_at: new Date(Date.UTC(2026, 10, id)).toISOString(),
+    body: "Playground managed workspace release v1\n" + JSON.stringify({ ...source, preparationRun: String(id), playgroundCommit }),
+    assets: [{ id: id * 10, name: "workspace.zip", state: "uploaded", size: bytes, digest: `sha256:${source.archive.sha256}` },
+      { id: id * 10 + 1, name: "workspace.json", state: "uploaded", size: 1400, digest: `sha256:${"c".repeat(64)}` }],
+  };
+}
+const ref = id => ({ key: key(id), releaseRepository: repository, releaseId: id, assetId: id * 10 });
+const deployment = (active, previous, supported = [], origin = "https://playground.example") =>
+  deploymentReferences(origin, {
+    version: 1, active: key(active), previous: key(previous), releases: [active, previous, ...supported].map(ref),
+  });
+const options = {repository, target: key(10), protectedKeys: [key(3)]};
+const releases = Array.from({ length: 10 }, (_, i) => githubRelease(i + 1));
+const unrelated = [
+  { ...githubRelease(11), id: 41, prerelease: false },
+  { ...githubRelease(12), id: 42, body: "Ordinary application release" },
+  { ...githubRelease(13), id: 43, author: { login: "a-maintainer" } },
+  { ...githubRelease(14), id: 44, draft: true },
+  { ...githubRelease(15), id: 45, immutable: false },
+];
+const deployments = [deployment(10, 9, [4]), deployment(7, 6, [], "https://other.example")];
+
+test("dry-run keeps active, rollback, version-specific and unmanaged releases and estimates reclamation", () => {
+  const plan = planRetention([...releases, ...unrelated], deployments, options);
+  assert.equal(plan.retain, 3);
+  assert.deepEqual(plan.active.sort(), [key(10), key(7)].sort());
+  assert.deepEqual(plan.protected.sort(), [3, 4, 6, 7, 9, 10].map(key).sort());
+  assert.deepEqual(plan.managed.map(item => item.id), [10,9,8,7,6,5,4,3,2,1]);
+  assert.deepEqual(plan.eligible.map(item => item.id), [5,2,1]);
+  assert.equal(plan.reclaimBytes, 142_741_734);
+  const reduced = planRetention(releases, deployments, { ...options, retain: 1 });
+  assert.deepEqual(reduced.eligible.map(item => item.id), [8, 5, 2, 1]);
+  assert.deepEqual(planRetention(releases, deployments, { ...options, retain: 0 }).eligible, []);
+  console.log(JSON.stringify({ dryRun: { active: [10, 7], protected: [10, 9, 7, 6, 4, 3],
+    eligible: [5, 2, 1], reclaimedBytes: plan.reclaimBytes, unmanagedIgnored: unrelated.length } }));
+});
+
+test("blocks deletion when a deployment is unreachable, activation fails, or asset identities disagree", () => {
+  for (const plan of [
+    planRetention(releases, deployments, { ...options, referencesComplete: false }),
+    planRetention(releases, deployments, { ...options, target: key(8) }),
+    planRetention(releases, deployments, { ...options, target: key(11) }),
+    planRetention(releases, [{ ...deployments[0], previous: null }], options),
+    planRetention(releases, [{ ...deployments[0], releases: deployments[0].releases.map(item => ({ ...item, assetId: 1 })) }], options),
+  ]) {
+    assert.ok(plan.skipped);
+    assert.deepEqual(plan.eligible, []);
+  }
+  assert.throws(() => deploymentReferences("https://example.test", { ...deployments[0], active: key(55), version: 1 }), /Invalid/);
+});
+
+test("cleanup does not start without a current plan and succeeds only after delivery verification", async () => {
+  const plan = planRetention(releases, deployments, options);
+  const changes = [];
+  const remove = id => changes.push(id);
+  await assert.rejects(applyRetention(plan, "wrong", assert.fail, assert.fail, remove), /approve/);
+  await assert.rejects(applyRetention(plan, plan.id, () => { throw new Error("Delivery failed"); }, assert.fail, remove), /Delivery failed/);
+  assert.deepEqual(changes, []);
+  await applyRetention(plan, plan.id, () => changes.push("verified"), () => plan, remove);
+  assert.deepEqual(changes, ["verified", 5, 2, 1]);
+});
+
+test("cleanup stops on reference changes and interrupted deletion can be rerun with a fresh plan", async () => {
+  let available = releases.slice();
+  const calc = () => planRetention(available, deployments, options);
+  const startingPlan = calc();
+  const wrongReferences = planRetention(available, [deployment(10, 9, [4, 5]), deployments[1]], options);
+  await assert.rejects(applyRetention(startingPlan, startingPlan.id, () => {}, () => wrongReferences, assert.fail), /protection changed/);
+  const deleted = [];
+  const remove = id => {
+    deleted.push(id);
+    available = available.filter(item => item.id !== id);
+  };
+  await assert.rejects(applyRetention(startingPlan, startingPlan.id, () => {}, calc, id => {
+    if (deleted.length) throw new Error("Interrupted cleanup");
+    remove(id);
+  }), /Interrupted/);
+  assert.deepEqual(deleted, [5]);
+  const retry = calc();
+  await applyRetention(retry, retry.id, () => {}, calc, remove);
+  assert.deepEqual(deleted, [5, 2, 1]);
+  assert.ok(available.some(item => item.id === 4));
+});
+
+test("delivery preflight checks descriptor identity and consumes a matching full ZIP before cleanup", async () => {
+  const plan = planRetention(releases.map(item => githubRelease(item.id, bundle.length)), deployments, options);
+  const describe = overrides => Response.json({ ...manifest, releaseRepository: repository, releaseId: 10, assetId: 100, ...overrides });
+  let count = 0;
+  await verifyReleaseDelivery(plan, url => {
+    count++;
+    return url.endsWith(".json") ? describe() : new Response(bundle);
+  });
+  assert.equal(count, 2);
+  await assert.rejects(verifyReleaseDelivery(plan, () => describe({ assetId: 555 })), /differs/);
+  await assert.rejects(verifyReleaseDelivery(plan, url =>
+    url.endsWith(".json") ? describe() : new Response("1234")), /integrity/);
+});
+
+async function publicationFixture() {
+  const directory = await mkdtemp(join(tmpdir(), "lp-release-test-"));
+  const metadata = JSON.stringify(manifest);
+  await writeFile(join(directory, "workspace.json"), metadata);
+  await writeFile(join(directory, "workspace.zip"), bundle);
+  return { artifact: { directory, runId: "10", expectedSha: digest(bundle), approvedSha: digest(bundle) }, metadata };
+}
+
+function fakeGitHub(metadata, failure) {
+  const operations = [];
+  const assets = [];
+  const run = {
+    id: 10, path: ".github/workflows/prebuilt-workspace.yml", conclusion: "success", event: "workflow_dispatch",
+    head_branch: "main", head_repository: { full_name: repository }, head_sha: playgroundCommit,
+  };
+  return { operations, github: (path, options = {}) => {
+    if (path === "/immutable-releases") return { enabled: failure !== "mutable" };
+    if (path === "") return { default_branch: "main" };
+    if (path === "/actions/runs/10") return { ...run, conclusion: failure === "generation" ? "failure" : "success" };
+    if (path.startsWith("/releases?")) return failure === "existing" ? [{ id: 10, tag_name: key(10), draft: true }] : [];
+    if (path.startsWith("/git/ref/tags/")) return null;
+    operations.push([path, options.method]);
+    if (path === "/releases") {
+      assert.equal(options.body.draft, true);
+      assert.equal(options.body.prerelease, true);
+      assert.equal(options.body.make_latest, "false");
+      assert.equal(options.body.target_commitish, playgroundCommit);
+      return { id: 10, draft: true, tag_name: key(10) };
+    }
+    if (path.includes("/assets?")) {
+      if (failure === "upload") throw new Error("Failed upload");
+      const name = path.split("name=").at(-1);
+      const value = name === "workspace.zip" ? bundle : metadata;
+      const asset = { id: 100 + assets.length, state: "uploaded", name, size: value.length, digest: `sha256:${digest(value)}` };
+      assets.push(asset);
+      return asset;
+    }
+    assert.equal(options.method, "PATCH");
+    return { ...githubRelease(10, bundle.length), assets };
+  }};
+}
+
+test("publication requires approval, a successful source build, and an unused immutable release identity", async () => {
+  const { artifact, metadata } = await publicationFixture();
+  for (const failure of ["mutable", "generation", "existing"]) {
+    const { github, operations } = fakeGitHub(metadata, failure);
+    await assert.rejects(publishBundle(github, repository, artifact, true));
+    assert.deepEqual(operations, []);
+  }
+  const { github, operations } = fakeGitHub(metadata);
+  await assert.rejects(publishBundle(github, repository, artifact, false), /requires approval/);
+  await assert.rejects(publishBundle(github, repository, { ...artifact, approvedSha: "a".repeat(64) }, true), /requires approval/);
+  assert.deepEqual(operations, []);
+  const published = await publishBundle(github, repository, artifact, true);
+  assert.equal(published.releaseRepository, repository);
+  assert.equal(published.assetId, 100);
+  assert.deepEqual(operations.map(item => item[1]), ["POST", "POST", "POST", "PATCH"]);
+});
+
+test("failed publishing leaves the draft for review, with no activation or deletion", async () => {
+  const { artifact, metadata } = await publicationFixture();
+  const { github, operations } = fakeGitHub(metadata, "upload");
+  await assert.rejects(publishBundle(github, repository, artifact, true), /Failed upload/);
+  assert.deepEqual(operations.map(item => item[1]), ["POST", "POST"]);
+});

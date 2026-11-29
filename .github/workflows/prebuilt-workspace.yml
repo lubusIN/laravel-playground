@@ -1,0 +1,73 @@
+name: Prepare Playground workspace
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipe:
+        description: Reviewed application recipe
+        type: choice
+        options: [gymie]
+        default: gymie
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Prepare workspace in a clean Linux container
+        env:
+          RECIPE: ${{ inputs.recipe }}
+        run: |
+          mkdir "$RUNNER_TEMP/prebuilt"
+          docker build --tag playground-bundle:ci tools/prebuilt-workspace
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/tools/prebuilt-workspace,dst=/tools,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/prebuilt,dst=/output" \
+            playground-bundle:ci bash /tools/build-linux.sh "$RECIPE" /output
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.21.1'
+
+      - name: Verify Gymie in the production-shaped Playground build
+        if: inputs.recipe == 'gymie'
+        env:
+          VITE_PLAYGROUND_MODE: dedicated
+          VITE_PLAYGROUND_REPOSITORY: lubusIN/gymie
+          VITE_PLAYGROUND_REF: 41901d0aa47dc9fb66558a131e612ff86b0ce177
+          VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW: 'true'
+          VITE_PLAYGROUND_PREBUILT_ACTIVATION: 'true'
+          VITE_PLAYGROUND_NETWORK_MODE: restricted
+          VITE_PLAYGROUND_NETWORK_APPROVED: 'true'
+          VITE_PLAYGROUND_NETWORK_ALLOWED_ORIGINS: https://ui-avatars.com,https://fonts.bunny.net
+          PLAYGROUND_ORIGIN: http://127.0.0.1:43980
+        run: |
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm -C apps/playground exec playwright install --with-deps chromium
+          corepack pnpm -C apps/playground exec vite build --outDir "$RUNNER_TEMP/playground-dist"
+          corepack pnpm -C apps/playground exec vite preview \
+            --host 127.0.0.1 --port 43979 --strictPort --outDir "$RUNNER_TEMP/playground-dist" &
+          server=$!
+          node tools/prebuilt-workspace/local-release-preview.mjs http://127.0.0.1:43979 43980 "$RUNNER_TEMP/prebuilt" &
+          bridge=$!
+          trap 'kill "$server" "$bridge" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused \
+            "$PLAYGROUND_ORIGIN/__prebuilt_release__" > /dev/null
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 \
+            "$PLAYGROUND_ORIGIN/" > /dev/null
+          node tools/prebuilt-workspace/verify.mjs --launcher
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: workspace-${{ inputs.recipe }}
+          path: ${{ runner.temp }}/prebuilt/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
