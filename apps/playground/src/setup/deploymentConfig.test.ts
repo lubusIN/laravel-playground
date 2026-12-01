@@ -84,6 +84,45 @@ describe("Dedicated Playground Deployment Configuration & Enforcement", () => {
       }
     });
 
+    it("supports opt-in VITE_PLAYGROUND_RELEASE_TRACKING=latest while keeping pinned default", () => {
+      const commitSha = "a".repeat(40);
+      const pinned = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_REF: commitSha,
+        VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN: "https://gymie-playground.lubus.in",
+      });
+      expect(pinned.valid).toBe(true);
+      expect(pinned.config.releaseTracking).toBeUndefined();
+
+      const latest = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_RELEASE_TRACKING: "latest",
+        VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN: "https://gymie-playground.lubus.in",
+      });
+      expect(latest.valid).toBe(true);
+      expect(latest.config.releaseTracking).toBe("latest");
+      expect(matchesTrustedPreviewRevision(latest.config, {
+        owner: "lubusIN", repo: "gymie", commitSha, verifiedReleaseKey: `playground-${commitSha}-12`,
+      })).toBe(true);
+      expect(matchesTrustedPreviewRevision(latest.config, { owner: "lubusIN", repo: "gymie", commitSha })).toBe(false);
+      expect(matchesTrustedPreviewRevision(latest.config, {
+        owner: "lubusIN", repo: "gymie", commitSha, verifiedReleaseKey: `playground-${"f".repeat(40)}-12`,
+      })).toBe(false);
+      expect(matchesTrustedPreviewRevision(latest.config, { owner: "lubusIN", repo: "gymie", commitSha: "main" })).toBe(false);
+      expect(matchesTrustedPreviewRevision(latest.config, {
+        owner: "other", repo: "gymie", commitSha, verifiedReleaseKey: `playground-${commitSha}-12`,
+      })).toBe(false);
+
+      const invalid = validateDeploymentConfig({
+        VITE_PLAYGROUND_MODE: "dedicated",
+        VITE_PLAYGROUND_REPOSITORY: "lubusIN/gymie",
+        VITE_PLAYGROUND_RELEASE_TRACKING: "rolling",
+      });
+      expect(invalid.valid).toBe(false);
+    });
+
     it("rejects invalid VITE_PLAYGROUND_MODE values", () => {
       const res = validateDeploymentConfig({ VITE_PLAYGROUND_MODE: "custom" });
       expect(res.valid).toBe(false);

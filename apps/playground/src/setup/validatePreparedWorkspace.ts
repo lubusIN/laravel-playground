@@ -41,7 +41,7 @@ export async function activatePreparedWorkspace(
     const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(65_000)]);
     const candidate = await fetchActivePreparedRelease(revision, origin, downloadSignal);
     if (!candidate) return null;
-    const { release, url } = candidate;
+    const { release, url, key } = candidate;
     onDownload(0, release.archive.bytes);
     const zip = await downloadPreparedWorkspace(release, url, downloadSignal, bytes => onDownload(bytes, release.archive.bytes));
     signal.throwIfAborted();
@@ -60,7 +60,7 @@ export async function activatePreparedWorkspace(
     const record: ProjectRecord = {
       id, snapshotName, name: config.name || release.repository, projectType: "github", createdAt: now, lastOpenedAt: now,
       environment: { phpVersion: release.php, laravelVersion: framework + ".x", database: "sqlite" },
-      gitHubRepo: { owner, repo, commitSha: release.commit, ref: release.commit, targetPath: previewPath },
+      gitHubRepo: { owner, repo, commitSha: release.commit, ref: release.commit, targetPath: previewPath, verifiedReleaseKey: key },
     };
     await api.commitPreparedWorkspace(context, { id: crypto.randomUUID(), kind: "add", record, active: true });
     return { record, context, config };

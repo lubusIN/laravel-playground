@@ -1,11 +1,20 @@
 import {
-  RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME, isRepository, matchManagedRelease,
+  DEFAULT_TOOLING_REPOSITORY, RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME,
+  isRepository, isTrustedRunProvenance, matchManagedRelease,
   readReleaseRegistry, readBoundedJson, matchesAsset, releaseAssetPath, releaseBrowserUrl,
 } from "./_prebuilt_releases.mjs";
 
 const MAX_BODY_TIME_MS = 60_000;
 const MAX_ACTIVE_DOWNLOADS = 4;
+const DISCOVERY_CACHE_TTL_MS = 60_000;
 let activeDownloads = 0;
+const discoveryCache = new Map();
+const discoveryInFlight = new Map();
+
+export function resetDiscoveryCache() {
+  discoveryCache.clear();
+  discoveryInFlight.clear();
+}
 const headers = {
   "Cache-Control": "no-store, no-transform",
   "Cross-Origin-Resource-Policy": "same-origin",
@@ -151,14 +160,17 @@ async function download(request, release, token, fetcher, deadline) {
 }
 
 async function resolveApprovedTarget(env, requestUrl) {
-  if (env?.PLAYGROUND_PREBUILT_AUTO_DISCOVER === "true" &&
-      isRepository(env.PLAYGROUND_PREBUILT_REPOSITORY) &&
-      typeof env.PLAYGROUND_PREBUILT_REF === "string" &&
-      SOURCE_SHA.test(env.PLAYGROUND_PREBUILT_REF.toLowerCase())) {
-    return {
-      repository: env.PLAYGROUND_PREBUILT_REPOSITORY,
-      commit: env.PLAYGROUND_PREBUILT_REF.toLowerCase(),
-    };
+  const envTooling = isRepository(env?.PLAYGROUND_TOOLING_REPOSITORY)
+    ? env.PLAYGROUND_TOOLING_REPOSITORY : DEFAULT_TOOLING_REPOSITORY;
+  if (env?.PLAYGROUND_PREBUILT_AUTO_DISCOVER === "true" && isRepository(env.PLAYGROUND_PREBUILT_REPOSITORY)) {
+    const tracking = String(env.PLAYGROUND_RELEASE_TRACKING || "").toLowerCase() === "latest" ? "latest" : "pinned";
+    const ref = typeof env.PLAYGROUND_PREBUILT_REF === "string" ? env.PLAYGROUND_PREBUILT_REF.toLowerCase() : "";
+    if (tracking === "latest") {
+      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: null, tracking, toolingRepository: envTooling };
+    }
+    if (SOURCE_SHA.test(ref)) {
+      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: ref, tracking, toolingRepository: envTooling };
+    }
   }
   if (env?.ASSETS && typeof env.ASSETS.fetch === "function") {
     try {
@@ -167,8 +179,15 @@ async function resolveApprovedTarget(env, requestUrl) {
       const meta = await readBoundedJson(res, 16_384);
       const repo = meta?.repository?.fullName;
       const ref = typeof meta?.ref === "string" ? meta.ref.toLowerCase() : "";
-      if (meta?.mode === "dedicated" && meta?.prebuiltActivation === true && isRepository(repo) && SOURCE_SHA.test(ref)) {
-        return { repository: repo, commit: ref };
+      const tracking = meta?.releaseTracking === "latest" ? "latest" : "pinned";
+      const toolingRepository = isRepository(meta?.toolingRepository) ? meta.toolingRepository : envTooling;
+      if (meta?.mode === "dedicated" && meta?.prebuiltActivation === true && isRepository(repo)) {
+        if (tracking === "latest") {
+          return { repository: repo, commit: null, tracking, toolingRepository };
+        }
+        if (SOURCE_SHA.test(ref)) {
+          return { repository: repo, commit: ref, tracking, toolingRepository };
+        }
       }
     } catch {
       return null;
@@ -177,9 +196,8 @@ async function resolveApprovedTarget(env, requestUrl) {
   return null;
 }
 
-async function discoverReleaseRegistry(target, token, fetcher) {
-  const endpoint = new URL(`/repos/${target.repository}/releases?per_page=30`, "https://api.github.com");
-  const response = await fetcher(endpoint, {
+async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
+  const response = await fetcher(new URL(path, "https://api.github.com"), {
     method: "GET",
     redirect: "error",
     cache: "no-store",
@@ -191,25 +209,48 @@ async function discoverReleaseRegistry(target, token, fetcher) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
-  if (response.status === 404) {
-    return { active: null, previous: null, releases: new Map() };
-  }
+  if (response.status === 404) return null;
   if (response.status === 429 || (response.status === 403 &&
       (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
     throw new DeliveryError(503, "Release provider rate limited the request.");
   }
   if (!response.ok) throw new DeliveryError(502, "Release discovery failed.");
-  const items = await readBoundedJson(response, 524_288);
+  return readBoundedJson(response, maxBytes);
+}
+
+async function fetchDiscoveredRegistry(target, token, fetcher) {
+  const items = await fetchGitHubApiJson(`/repos/${target.repository}/releases?per_page=30`, token, fetcher, 524_288);
+  if (items === null) {
+    return { active: null, previous: null, releases: new Map() };
+  }
   if (!Array.isArray(items)) throw new DeliveryError(502, "Invalid release discovery payload.");
   const matched = items
     .map(matchManagedRelease)
     .filter(item => item &&
       item.source.repository.toLowerCase() === target.repository.toLowerCase() &&
-      item.source.commit === target.commit)
+      (target.tracking === "latest" || item.source.commit === target.commit))
     .sort((a, b) => Date.parse(b.published) - Date.parse(a.published) || b.id - a.id);
   const releases = new Map();
+  let repoMeta;
   for (const item of matched) {
     if (releases.has(item.key)) continue;
+    if (target.tracking === "latest") {
+      if (repoMeta === undefined) {
+        repoMeta = await fetchGitHubApiJson(`/repos/${target.repository}`, token, fetcher, 65_536);
+      }
+      const run = repoMeta
+        ? await fetchGitHubApiJson(`/repos/${target.repository}/actions/runs/${item.preparationRun}`, token, fetcher, 131_072)
+        : null;
+      if (!isTrustedRunProvenance(repoMeta, run, {
+        repository: target.repository,
+        commit: item.source.commit,
+        preparationRun: item.preparationRun,
+        playgroundCommit: item.playgroundCommit,
+        toolingRepository: target.toolingRepository,
+      })) {
+        continue;
+      }
+    }
     releases.set(item.key, {
       ...item.source,
       key: item.key,
@@ -219,9 +260,38 @@ async function discoverReleaseRegistry(target, token, fetcher) {
       tag: item.key,
       filename: ZIP_ASSET_NAME,
     });
+    if (target.tracking === "latest" && releases.size >= 2) break;
   }
   const keys = [...releases.keys()];
   return { active: keys[0] ?? null, previous: keys[1] ?? null, releases };
+}
+
+async function discoverReleaseRegistry(target, token, fetcher) {
+  const cacheKey = `${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
+  const cached = discoveryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.registry;
+  }
+  let pending = discoveryInFlight.get(cacheKey);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const registry = await fetchDiscoveredRegistry(target, token, fetcher);
+        discoveryCache.set(cacheKey, { registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+        return registry;
+      } catch (error) {
+        if (error instanceof DeliveryError && error.status === 503 && cached?.registry) {
+          discoveryCache.set(cacheKey, { registry: cached.registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
+          return cached.registry;
+        }
+        throw error;
+      } finally {
+        discoveryInFlight.delete(cacheKey);
+      }
+    })();
+    discoveryInFlight.set(cacheKey, pending);
+  }
+  return pending;
 }
 
 export async function handleReleaseRequest({ request, env }, fetcher = fetch, deadline = MAX_BODY_TIME_MS) {

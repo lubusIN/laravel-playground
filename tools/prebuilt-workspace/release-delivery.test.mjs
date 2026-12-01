@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { handleReleaseRequest } from "../../functions/_prebuilt_release_delivery.mjs";
+import { handleReleaseRequest, resetDiscoveryCache } from "../../functions/_prebuilt_release_delivery.mjs";
 import { RELEASE_PATH, releaseAssetPath, releaseBrowserUrl } from "../../functions/_prebuilt_releases.mjs";
 
 const bytes = new Uint8Array([80, 75, 3, 4]);
@@ -252,4 +252,90 @@ test("discovers approved immutable releases from __playground_deployment.json wh
     env: { ASSETS: { fetch: async () => Response.json({ ...deploymentMeta, prebuiltActivation: false }) } },
   }, noFetch);
   assert.equal(disabledRes.status, 404);
+});
+
+test("supports releaseTracking=latest with workflow provenance verification and discovery caching", async () => {
+  resetDiscoveryCache();
+  const commitB = "b".repeat(40);
+  const commitUntrusted = "e".repeat(40);
+  const toolingCommit = "c".repeat(40);
+  const deploymentMeta = {
+    mode: "dedicated",
+    repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+    ref: null,
+    releaseTracking: "latest",
+    prebuiltActivation: true,
+    toolingRepository: "lubusIN/laravel-playground",
+  };
+  const ghRelease = (runId, targetCommit) => ({
+    id: runId, tag_name: `playground-${targetCommit}-${runId}`, author: { login: "github-actions[bot]" },
+    draft: false, prerelease: true, immutable: true,
+    published_at: new Date(Date.UTC(2026, 10, runId)).toISOString(),
+    body: "Playground managed workspace release v1\n" + JSON.stringify({
+      version: 1, repository: "sample/app", commit: targetCommit, php: "8.4", extensions: ["intl", "pdo_sqlite"],
+      prepared: { database: true, frontend: true }, archive: { bytes: bytes.length, sha256 },
+      preparationRun: String(runId), playgroundCommit: toolingCommit,
+    }),
+    assets: [
+      { id: runId * 10, name: "workspace.zip", state: "uploaded", size: bytes.length, digest: `sha256:${sha256}` },
+      { id: runId * 10 + 1, name: "workspace.json", state: "uploaded", size: 512, digest: `sha256:${"d".repeat(64)}` },
+    ],
+  });
+  const ghRun = (runId, headSha, workflowPath) => ({
+    id: runId,
+    event: "workflow_dispatch",
+    head_branch: "main",
+    head_sha: headSha,
+    conclusion: "success",
+    repository: { full_name: "sample/app" },
+    head_repository: { full_name: "sample/app" },
+    referenced_workflows: [{ sha: toolingCommit, path: workflowPath }],
+  });
+  let listCalls = 0;
+  const discoveryEnv = { ASSETS: { fetch: async () => Response.json(deploymentMeta) } };
+  const fetcher = url => {
+    const u = String(url);
+    if (u === "https://api.github.com/repos/sample/app/releases?per_page=30") {
+      listCalls++;
+      return Response.json([
+        ghRelease(12, commit),
+        ghRelease(18, commitB),
+        ghRelease(20, commitUntrusted),
+      ]);
+    }
+    if (u === "https://api.github.com/repos/sample/app") {
+      return Response.json({ full_name: "sample/app", default_branch: "main" });
+    }
+    if (u === "https://api.github.com/repos/sample/app/actions/runs/20") {
+      return Response.json(ghRun(20, commitUntrusted, "evil/fork/.github/workflows/playground-prebuilt.yml@" + toolingCommit));
+    }
+    if (u === "https://api.github.com/repos/sample/app/actions/runs/18") {
+      return Response.json(ghRun(18, commitB, "lubusIN/laravel-playground/.github/workflows/playground-prebuilt.yml@" + toolingCommit));
+    }
+    if (u === "https://api.github.com/repos/sample/app/actions/runs/12") {
+      return Response.json(ghRun(12, commit, "lubusIN/laravel-playground/.github/workflows/prebuilt-workspace.yml@" + toolingCommit));
+    }
+    if (u.startsWith("https://api.github.com/repos/sample/app/releases/assets/180")) {
+      return readyZip();
+    }
+    throw new Error(`Unexpected fetch ${u}`);
+  };
+  const invRes = await handleReleaseRequest({ request: new Request(base), env: discoveryEnv }, fetcher);
+  assert.equal(invRes.status, 200);
+  const inv = await invRes.json();
+  assert.equal(inv.active, `playground-${commitB}-18`);
+  assert.equal(inv.previous, `playground-${commit}-12`);
+
+  const descRes = await handleReleaseRequest({
+    request: new Request(`${base}/playground-${commitB}-18/workspace.json`),
+    env: discoveryEnv,
+  }, fetcher);
+  assert.equal(descRes.status, 200);
+  const zipRes = await handleReleaseRequest({
+    request: new Request(`${base}/playground-${commitB}-18/workspace.zip`),
+    env: discoveryEnv,
+  }, fetcher);
+  assert.equal(zipRes.status, 200);
+  assert.deepEqual(new Uint8Array(await zipRes.arrayBuffer()), bytes);
+  assert.equal(listCalls, 1);
 });

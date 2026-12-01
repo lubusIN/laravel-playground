@@ -9,6 +9,7 @@
    - `publish` (`contents: write, actions: read`) verifies the artifact SHA-256 and provenance and publishes the versioned immutable prerelease `playground-<app commit>-<run ID>`.
    - `cleanup` is **opt-in** (`cleanup: true` input or `PLAYGROUND_RELEASE_CLEANUP_ENABLED=true`) and retains the latest 3 releases while protecting active and rollback versions reported by `PLAYGROUND_DEPLOYMENT_ORIGINS`.
 4. On an approved dedicated Cloudflare Pages deployment (`VITE_PLAYGROUND_MODE=dedicated`, `VITE_PLAYGROUND_REPOSITORY`, `VITE_PLAYGROUND_REF=<40-char SHA>`, `VITE_PLAYGROUND_PREBUILT_ACTIVATION=true`, `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN`), `/__prebuilt_release__` automatically discovers the newest valid immutable prerelease for that pinned commit (or uses `PLAYGROUND_PREBUILT_RELEASES` if explicitly set). Saved visitor workspaces always take precedence.
+   - To track the latest valid immutable release automatically without updating `VITE_PLAYGROUND_REF` or redeploying Cloudflare for new application commits, set `VITE_PLAYGROUND_RELEASE_TRACKING=latest` on the dedicated build (the default remains `pinned`). Explicit rollback remains supported via `PLAYGROUND_PREBUILT_RELEASES` or pinning `VITE_PLAYGROUND_REF` in `pinned` mode.
 
 ## Call from an application repository (manual approval workflow)
 

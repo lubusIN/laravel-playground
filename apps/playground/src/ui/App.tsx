@@ -3088,25 +3088,58 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
 
       // 1. Resolve repository and commit BEFORE initializing PHP/Node runtimes
       setGitHubLauncherStepMsg("Resolving repository information...");
+      const trackingLatest = deploymentConfig.mode === "dedicated" && deploymentConfig.releaseTracking === "latest";
       const requestedRevision = { owner: params.owner, repo: params.repo, commitSha: params.ref?.toLowerCase() || "" };
       const tryPrepared = !existingRecords.length && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href));
+      const savedLatestProject = trackingLatest
+        ? existingRecords.find((record) => {
+            if (record.projectType !== "github" || !record.gitHubRepo?.commitSha) return false;
+            const expectedId = generateGitHubProjectId(
+              params.owner,
+              params.repo,
+              record.gitHubRepo.commitSha,
+              record.gitHubRepo.commitSha
+            );
+            return (
+              record.id === expectedId &&
+              record.snapshotName === generateProjectSnapshotName(expectedId) &&
+              matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo)
+            );
+          })
+        : undefined;
+      if (hostedTrust && trackingLatest && !savedLatestProject && !tryPrepared) {
+        throw new Error("Trusted release-tracking mode requires prebuilt activation.");
+      }
       // The supplied full SHA also pins source fallback if GitHub metadata is unavailable.
-      let resolution: GitHubRepoResolution | null = tryPrepared
-        ? { ...requestedRevision, ref: requestedRevision.commitSha, defaultBranch: requestedRevision.commitSha }
-        : null;
+      let resolution: GitHubRepoResolution | null =
+        tryPrepared && /^[a-f0-9]{40}$/i.test(requestedRevision.commitSha)
+          ? { ...requestedRevision, ref: requestedRevision.commitSha, defaultBranch: requestedRevision.commitSha }
+          : savedLatestProject?.gitHubRepo?.commitSha
+          ? {
+              owner: params.owner,
+              repo: params.repo,
+              commitSha: savedLatestProject.gitHubRepo.commitSha,
+              ref: savedLatestProject.gitHubRepo.ref || savedLatestProject.gitHubRepo.commitSha,
+              defaultBranch: savedLatestProject.gitHubRepo.ref || "main",
+            }
+          : null;
       let resolutionError: unknown = null;
-      try {
-        resolution ??= await resolveGitHubRepoAndCommit(
-          params.owner,
-          params.repo,
-          params.ref,
-          composerProxyBase,
-          deploymentConfig
-        );
+      if (!trackingLatest || !hostedTrust) {
+        try {
+          resolution ??= await resolveGitHubRepoAndCommit(
+            params.owner,
+            params.repo,
+            params.ref,
+            composerProxyBase,
+            deploymentConfig
+          );
+          setGitHubLauncherResolution(resolution);
+          appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
+        } catch (resErr) {
+          resolutionError = resErr;
+        }
+      } else if (resolution) {
         setGitHubLauncherResolution(resolution);
-        appendLauncherLog(`Resolved ${params.owner}/${params.repo} at commit ${resolution.commitSha} (ref: ${resolution.ref})`);
-      } catch (resErr) {
-        resolutionError = resErr;
       }
 
       if (resolution && olderProject && olderProject.gitHubRepo?.commitSha && olderProject.gitHubRepo.commitSha !== resolution.commitSha) {
@@ -3118,10 +3151,12 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       if (hostedTrust && resolution && !matchesTrustedPreviewRevision(deploymentConfig, resolution)) {
         throw new Error("GitHub resolved a revision other than the trusted deployment pin.");
       }
-      const pinnedProjectId = hostedTrust && params.ref
+      const pinnedProjectId = hostedTrust && !trackingLatest && params.ref
         ? generateGitHubProjectId(params.owner, params.repo, params.ref, params.ref)
         : null;
-      let savedProject = pinnedProjectId
+      let savedProject = savedLatestProject
+        ? savedLatestProject
+        : pinnedProjectId
         ? existingRecords.find((record) => record.projectType === "github" &&
             record.id === pinnedProjectId &&
             record.snapshotName === generateProjectSnapshotName(pinnedProjectId) &&
@@ -3220,8 +3255,42 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         // Replay committed metadata before considering source setup, including commits made in another tab.
         await reconcileProjectCheckpointRecords();
         existingRecords = loadProjectRecords();
-        savedProject = prepared?.record ?? findMatchingSavedGitHubProject(existingRecords,
-          params.owner, params.repo, requestedRevision.commitSha, requestedRevision.commitSha);
+        savedProject = prepared?.record ?? (trackingLatest
+          ? existingRecords.find((record) => {
+              if (record.projectType !== "github" || !record.gitHubRepo?.commitSha) return false;
+              const expectedId = generateGitHubProjectId(
+                params.owner,
+                params.repo,
+                record.gitHubRepo.commitSha,
+                record.gitHubRepo.commitSha
+              );
+              return (
+                record.id === expectedId &&
+                record.snapshotName === generateProjectSnapshotName(expectedId) &&
+                matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo)
+              );
+            })
+          : findMatchingSavedGitHubProject(
+              existingRecords,
+              params.owner,
+              params.repo,
+              requestedRevision.commitSha,
+              requestedRevision.commitSha
+            ));
+        const resolvedCommit = savedProject?.gitHubRepo?.commitSha;
+        if (!resolution && resolvedCommit && /^[a-f0-9]{40}$/i.test(resolvedCommit)) {
+          resolution = {
+            owner: params.owner,
+            repo: params.repo,
+            commitSha: resolvedCommit,
+            ref: savedProject?.gitHubRepo?.ref || resolvedCommit,
+            defaultBranch: savedProject?.gitHubRepo?.ref || resolvedCommit,
+          };
+          setGitHubLauncherResolution(resolution);
+        }
+        if (hostedTrust && trackingLatest && !resolution) {
+          throw new Error("No approved prebuilt release is available for this trusted deployment.");
+        }
         if (!prepared && !savedProject) setGitHubLauncherStages(initialStages);
       }
 
@@ -3408,7 +3477,12 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           }
 
           updateStage("preview", "completed");
-          if (hostedTrust) bindTrustedPreview({ ...resolution, projectId: savedProject.id, sessionId: nextSession });
+          if (hostedTrust) bindTrustedPreview({
+            ...resolution,
+            ...(savedProject.gitHubRepo?.verifiedReleaseKey ? { verifiedReleaseKey: savedProject.gitHubRepo.verifiedReleaseKey } : {}),
+            projectId: savedProject.id,
+            sessionId: nextSession,
+          });
           setAppScreen("workspace");
           schedulePreviewReload();
           refreshChanges().catch(() => {});

@@ -2,6 +2,7 @@ import { normalizeAllowedOriginPattern } from "../networking/networkPolicy";
 import type { NetworkingMode } from "./playgroundConfig";
 
 export type PlaygroundDeploymentMode = "standard" | "dedicated";
+export type PlaygroundReleaseTrackingMode = "pinned" | "latest";
 
 export interface DedicatedRepositoryTarget {
   owner: string;
@@ -20,6 +21,7 @@ export interface DeploymentConfig {
   mode: PlaygroundDeploymentMode;
   repository?: DedicatedRepositoryTarget;
   ref?: string;
+  releaseTracking?: PlaygroundReleaseTrackingMode;
   trustedPreviewOrigin?: string;
   networking?: DeploymentNetworkingConfig;
 }
@@ -28,17 +30,32 @@ export interface TrustedPreviewRevision {
   owner: string;
   repo: string;
   commitSha: string;
+  verifiedReleaseKey?: string;
+}
+
+export function isVerifiedReleaseKeyForCommit(key: unknown, commitSha: string): boolean {
+  if (typeof key !== "string" || !/^[a-f0-9]{40}$/i.test(commitSha)) {
+    return false;
+  }
+  const match = /^playground-([a-f0-9]{40})-[1-9][0-9]{0,15}$/.exec(key);
+  return match !== null && match[1] === commitSha.toLowerCase();
 }
 
 export function matchesTrustedPreviewRevision(
   config: DeploymentConfig,
   revision: Partial<TrustedPreviewRevision> | null | undefined,
 ): boolean {
-  return config.mode === "dedicated" &&
-    !!config.repository && /^[a-f0-9]{40}$/i.test(config.ref ?? "") &&
-    typeof revision?.owner === "string" && revision.owner.toLowerCase() === config.repository.owner.toLowerCase() &&
-    typeof revision.repo === "string" && revision.repo.toLowerCase() === config.repository.repo.toLowerCase() &&
-    typeof revision.commitSha === "string" && revision.commitSha.toLowerCase() === config.ref!.toLowerCase();
+  if (config.mode !== "dedicated" || !config.repository ||
+      typeof revision?.owner !== "string" || revision.owner.toLowerCase() !== config.repository.owner.toLowerCase() ||
+      typeof revision?.repo !== "string" || revision.repo.toLowerCase() !== config.repository.repo.toLowerCase() ||
+      typeof revision?.commitSha !== "string" || !/^[a-f0-9]{40}$/i.test(revision.commitSha)) {
+    return false;
+  }
+  if (config.releaseTracking === "latest") {
+    return isVerifiedReleaseKeyForCommit(revision.verifiedReleaseKey, revision.commitSha);
+  }
+  return /^[a-f0-9]{40}$/i.test(config.ref ?? "") &&
+    revision.commitSha.toLowerCase() === config.ref!.toLowerCase();
 }
 
 export interface DeploymentFeatures {
@@ -286,13 +303,25 @@ export function validateDeploymentConfig(
     errors.push(parsedRef.error);
   }
 
+  const rawReleaseTracking = readEnvString(sourceEnv, "VITE_PLAYGROUND_RELEASE_TRACKING").toLowerCase();
+  let releaseTracking: PlaygroundReleaseTrackingMode = "pinned";
+  if (rawReleaseTracking === "" || rawReleaseTracking === "pinned") {
+    releaseTracking = "pinned";
+  } else if (rawReleaseTracking === "latest") {
+    releaseTracking = "latest";
+  } else {
+    errors.push(
+      `Invalid VITE_PLAYGROUND_RELEASE_TRACKING "${rawReleaseTracking}". Expected "pinned" or "latest".`
+    );
+  }
+
   const trustedPreviewOrigin = readEnvString(sourceEnv, "VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN");
   if (trustedPreviewOrigin) {
     const origin = URL.canParse(trustedPreviewOrigin) ? new URL(trustedPreviewOrigin) : null;
     if (!origin || origin.protocol !== "https:" || origin.origin !== trustedPreviewOrigin || origin.hostname.includes("*")) {
       errors.push("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN must be one exact HTTPS origin without a trailing slash.");
     }
-    if (!/^[a-f0-9]{40}$/i.test(rawRef)) {
+    if (releaseTracking !== "latest" && !/^[a-f0-9]{40}$/i.test(rawRef)) {
       errors.push("A trusted preview requires VITE_PLAYGROUND_REF to be a full 40-character commit SHA.");
     }
   }
@@ -375,6 +404,7 @@ export function validateDeploymentConfig(
       mode: "dedicated",
       repository: parsedRepo.target,
       ref: parsedRef.ref,
+      ...(releaseTracking === "latest" ? { releaseTracking } : {}),
       ...(trustedPreviewOrigin ? { trustedPreviewOrigin } : {}),
       ...(deploymentNetworking ? { networking: deploymentNetworking } : {}),
     },

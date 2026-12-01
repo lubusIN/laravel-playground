@@ -9,6 +9,8 @@ export const MANAGED_RELEASE_PREFIX = "Playground managed workspace release v1\n
 export const MANAGED_BOT = "github-actions[bot]";
 export const ZIP_ASSET_NAME = "workspace.zip";
 export const DESCRIPTOR_ASSET_NAME = "workspace.json";
+export const DEFAULT_TOOLING_REPOSITORY = "lubusIN/laravel-playground";
+export const TRUSTED_PREBUILT_WORKFLOWS = ["playground-prebuilt.yml", "prebuilt-workspace.yml"];
 export const isId = value => Number.isSafeInteger(value) && value > 0;
 export const tagFor = (source, run) => `playground-${source.commit}-${run}`;
 
@@ -112,10 +114,35 @@ export function matchManagedRelease(release) {
         !isId(descriptor.size) || descriptor.size > 16_384 || !SHA256.test(descriptor.digest?.slice(7)) ||
         !descriptor.digest.startsWith("sha256:") || !Number.isFinite(Date.parse(release.published_at))) return null;
     return {
-      key: release.tag_name, id: release.id, assetId: zip.id, source, playgroundCommit: marker.playgroundCommit,
+      key: release.tag_name, id: release.id, assetId: zip.id, source,
+      preparationRun: marker.preparationRun, playgroundCommit: marker.playgroundCommit,
       bytes: zip.size + descriptor.size, published: release.published_at,
     };
   } catch {
     return null;
   }
+}
+
+export function isTrustedRunProvenance(repoMeta, run, { repository, commit, preparationRun, playgroundCommit, toolingRepository }) {
+  if (!repoMeta || !run || !isRepository(repository) || !isRepository(toolingRepository) ||
+      !SOURCE_SHA.test(commit) || !RUN_ID.test(preparationRun) || !SOURCE_SHA.test(playgroundCommit)) {
+    return false;
+  }
+  const caller = repository.toLowerCase();
+  const tooling = toolingRepository.toLowerCase();
+  return repoMeta.full_name?.toLowerCase() === caller &&
+    run.repository?.full_name?.toLowerCase() === caller &&
+    run.head_repository?.full_name?.toLowerCase() === caller &&
+    run.id === Number(preparationRun) &&
+    run.event === "workflow_dispatch" &&
+    run.head_branch === repoMeta.default_branch &&
+    run.head_sha?.toLowerCase() === commit.toLowerCase() &&
+    run.conclusion === "success" &&
+    Array.isArray(run.referenced_workflows) &&
+    run.referenced_workflows.some(workflow =>
+      workflow?.sha === playgroundCommit &&
+      TRUSTED_PREBUILT_WORKFLOWS.some(
+        file => workflow?.path?.toLowerCase() === `${tooling}/.github/workflows/${file}@${playgroundCommit}`,
+      ),
+    );
 }

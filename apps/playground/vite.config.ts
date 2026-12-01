@@ -700,6 +700,7 @@ function deploymentMetadataPlugin(
     mode: string;
     repository?: { owner: string; repo: string; fullName: string };
     ref?: string;
+    releaseTracking?: string;
     trustedPreviewOrigin?: string;
     networking?: {
       mode: string;
@@ -710,7 +711,8 @@ function deploymentMetadataPlugin(
   },
   isBuild: boolean,
   disableBuildBranding: boolean,
-  prebuiltActivation = false
+  prebuiltActivation = false,
+  toolingRepository = "lubusIN/laravel-playground"
 ) {
   let cachedBuildBranding: Awaited<ReturnType<typeof resolveBuildTimeDedicatedBranding>> = null;
   let brandingLookupAttempted = false;
@@ -741,8 +743,10 @@ function deploymentMetadataPlugin(
             mode: deploymentConfig.mode,
             repository: deploymentConfig.repository || null,
             ref: deploymentConfig.ref || null,
+            releaseTracking: deploymentConfig.releaseTracking || "pinned",
             trustedPreviewOrigin: deploymentConfig.trustedPreviewOrigin || null,
             prebuiltActivation: deploymentConfig.mode === "dedicated" && prebuiltActivation,
+            toolingRepository,
             networking: deploymentConfig.networking || null,
           },
           null,
@@ -787,7 +791,8 @@ export default defineConfig(({ command, mode }) => {
         deploymentConfig,
         isBuild,
         mergedEnv.VITE_DISABLE_BUILD_BRANDING === "true",
-        mergedEnv.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true"
+        mergedEnv.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true",
+        mergedEnv.VITE_PLAYGROUND_TOOLING_REPOSITORY || "lubusIN/laravel-playground"
       ),
       react(),
       VitePWA({

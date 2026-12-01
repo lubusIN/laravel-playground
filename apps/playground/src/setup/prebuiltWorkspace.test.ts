@@ -67,6 +67,29 @@ describe("normal launcher release approval", () => {
     await expect(fetchActivePreparedRelease(revision, origin, signal)).resolves.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("supports VITE_PLAYGROUND_RELEASE_TRACKING=latest without a pre-configured commit SHA", async () => {
+    vi.stubEnv("VITE_PLAYGROUND_MODE", "dedicated");
+    vi.stubEnv("VITE_PLAYGROUND_REPOSITORY", prepared.repository);
+    vi.stubEnv("VITE_PLAYGROUND_REF", "");
+    vi.stubEnv("VITE_PLAYGROUND_RELEASE_TRACKING", "latest");
+    vi.stubEnv("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN", origin);
+    vi.stubEnv("VITE_PLAYGROUND_PREBUILT_ACTIVATION", "true");
+    expect(canActivatePreparedWorkspace({ owner: "owner", repo: "app", commitSha: "" }, new URL(origin))).toBe(true);
+    expect(canActivatePreparedWorkspace({ owner: "other", repo: "app", commitSha: "" }, new URL(origin))).toBe(false);
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ version: 1, active: key, releases: [identity] }))
+      .mockResolvedValueOnce(Response.json(descriptor));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await fetchActivePreparedRelease(
+      { owner: "owner", repo: "app", commitSha: "" },
+      origin,
+      new AbortController().signal,
+    );
+    expect(result?.release.commit).toBe(prepared.commit);
+    expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${key}/workspace.json`);
+  });
 });
 
 describe("prebuilt workspace experiment", () => {

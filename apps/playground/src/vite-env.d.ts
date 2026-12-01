@@ -7,6 +7,7 @@ interface ImportMetaEnv {
   readonly VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW?: string;
   readonly VITE_PLAYGROUND_PREBUILT_EXPERIMENT?: string;
   readonly VITE_PLAYGROUND_PREBUILT_ACTIVATION?: string;
+  readonly VITE_PLAYGROUND_RELEASE_TRACKING?: string;
   readonly VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN?: string;
   readonly VITE_COMPOSER_PROXY_URL?: string;
   readonly VITE_ICU_DATA_URL?: string;

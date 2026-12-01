@@ -5,11 +5,17 @@ const RELEASE_PATH = "/__prebuilt_release__";
 const RELEASE_KEY = /^playground-([a-f0-9]{40})-[1-9][0-9]{0,15}$/;
 
 export function canActivatePreparedWorkspace(revision: TrustedPreviewRevision, location: URL): boolean {
-  if (!/^[a-f0-9]{40}$/i.test(revision.commitSha)) return false;
   const deployment = getDeploymentConfigValidation();
   if (!deployment.valid) return false;
+  const trackingLatest = deployment.config.mode === "dedicated" &&
+    deployment.config.releaseTracking === "latest" &&
+    !!deployment.config.repository &&
+    revision.owner.toLowerCase() === deployment.config.repository.owner.toLowerCase() &&
+    revision.repo.toLowerCase() === deployment.config.repository.repo.toLowerCase() &&
+    (revision.commitSha === "" || /^[a-f0-9]{40}$/i.test(revision.commitSha));
+  if (!trackingLatest && !/^[a-f0-9]{40}$/i.test(revision.commitSha)) return false;
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-  const dedicated = matchesTrustedPreviewRevision(deployment.config, revision);
+  const dedicated = trackingLatest || matchesTrustedPreviewRevision(deployment.config, revision);
   if (loopback && import.meta.env.DEV && import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW === "true") {
     return (import.meta.env.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true" ||
       import.meta.env.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true") &&
@@ -29,8 +35,10 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
   }
   const registry = await inventory.json();
   const key = registry.active;
-  if (registry.version !== 1 || typeof key !== "string" ||
-      RELEASE_KEY.exec(key)?.[1] !== revision.commitSha.toLowerCase() || !Array.isArray(registry.releases)) return null;
+  const expectedCommit = /^[a-f0-9]{40}$/i.test(revision.commitSha) ? revision.commitSha.toLowerCase() : null;
+  const keyCommit = typeof key === "string" ? RELEASE_KEY.exec(key)?.[1] : undefined;
+  if (registry.version !== 1 || typeof key !== "string" || !keyCommit ||
+      (expectedCommit && keyCommit !== expectedCommit) || !Array.isArray(registry.releases)) return null;
   const approved = registry.releases.find((entry: any) => entry?.key === key);
   if (!approved || !Number.isSafeInteger(approved.assetId) || !Number.isSafeInteger(approved.releaseId) ||
       typeof approved.releaseRepository !== "string") throw new Error("The active release is missing its asset identity.");
@@ -40,11 +48,11 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
   const value = await response.json();
   const release = parsePreparedRelease(value);
   if (release.repository.toLowerCase() !== `${revision.owner}/${revision.repo}`.toLowerCase() ||
-      release.commit !== revision.commitSha.toLowerCase() || value.key !== key ||
+      release.commit !== keyCommit || value.key !== key ||
       value.releaseRepository !== approved.releaseRepository || value.releaseId !== approved.releaseId || value.assetId !== approved.assetId) {
     throw new Error("The prepared release does not match the approved application and asset.");
   }
-  return { release, url };
+  return { release, url, key };
 }
 
 export interface PreparedWorkspace {

@@ -52,6 +52,7 @@ export type ProjectRecord = {
     ref?: string;
     commitSha?: string;
     targetPath?: string;
+    verifiedReleaseKey?: string;
   };
 };
 
