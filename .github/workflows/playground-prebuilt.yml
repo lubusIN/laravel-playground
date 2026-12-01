@@ -124,13 +124,7 @@ jobs:
             path="$RUNNER_TEMP/prebuilt/$file"
             test -f "$path" && test ! -L "$path" || exit 1
           done
-          node -e '
-            const status = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/prebuilt/audit-status.json", "utf8"));
-            if (status.composer !== 0 || status.npm !== 0) {
-              console.error("Automatic publication blocked: dependency audits failed (composer=" + status.composer + ", npm=" + status.npm + "). Resolve advisories or use the manual approval workflow.");
-              process.exit(1);
-            }
-          '
+          node .playground-tools/tools/prebuilt-workspace/audit-summary.mjs "$RUNNER_TEMP/prebuilt"
           archive_sha256="$(sha256sum "$RUNNER_TEMP/prebuilt/workspace.zip" | awk '{print $1}')"
           echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
 
