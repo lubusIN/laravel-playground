@@ -1,6 +1,16 @@
 # Prebuilt workspace tools
 
-## Call from an application repository
+## One-click workflow (recommended)
+
+1. Configure `_playground/config.json` in your application repository with `setup.steps` (`composer-install`, `npm-install`, `npm-build`, plus any database/asset steps) and optional `prebuilt.sanitizeSql` (see [Laravel example](examples/laravel/_playground/config.json) and [Gymie example](examples/gymie/_playground/config.fragment.json)).
+2. Enable **Immutable releases** in the application repository settings. For a public/internal repository, set the repository variable `PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED=true` once after reviewing dependency and licensing terms.
+3. Copy [playground-prebuilt.yml](examples/laravel/playground-prebuilt.yml) into your application's `.github/workflows/`, pin it to the reviewed Playground full commit SHA, and run **Publish Playground workspace** from the default branch.
+   - `prepare` (`contents: read`) reuses an existing valid immutable prerelease if `(app commit, tooling commit)` already matches, or builds, sanitizes, verifies in Chromium (`--prepared-smoke`), and passes an internal temporary artifact (`retention-days: 1`).
+   - `publish` (`contents: write, actions: read`) verifies the artifact SHA-256 and provenance and publishes the versioned immutable prerelease `playground-<app commit>-<run ID>`.
+   - `cleanup` is **opt-in** (`cleanup: true` input or `PLAYGROUND_RELEASE_CLEANUP_ENABLED=true`) and retains the latest 3 releases while protecting active and rollback versions reported by `PLAYGROUND_DEPLOYMENT_ORIGINS`.
+4. On an approved dedicated Cloudflare Pages deployment (`VITE_PLAYGROUND_MODE=dedicated`, `VITE_PLAYGROUND_REPOSITORY`, `VITE_PLAYGROUND_REF=<40-char SHA>`, `VITE_PLAYGROUND_PREBUILT_ACTIVATION=true`, `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN`), `/__prebuilt_release__` automatically discovers the newest valid immutable prerelease for that pinned commit (or uses `PLAYGROUND_PREBUILT_RELEASES` if explicitly set). Saved visitor workspaces always take precedence.
+
+## Call from an application repository (manual approval workflow)
 
 Copy the [Laravel caller workflow](examples/laravel/playground.yml) into your application's `.github/workflows/`. Its preparation and release jobs call the [shared build](../../.github/workflows/prebuilt-workspace.yml) and [release workflow](../../.github/workflows/prebuilt-release.yml) at the same reviewed full commit SHA. Use the **application's default branch** to dispatch either operation. The build uses the application commit selected by the dispatch. GitHub stores the `playground-workspace` artifact, releases and environment approvals in the application repository. The release tag is `playground-<app commit>-<preparation run ID>` and points to that application commit. Prepare again after updating the Playground pin.
 

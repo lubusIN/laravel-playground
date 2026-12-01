@@ -189,3 +189,67 @@ test("bounds open downloads in one isolate without adding upstream traffic", asy
   await Promise.all(active.map(response => response.body.cancel()));
   assert.equal((await (await call(() => readyZip())).arrayBuffer()).byteLength, 4);
 });
+
+test("discovers approved immutable releases from __playground_deployment.json when static registry is omitted", async () => {
+  const deploymentMeta = {
+    mode: "dedicated",
+    repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+    ref: commit,
+    prebuiltActivation: true,
+  };
+  const managedBody = (runId, overrides = {}) => "Playground managed workspace release v1\n" + JSON.stringify({
+    version: 1, repository: "sample/app", commit, php: "8.4", extensions: ["intl", "pdo_sqlite"],
+    prepared: { database: true, frontend: true }, archive: { bytes: bytes.length, sha256 },
+    preparationRun: String(runId), playgroundCommit: "b".repeat(40), ...overrides,
+  });
+  const ghRelease = (runId, opts = {}) => ({
+    id: runId, tag_name: `playground-${commit}-${runId}`, author: { login: "github-actions[bot]" },
+    draft: false, prerelease: true, immutable: true,
+    published_at: new Date(Date.UTC(2026, 10, runId)).toISOString(),
+    body: managedBody(runId),
+    assets: [
+      { id: runId * 10, name: "workspace.zip", state: "uploaded", size: bytes.length, digest: `sha256:${sha256}` },
+      { id: runId * 10 + 1, name: "workspace.json", state: "uploaded", size: 512, digest: `sha256:${"c".repeat(64)}` },
+    ],
+    ...opts,
+  });
+  const discoveryEnv = {
+    ASSETS: {
+      fetch: async () => Response.json(deploymentMeta),
+    },
+  };
+  const fetcher = url => {
+    const u = String(url);
+    if (u === "https://api.github.com/repos/sample/app/releases?per_page=30") {
+      return Response.json([
+        ghRelease(10, { immutable: false }),
+        ghRelease(12),
+        ghRelease(15),
+      ]);
+    }
+    if (u.startsWith("https://api.github.com/repos/sample/app/releases/assets/150")) {
+      return readyZip();
+    }
+    throw new Error(`Unexpected fetch ${u}`);
+  };
+  const invRes = await handleReleaseRequest({ request: new Request(base), env: discoveryEnv }, fetcher);
+  assert.equal(invRes.status, 200);
+  const inv = await invRes.json();
+  assert.equal(inv.active, `playground-${commit}-15`);
+  assert.equal(inv.previous, `playground-${commit}-12`);
+  assert.equal(inv.releases.length, 2);
+
+  const zipRes = await handleReleaseRequest({
+    request: new Request(`${base}/playground-${commit}-15/workspace.zip`),
+    env: discoveryEnv,
+  }, fetcher);
+  assert.equal(zipRes.status, 200);
+  assert.deepEqual(new Uint8Array(await zipRes.arrayBuffer()), bytes);
+
+  // Disabled when prebuiltActivation is false or mode is standard
+  const disabledRes = await handleReleaseRequest({
+    request: new Request(base),
+    env: { ASSETS: { fetch: async () => Response.json({ ...deploymentMeta, prebuiltActivation: false }) } },
+  }, noFetch);
+  assert.equal(disabledRes.status, 404);
+});

@@ -3,36 +3,37 @@ import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  isId, isRepository, MAX_ARCHIVE_BYTES, preparedDescriptor, readBoundedJson, RELEASE_KEY, RELEASE_PATH, SHA256,
+  DESCRIPTOR_ASSET_NAME, isId, isRepository, MANAGED_RELEASE_PREFIX, matchManagedRelease, MAX_ARCHIVE_BYTES,
+  preparedDescriptor, readBoundedJson, RELEASE_KEY, RELEASE_PATH, RUN_ID, SHA256, SOURCE_SHA, tagFor, ZIP_ASSET_NAME,
 } from "../../functions/_prebuilt_releases.mjs";
 
-const MANAGED = "Playground managed workspace release v1\n";
-const BOT = "github-actions[bot]";
-const ZIP = "workspace.zip";
-const DESCRIPTOR = "workspace.json";
-const SOURCE_SHA = /^[a-f0-9]{40}$/;
-const RUN_ID = /^[1-9][0-9]{0,15}$/;
 const sha256 = value => createHash("sha256").update(value).digest("hex");
-const tagFor = (source, run) => `playground-${source.commit}-${run}`;
 
-function matchManagedRelease(release) {
-  if (!isId(release.id) || release.draft || release.prerelease !== true || release.immutable !== true ||
-      release.author?.login !== BOT || !RELEASE_KEY.test(release.tag_name) || !release.body?.startsWith(MANAGED)) return null;
-  try {
-    const marker = JSON.parse(release.body.slice(MANAGED.length));
-    const source = preparedDescriptor(marker);
-    const zip = release.assets.find(asset => asset.name === ZIP && asset.state === "uploaded");
-    const descriptor = release.assets.find(asset => asset.name === DESCRIPTOR && asset.state === "uploaded");
-    if (tagFor(source, marker.preparationRun) !== release.tag_name || !RUN_ID.test(marker.preparationRun) ||
-        !SOURCE_SHA.test(marker.playgroundCommit) || !zip || !descriptor || release.assets.length !== 2 ||
-        !isId(zip.id) || zip.size !== source.archive.bytes || zip.digest !== `sha256:${source.archive.sha256}` ||
-        !isId(descriptor.size) || descriptor.size > 16_384 || !SHA256.test(descriptor.digest?.slice(7)) ||
-        !descriptor.digest.startsWith("sha256:") || !Number.isFinite(Date.parse(release.published_at))) return null;
-    return { key: release.tag_name, id: release.id, assetId: zip.id, source, bytes: zip.size + descriptor.size,
-      published: release.published_at };
-  } catch {
-    return null;
+export function findReusableRelease(releases, { repository, commit, playgroundCommit }) {
+  if (!isRepository(repository) || !SOURCE_SHA.test(commit) || !SOURCE_SHA.test(playgroundCommit)) {
+    throw new Error("Repository, application commit, and Playground commit are required.");
   }
+  const targetRepo = repository.toLowerCase();
+  const targetCommit = commit.toLowerCase();
+  const targetTooling = playgroundCommit.toLowerCase();
+  const matched = releases
+    .map(matchManagedRelease)
+    .filter(item => item &&
+      item.source.repository.toLowerCase() === targetRepo &&
+      item.source.commit === targetCommit &&
+      item.playgroundCommit === targetTooling)
+    .sort((a, b) => Date.parse(b.published) - Date.parse(a.published) || b.id - a.id);
+  const existing = matched[0];
+  if (!existing) return null;
+  return {
+    ...existing.source,
+    key: existing.key,
+    tag: existing.key,
+    filename: ZIP_ASSET_NAME,
+    releaseRepository: repository,
+    releaseId: existing.id,
+    assetId: existing.assetId,
+  };
 }
 
 export function deploymentReferences(origin, value) {
@@ -142,17 +143,21 @@ export function githubApi(repository, token, fetcher = fetch) {
   };
 }
 
-export async function verifyPreparationRun(github, repository, runId, tooling) {
+export async function verifyPreparationRun(github, repository, runId, tooling, options = {}) {
+  const { sameRun = false, workflowFile = "prebuilt-workspace.yml" } = options;
   if (!RUN_ID.test(runId)) throw new Error("Supply a numeric preparation run ID.");
   if (!isRepository(tooling?.repository) || !SOURCE_SHA.test(tooling.sha)) {
     throw new Error("An exact Playground tooling revision is required.");
   }
   const [repo, run] = await Promise.all([github(""), github(`/actions/runs/${runId}`)]);
   const caller = repository.toLowerCase();
-  const reusable = `${tooling.repository.toLowerCase()}/.github/workflows/prebuilt-workspace.yml@${tooling.sha}`;
+  const reusable = `${tooling.repository.toLowerCase()}/.github/workflows/${workflowFile.toLowerCase()}@${tooling.sha}`;
+  const validStatus = sameRun
+    ? (run.status === "in_progress" && run.conclusion !== "failure" && run.conclusion !== "cancelled")
+    : run.conclusion === "success";
   if (repo.full_name?.toLowerCase() !== caller || run.repository?.full_name?.toLowerCase() !== caller ||
       run.id !== Number(runId) ||
-      run.conclusion !== "success" || run.event !== "workflow_dispatch" ||
+      !validStatus || run.event !== "workflow_dispatch" ||
       run.head_branch !== repo.default_branch || run.head_repository?.full_name?.toLowerCase() !== caller ||
       !SOURCE_SHA.test(run.head_sha) || !run.referenced_workflows?.some(
         workflow => workflow.sha === tooling.sha && workflow.path?.toLowerCase() === reusable,
@@ -174,24 +179,40 @@ async function readArtifact(directory, name, max) {
 }
 
 export async function publishBundle(github, repository, artifact, {
-  approved, publicDistributionApproved, tooling, checkImmutability = () => github("/immutable-releases"),
+  approved, publicDistributionApproved, tooling, verifyOptions, requireCleanAudit = false,
+  checkImmutability = () => github("/immutable-releases"),
 }) {
   const { expectedSha, approvedSha, directory, runId } = artifact;
   if (SHA256.test(expectedSha) === false || approvedSha !== expectedSha || approved !== true) {
     throw new Error("Publishing requires approval for the exact reviewed archive SHA-256.");
   }
-  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling);
+  if (requireCleanAudit) {
+    let auditStatus;
+    try {
+      auditStatus = JSON.parse(await readArtifact(directory, "audit-status.json", 4_096));
+    } catch {
+      throw new Error("Automatic publication blocked: audit-status.json is missing or unreadable.");
+    }
+    if (auditStatus?.composer !== 0 || auditStatus?.npm !== 0) {
+      throw new Error(
+        `Automatic publication blocked: dependency security audits failed (composer=${auditStatus?.composer}, npm=${auditStatus?.npm}).`,
+      );
+    }
+  }
+  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling, verifyOptions);
   if (visibility !== "private" && publicDistributionApproved !== true) {
     throw new Error("Non-private release distribution requires dependency and licensing approval.");
   }
   const repositoryState = await checkImmutability();
-  if (repositoryState?.enabled !== true) throw new Error("Enable immutable releases before publishing bundles.");
-  const metadata = await readArtifact(directory, DESCRIPTOR, 16_384);
+  if (!repositoryState?.skippedPreflight && repositoryState?.enabled !== true) {
+    throw new Error("Enable immutable releases before publishing bundles.");
+  }
+  const metadata = await readArtifact(directory, DESCRIPTOR_ASSET_NAME, 16_384);
   const source = preparedDescriptor(JSON.parse(metadata));
   if (source.repository.toLowerCase() !== repository.toLowerCase() || source.commit !== commit) {
     throw new Error("Preparation artifact must identify the application repository and exact source revision from the run.");
   }
-  const zip = await readArtifact(directory, ZIP, MAX_ARCHIVE_BYTES);
+  const zip = await readArtifact(directory, ZIP_ASSET_NAME, MAX_ARCHIVE_BYTES);
   if (source.archive.sha256 !== expectedSha || zip.length !== source.archive.bytes || sha256(zip) !== expectedSha) {
     throw new Error("Preparation artifact differs from the reviewed bytes.");
   }
@@ -204,7 +225,7 @@ export async function publishBundle(github, repository, artifact, {
     method: "POST",
     body: { tag_name: key, name: `Playground workspace · ${source.repository} · ${source.commit.slice(0, 12)} · ${runId}`,
       target_commitish: commit, draft: true, prerelease: true, make_latest: "false",
-      body: MANAGED + JSON.stringify({ ...source, preparationRun: runId, playgroundCommit: tooling.sha }) },
+      body: MANAGED_RELEASE_PREFIX + JSON.stringify({ ...source, preparationRun: runId, playgroundCommit: tooling.sha }) },
   });
   if (!isId(draft.id) || draft.draft !== true || draft.tag_name !== key) throw new Error("GitHub did not create the expected draft.");
   const upload = async (filename, data, contentType) => {
@@ -212,12 +233,17 @@ export async function publishBundle(github, repository, artifact, {
     if (!isId(asset.id) || asset.state !== "uploaded" || asset.name !== filename || asset.size !== data.length ||
         asset.digest !== `sha256:${sha256(data)}`) throw new Error("GitHub did not confirm the uploaded artifact bytes.");
   };
-  await upload(ZIP, zip, "application/zip");
-  await upload(DESCRIPTOR, metadata, "application/json");
+  await upload(ZIP_ASSET_NAME, zip, "application/zip");
+  await upload(DESCRIPTOR_ASSET_NAME, metadata, "application/json");
   const published = await github(`/releases/${draft.id}`, { method: "PATCH", body: { draft: false, make_latest: "false" } });
   const release = matchManagedRelease(published);
-  if (!release || release.id !== draft.id || release.key !== key) throw new Error("GitHub did not confirm an immutable Playground release.");
-  return { ...source, key, tag: key, filename: ZIP, releaseRepository: repository, releaseId: release.id, assetId: release.assetId };
+  if (!release || release.id !== draft.id || release.key !== key) {
+    if (published && !published.immutable) {
+      await github(`/releases/${draft.id}`, { method: "DELETE" }).catch(() => {});
+    }
+    throw new Error("GitHub did not confirm an immutable Playground release.");
+  }
+  return { ...source, key, tag: key, filename: ZIP_ASSET_NAME, releaseRepository: repository, releaseId: release.id, assetId: release.assetId };
 }
 
 function checkedOrigins(raw) {
@@ -296,18 +322,43 @@ async function run() {
   const repository = env.GITHUB_REPOSITORY;
   const github = githubApi(repository, env.GH_TOKEN);
   const tooling = { repository: env.TOOLING_REPOSITORY, sha: env.TOOLING_SHA };
+  const sameRun = env.SAME_RUN === "true";
+  const verifyOptions = sameRun ? { sameRun: true, workflowFile: env.WORKFLOW_FILE || "playground-prebuilt.yml" } : undefined;
+  if (command === "find-reusable") {
+    const existing = findReusableRelease(await listReleases(github), {
+      repository, commit: env.APP_COMMIT || "", playgroundCommit: tooling.sha || "",
+    });
+    console.log(JSON.stringify(existing));
+    return;
+  }
   if (command === "verify-run") {
-    await verifyPreparationRun(github, repository, env.ARTIFACT_RUN, tooling);
+    await verifyPreparationRun(github, repository, env.ARTIFACT_RUN, tooling, verifyOptions);
     return;
   }
   if (command === "publish") {
+    const checkImmutability = async () => {
+      if (env.GH_IMMUTABILITY_READ_TOKEN) {
+        return githubApi(repository, env.GH_IMMUTABILITY_READ_TOKEN)("/immutable-releases");
+      }
+      if (!sameRun) {
+        return githubApi(repository, env.GH_IMMUTABILITY_READ_TOKEN)("/immutable-releases");
+      }
+      try {
+        return await github("/immutable-releases");
+      } catch (error) {
+        if (String(error?.message).includes("HTTP 403")) return { skippedPreflight: true };
+        throw error;
+      }
+    };
     const result = await publishBundle(github, repository, {
       directory: env.ARTIFACT_DIR, runId: env.ARTIFACT_RUN, expectedSha: env.EXPECTED_SHA, approvedSha: env.APPROVED_SHA,
     }, {
       approved: env.EXECUTE_RELEASE_CHANGE === "true",
       publicDistributionApproved: env.PUBLIC_DISTRIBUTION_APPROVED === "true",
       tooling,
-      checkImmutability: () => githubApi(repository, env.GH_IMMUTABILITY_READ_TOKEN)("/immutable-releases"),
+      verifyOptions,
+      requireCleanAudit: sameRun || env.REQUIRE_CLEAN_AUDIT === "true",
+      checkImmutability,
     });
     console.log(JSON.stringify(result, null, 2));
     return;

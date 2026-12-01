@@ -1,0 +1,24 @@
+# Copy to your application's .github/workflows/playground-prebuilt.yml.
+# Replace <playground-owner>/<playground-repo> and the full 40-char commit SHA
+# with the reviewed Playground tooling revision.
+name: Publish Playground workspace
+
+on:
+  workflow_dispatch:
+    inputs:
+      cleanup:
+        description: Opt in to deleting retired releases beyond the latest 3
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  prebuilt:
+    permissions:
+      contents: write
+      actions: read
+    uses: your-org/playground-tools/.github/workflows/playground-prebuilt.yml@0000000000000000000000000000000000000000
+    with:
+      cleanup: ${{ inputs.cleanup }}
+

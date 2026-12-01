@@ -113,6 +113,10 @@ export interface RuntimeConfig {
   extensions?: string[];
 }
 
+export interface PrebuiltConfig {
+  sanitizeSql?: string;
+}
+
 export interface PlaygroundConfigV1 {
   version: 1;
   name?: string;
@@ -126,6 +130,7 @@ export interface PlaygroundConfigV1 {
   login?: LoginConfig;
   preview?: PreviewConfig;
   networking?: NetworkingConfig;
+  prebuilt?: PrebuiltConfig;
 }
 
 export class PlaygroundConfigValidationError extends Error {
@@ -740,6 +745,26 @@ export function validatePlaygroundConfig(
     }
   }
 
+  let validatedPrebuilt: PrebuiltConfig | undefined;
+  if ("prebuilt" in obj && obj.prebuilt !== undefined) {
+    if (typeof obj.prebuilt !== "object" || obj.prebuilt === null || Array.isArray(obj.prebuilt)) {
+      errors.push('Field "prebuilt" must be an object.');
+    } else {
+      const p = obj.prebuilt as Record<string, unknown>;
+      if ("sanitizeSql" in p && p.sanitizeSql !== undefined) {
+        if (typeof p.sanitizeSql !== "string" ||
+            !/^(?:[\w.-]+\/)*[\w.-]+\.sql$/.test(p.sanitizeSql) ||
+            p.sanitizeSql.split("/").some((segment) => segment === "." || segment === "..")) {
+          errors.push('Field "prebuilt.sanitizeSql" must be a safe relative .sql path inside _playground/.');
+        } else {
+          validatedPrebuilt = { sanitizeSql: p.sanitizeSql };
+        }
+      } else {
+        validatedPrebuilt = {};
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return {
       valid: false,
@@ -758,6 +783,7 @@ export function validatePlaygroundConfig(
     login: validatedLogin,
     preview: validatedPreview,
     networking: validatedNetworking,
+    prebuilt: validatedPrebuilt,
   };
 
   return {

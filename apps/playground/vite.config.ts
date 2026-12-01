@@ -709,7 +709,8 @@ function deploymentMetadataPlugin(
     };
   },
   isBuild: boolean,
-  disableBuildBranding: boolean
+  disableBuildBranding: boolean,
+  prebuiltActivation = false
 ) {
   let cachedBuildBranding: Awaited<ReturnType<typeof resolveBuildTimeDedicatedBranding>> = null;
   let brandingLookupAttempted = false;
@@ -741,6 +742,7 @@ function deploymentMetadataPlugin(
             repository: deploymentConfig.repository || null,
             ref: deploymentConfig.ref || null,
             trustedPreviewOrigin: deploymentConfig.trustedPreviewOrigin || null,
+            prebuiltActivation: deploymentConfig.mode === "dedicated" && prebuiltActivation,
             networking: deploymentConfig.networking || null,
           },
           null,
@@ -784,7 +786,8 @@ export default defineConfig(({ command, mode }) => {
       deploymentMetadataPlugin(
         deploymentConfig,
         isBuild,
-        mergedEnv.VITE_DISABLE_BUILD_BRANDING === "true"
+        mergedEnv.VITE_DISABLE_BUILD_BRANDING === "true",
+        mergedEnv.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true"
       ),
       react(),
       VitePWA({

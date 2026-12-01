@@ -244,6 +244,18 @@
           "default": false
         }
       }
+    },
+    "prebuilt": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional prebuilt workspace preparation settings used by CI bundle workflows.",
+      "properties": {
+        "sanitizeSql": {
+          "type": "string",
+          "pattern": "^([a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]+\\.sql$",
+          "description": "Optional SQL file relative to _playground/ executed against a copy of the seeded SQLite database before packaging."
+        }
+      }
     }
   }
 }

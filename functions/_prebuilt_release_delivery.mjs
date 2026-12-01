@@ -1,5 +1,6 @@
 import {
-  RELEASE_PATH, RELEASE_KEY, readReleaseRegistry, readBoundedJson, matchesAsset, releaseAssetPath, releaseBrowserUrl,
+  RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME, isRepository, matchManagedRelease,
+  readReleaseRegistry, readBoundedJson, matchesAsset, releaseAssetPath, releaseBrowserUrl,
 } from "./_prebuilt_releases.mjs";
 
 const MAX_BODY_TIME_MS = 60_000;
@@ -149,6 +150,80 @@ async function download(request, release, token, fetcher, deadline) {
   }
 }
 
+async function resolveApprovedTarget(env, requestUrl) {
+  if (env?.PLAYGROUND_PREBUILT_AUTO_DISCOVER === "true" &&
+      isRepository(env.PLAYGROUND_PREBUILT_REPOSITORY) &&
+      typeof env.PLAYGROUND_PREBUILT_REF === "string" &&
+      SOURCE_SHA.test(env.PLAYGROUND_PREBUILT_REF.toLowerCase())) {
+    return {
+      repository: env.PLAYGROUND_PREBUILT_REPOSITORY,
+      commit: env.PLAYGROUND_PREBUILT_REF.toLowerCase(),
+    };
+  }
+  if (env?.ASSETS && typeof env.ASSETS.fetch === "function") {
+    try {
+      const res = await env.ASSETS.fetch(new URL("/__playground_deployment.json", requestUrl).toString());
+      if (!res.ok) return null;
+      const meta = await readBoundedJson(res, 16_384);
+      const repo = meta?.repository?.fullName;
+      const ref = typeof meta?.ref === "string" ? meta.ref.toLowerCase() : "";
+      if (meta?.mode === "dedicated" && meta?.prebuiltActivation === true && isRepository(repo) && SOURCE_SHA.test(ref)) {
+        return { repository: repo, commit: ref };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function discoverReleaseRegistry(target, token, fetcher) {
+  const endpoint = new URL(`/repos/${target.repository}/releases?per_page=30`, "https://api.github.com");
+  const response = await fetcher(endpoint, {
+    method: "GET",
+    redirect: "error",
+    cache: "no-store",
+    signal: AbortSignal.timeout(15_000),
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Laravel-Playground",
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  });
+  if (response.status === 404) {
+    return { active: null, previous: null, releases: new Map() };
+  }
+  if (response.status === 429 || (response.status === 403 &&
+      (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
+    throw new DeliveryError(503, "Release provider rate limited the request.");
+  }
+  if (!response.ok) throw new DeliveryError(502, "Release discovery failed.");
+  const items = await readBoundedJson(response, 524_288);
+  if (!Array.isArray(items)) throw new DeliveryError(502, "Invalid release discovery payload.");
+  const matched = items
+    .map(matchManagedRelease)
+    .filter(item => item &&
+      item.source.repository.toLowerCase() === target.repository.toLowerCase() &&
+      item.source.commit === target.commit)
+    .sort((a, b) => Date.parse(b.published) - Date.parse(a.published) || b.id - a.id);
+  const releases = new Map();
+  for (const item of matched) {
+    if (releases.has(item.key)) continue;
+    releases.set(item.key, {
+      ...item.source,
+      key: item.key,
+      releaseRepository: target.repository,
+      releaseId: item.id,
+      assetId: item.assetId,
+      tag: item.key,
+      filename: ZIP_ASSET_NAME,
+    });
+  }
+  const keys = [...releases.keys()];
+  return { active: keys[0] ?? null, previous: keys[1] ?? null, releases };
+}
+
 export async function handleReleaseRequest({ request, env }, fetcher = fetch, deadline = MAX_BODY_TIME_MS) {
   const respond = (status, body, extra) => new Response(request.method === "HEAD" ? null : body, {
     status, headers: { ...headers, ...extra },
@@ -168,12 +243,17 @@ export async function handleReleaseRequest({ request, env }, fetcher = fetch, de
     if ((source && source !== "same-origin" && source !== "none") || (origin && origin !== url.origin)) {
       return respond(403, "Cross-origin release access is unavailable.");
     }
-    if (!env?.PLAYGROUND_PREBUILT_RELEASES) return respond(404, "Release delivery is disabled.");
     let registry;
-    try {
-      registry = readReleaseRegistry(env.PLAYGROUND_PREBUILT_RELEASES);
-    } catch {
-      return respond(503, "Approved release configuration is unavailable.");
+    if (env?.PLAYGROUND_PREBUILT_RELEASES) {
+      try {
+        registry = readReleaseRegistry(env.PLAYGROUND_PREBUILT_RELEASES);
+      } catch {
+        return respond(503, "Approved release configuration is unavailable.");
+      }
+    } else {
+      const target = await resolveApprovedTarget(env, url.origin);
+      if (!target) return respond(404, "Release delivery is disabled.");
+      registry = await discoverReleaseRegistry(target, env?.PLAYGROUND_RELEASE_READ_TOKEN, fetcher);
     }
     const json = value => respond(200, JSON.stringify(value), { "Content-Type": "application/json; charset=utf-8" });
     if (url.pathname === RELEASE_PATH || url.pathname === RELEASE_PATH + "/") {

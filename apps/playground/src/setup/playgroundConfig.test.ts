@@ -466,4 +466,25 @@ describe("Playground Configuration V1 (playground.json) Schema & Validation", ()
     });
     expect(bothKeysRejected.valid).toBe(false);
   });
+
+  it("validates prebuilt.sanitizeSql safe relative paths", () => {
+    const ok = validatePlaygroundConfig({
+      version: 1,
+      prebuilt: { sanitizeSql: "sanitize.sql" },
+    });
+    expect(ok.valid).toBe(true);
+    expect(ok.config?.prebuilt).toEqual({ sanitizeSql: "sanitize.sql" });
+
+    const traversal = validatePlaygroundConfig({
+      version: 1,
+      prebuilt: { sanitizeSql: "../escape.sql" },
+    });
+    expect(traversal.valid).toBe(false);
+
+    const absolute = validatePlaygroundConfig({
+      version: 1,
+      prebuilt: { sanitizeSql: "/tmp/sanitize.sql" },
+    });
+    expect(absolute.valid).toBe(false);
+  });
 });

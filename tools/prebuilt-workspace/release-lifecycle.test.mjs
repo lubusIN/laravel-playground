@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { applyRetention, deploymentReferences, planRetention, publishBundle, verifyReleaseDelivery } from "./release-lifecycle.mjs";
+import { applyRetention, deploymentReferences, findReusableRelease, planRetention, publishBundle, verifyPreparationRun, verifyReleaseDelivery } from "./release-lifecycle.mjs";
 
 const repository = "sample/app";
 const commit = "a".repeat(40);
@@ -207,4 +207,61 @@ test("failed publishing leaves the draft for review, with no activation or delet
   const { github, operations } = fakeGitHub(metadata, "upload");
   await assert.rejects(publishBundle(github, repository, artifact, approval), /Failed upload/);
   assert.deepEqual(operations.map(item => item[1]), ["POST", "POST"]);
+});
+
+test("findReusableRelease reuses newest valid immutable release for matching app and tooling revisions", () => {
+  const older = githubRelease(4);
+  const newer = githubRelease(9);
+  const differentTooling = {
+    ...githubRelease(11),
+    body: "Playground managed workspace release v1\n" + JSON.stringify({
+      ...manifest, preparationRun: "11", playgroundCommit: "d".repeat(40),
+    }),
+  };
+  const reused = findReusableRelease([older, ...unrelated, differentTooling, newer], {
+    repository, commit, playgroundCommit,
+  });
+  assert.ok(reused);
+  assert.equal(reused.key, key(9));
+  assert.equal(reused.releaseId, 9);
+  assert.equal(reused.assetId, 90);
+  assert.equal(findReusableRelease([differentTooling, ...unrelated], { repository, commit, playgroundCommit }), null);
+});
+
+test("verifyPreparationRun supports same-run one-click workflow provenance", async () => {
+  const github = async path => {
+    if (path === "") return { full_name: repository, default_branch: "main", visibility: "private" };
+    if (path === "/actions/runs/99") {
+      return {
+        id: 99, status: "in_progress", conclusion: null, event: "workflow_dispatch",
+        head_branch: "main", head_sha: commit,
+        repository: { full_name: repository }, head_repository: { full_name: repository },
+        referenced_workflows: [{ sha: playgroundCommit, path: `${tooling.repository}/.github/workflows/playground-prebuilt.yml@${playgroundCommit}` }],
+      };
+    }
+    throw new Error(`Unexpected path ${path}`);
+  };
+  await assert.rejects(verifyPreparationRun(github, repository, "99", tooling), /Expected a successful/);
+  const verified = await verifyPreparationRun(github, repository, "99", tooling, {
+    sameRun: true, workflowFile: "playground-prebuilt.yml",
+  });
+  assert.equal(verified.commit, commit);
+});
+
+test("requireCleanAudit blocks automatic publication when composer or npm audit fails", async () => {
+  const { artifact, metadata } = await publicationFixture();
+  const { github, operations } = fakeGitHub(metadata);
+  await assert.rejects(
+    publishBundle(github, repository, artifact, { ...approval, requireCleanAudit: true }),
+    /audit-status\.json/,
+  );
+  await writeFile(join(artifact.directory, "audit-status.json"), JSON.stringify({ composer: 1, npm: 0 }));
+  await assert.rejects(
+    publishBundle(github, repository, artifact, { ...approval, requireCleanAudit: true }),
+    /security audits failed/,
+  );
+  assert.deepEqual(operations, []);
+  await writeFile(join(artifact.directory, "audit-status.json"), JSON.stringify({ composer: 0, npm: 0 }));
+  const published = await publishBundle(github, repository, artifact, { ...approval, requireCleanAudit: true });
+  assert.equal(published.assetId, 100);
 });

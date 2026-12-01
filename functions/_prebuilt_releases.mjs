@@ -3,7 +3,14 @@ export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 export const RELEASE_KEY = /^playground-([a-f0-9]{40})-([1-9][0-9]{0,15})$/;
 export const REPOSITORY = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i;
 export const SHA256 = /^[a-f0-9]{64}$/;
+export const SOURCE_SHA = /^[a-f0-9]{40}$/;
+export const RUN_ID = /^[1-9][0-9]{0,15}$/;
+export const MANAGED_RELEASE_PREFIX = "Playground managed workspace release v1\n";
+export const MANAGED_BOT = "github-actions[bot]";
+export const ZIP_ASSET_NAME = "workspace.zip";
+export const DESCRIPTOR_ASSET_NAME = "workspace.json";
 export const isId = value => Number.isSafeInteger(value) && value > 0;
+export const tagFor = (source, run) => `playground-${source.commit}-${run}`;
 
 export function isRepository(value) {
   return typeof value === "string" && REPOSITORY.test(value) && !/\/\.{1,2}$/.test(value);
@@ -87,5 +94,28 @@ export async function readBoundedJson(response, maximumBytes) {
   } finally {
     void reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+}
+
+export function matchManagedRelease(release) {
+  if (!isId(release?.id) || release.draft || release.prerelease !== true || release.immutable !== true ||
+      release.author?.login !== MANAGED_BOT || !RELEASE_KEY.test(release.tag_name) ||
+      !release.body?.startsWith(MANAGED_RELEASE_PREFIX)) return null;
+  try {
+    const marker = JSON.parse(release.body.slice(MANAGED_RELEASE_PREFIX.length));
+    const source = preparedDescriptor(marker);
+    const zip = release.assets?.find(asset => asset.name === ZIP_ASSET_NAME && asset.state === "uploaded");
+    const descriptor = release.assets?.find(asset => asset.name === DESCRIPTOR_ASSET_NAME && asset.state === "uploaded");
+    if (tagFor(source, marker.preparationRun) !== release.tag_name || !RUN_ID.test(marker.preparationRun) ||
+        !SOURCE_SHA.test(marker.playgroundCommit) || !zip || !descriptor || release.assets.length !== 2 ||
+        !isId(zip.id) || zip.size !== source.archive.bytes || zip.digest !== `sha256:${source.archive.sha256}` ||
+        !isId(descriptor.size) || descriptor.size > 16_384 || !SHA256.test(descriptor.digest?.slice(7)) ||
+        !descriptor.digest.startsWith("sha256:") || !Number.isFinite(Date.parse(release.published_at))) return null;
+    return {
+      key: release.tag_name, id: release.id, assetId: zip.id, source, playgroundCommit: marker.playgroundCommit,
+      bytes: zip.size + descriptor.size, published: release.published_at,
+    };
+  } catch {
+    return null;
   }
 }

@@ -1,0 +1,309 @@
+name: Publish Playground workspace
+
+on:
+  workflow_call:
+    inputs:
+      cleanup:
+        description: Opt in to deleting retired releases beyond the retention target
+        type: boolean
+        default: false
+      retain:
+        description: Number of newest managed releases to retain per application (0 disables cleanup)
+        type: number
+        default: 3
+    secrets:
+      PLAYGROUND_TOOLING_READ_TOKEN:
+        description: Optional Contents-read token for a private Playground tooling repository
+        required: false
+      PLAYGROUND_IMMUTABILITY_READ_TOKEN:
+        description: Optional Administration-read token for pre-upload immutable release verification
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: playground-prebuilt-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+      archive_sha256: ${{ steps.prepare.outputs.archive_sha256 }}
+      release_key: ${{ steps.reuse.outputs.release_key }}
+      release_json: ${{ steps.reuse.outputs.release_json }}
+    steps:
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Require explicit distribution consent for non-private repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_DISTRIBUTION_APPROVED: ${{ vars.PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED }}
+        run: |
+          visibility="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
+          [[ "$visibility" == private || "$PUBLIC_DISTRIBUTION_APPROVED" == true ]] || {
+            echo "Set repository variable PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED=true after reviewing dependency and licensing terms." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
+          persist-credentials: false
+
+      - name: Reuse valid existing bundle for identical application and tooling revisions
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_COMMIT: ${{ github.sha }}
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          existing="$(node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs find-reusable)"
+          if [[ "$existing" != "null" && -n "$existing" ]]; then
+            key="$(node -e 'console.log(JSON.parse(process.argv[1]).key)' "$existing")"
+            {
+              echo "reused=true"
+              echo "release_key=$key"
+              echo "release_json<<EOF_RELEASE_JSON"
+              echo "$existing"
+              echo "EOF_RELEASE_JSON"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Reused existing Playground workspace release"
+              echo ""
+              echo "- **Release key:** \`$key\`"
+              echo "- **Application commit:** \`$APP_COMMIT\`"
+              echo "- **Tooling commit:** \`$TOOLING_SHA\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the application
+        if: steps.reuse.outputs.reused != 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .playground-app
+          persist-credentials: false
+
+      - name: Prepare, sanitize, and validate workspace in a clean Linux container
+        id: prepare
+        if: steps.reuse.outputs.reused != 'true'
+        shell: bash
+        run: |
+          test "$(git -C .playground-app rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/playground-source" "$RUNNER_TEMP/prebuilt"
+          git -C .playground-app archive "$GITHUB_SHA" | tar -xf - -C "$RUNNER_TEMP/playground-source"
+          docker build --tag playground-bundle:ci .playground-tools/tools/prebuilt-workspace
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/.playground-tools/tools/prebuilt-workspace,dst=/tools,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/playground-source,dst=/source,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/prebuilt,dst=/output" \
+            playground-bundle:ci bash /tools/build-linux.sh /source /output "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          for file in workspace.zip workspace.json inventory.json composer-audit.json npm-audit.json audit-status.json; do
+            path="$RUNNER_TEMP/prebuilt/$file"
+            test -f "$path" && test ! -L "$path" || exit 1
+          done
+          node -e '
+            const status = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/prebuilt/audit-status.json", "utf8"));
+            if (status.composer !== 0 || status.npm !== 0) {
+              console.error("Automatic publication blocked: dependency audits failed (composer=" + status.composer + ", npm=" + status.npm + "). Resolve advisories or use the manual approval workflow.");
+              process.exit(1);
+            }
+          '
+          archive_sha256="$(sha256sum "$RUNNER_TEMP/prebuilt/workspace.zip" | awk '{print $1}')"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js for browser verification
+        if: steps.reuse.outputs.reused != 'true'
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '22.21.1'
+
+      - name: Verify prepared application in the production-shaped Playground build
+        if: steps.reuse.outputs.reused != 'true'
+        working-directory: .playground-tools
+        env:
+          VITE_PLAYGROUND_MODE: dedicated
+          VITE_PLAYGROUND_REPOSITORY: ${{ github.repository }}
+          VITE_PLAYGROUND_REF: ${{ github.sha }}
+          VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW: 'true'
+          VITE_PLAYGROUND_PREBUILT_ACTIVATION: 'true'
+          PLAYGROUND_ORIGIN: http://127.0.0.1:43980
+        run: |
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm -C apps/playground exec playwright install --with-deps chromium
+          NODE_ENV=production corepack pnpm -C apps/playground exec vite build --outDir "$RUNNER_TEMP/playground-dist"
+          corepack pnpm -C apps/playground exec vite preview \
+            --host 127.0.0.1 --port 43979 --strictPort --outDir "$RUNNER_TEMP/playground-dist" &
+          server=$!
+          node tools/prebuilt-workspace/local-release-preview.mjs http://127.0.0.1:43979 43980 "$RUNNER_TEMP/prebuilt" &
+          bridge=$!
+          trap 'kill "$server" "$bridge" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused \
+            "$PLAYGROUND_ORIGIN/__prebuilt_release__" > /dev/null
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 \
+            "$PLAYGROUND_ORIGIN/" > /dev/null
+          node tools/prebuilt-workspace/verify.mjs --prepared-smoke
+
+      - name: Upload internal temporary workspace artifact
+        if: steps.reuse.outputs.reused != 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: playground-workspace-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/prebuilt/workspace.zip
+            ${{ runner.temp }}/prebuilt/workspace.json
+            ${{ runner.temp }}/prebuilt/inventory.json
+            ${{ runner.temp }}/prebuilt/composer-audit.json
+            ${{ runner.temp }}/prebuilt/npm-audit.json
+            ${{ runner.temp }}/prebuilt/audit-status.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.reused != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      release_key: ${{ steps.publish.outputs.release_key }}
+      release_json: ${{ steps.publish.outputs.release_json }}
+    steps:
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
+          persist-credentials: false
+
+      - name: Download internal temporary workspace artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          repository: ${{ github.repository }}
+          name: playground-workspace-${{ github.run_id }}
+          path: ${{ runner.temp }}/bundle
+
+      - name: Publish immutable prerelease
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_IMMUTABILITY_READ_TOKEN: ${{ secrets.PLAYGROUND_IMMUTABILITY_READ_TOKEN }}
+          ARTIFACT_RUN: ${{ github.run_id }}
+          SAME_RUN: 'true'
+          WORKFLOW_FILE: playground-prebuilt.yml
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+          ARTIFACT_DIR: ${{ runner.temp }}/bundle
+          EXPECTED_SHA: ${{ needs.prepare.outputs.archive_sha256 }}
+          APPROVED_SHA: ${{ needs.prepare.outputs.archive_sha256 }}
+          PUBLIC_DISTRIBUTION_APPROVED: ${{ vars.PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED }}
+          EXECUTE_RELEASE_CHANGE: 'true'
+        run: |
+          published="$(node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs publish)"
+          key="$(node -e 'console.log(JSON.parse(process.argv[1]).key)' "$published")"
+          echo "release_key=$key" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_json<<EOF_RELEASE_JSON"
+            echo "$published"
+            echo "EOF_RELEASE_JSON"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published Playground workspace prerelease"
+            echo ""
+            echo "- **Release key:** \`$key\`"
+            echo "- **SHA-256:** \`$EXPECTED_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    needs: [prepare, publish]
+    if: always() && (needs.prepare.outputs.reused == 'true' || needs.publish.result == 'success') && (inputs.cleanup == true || vars.PLAYGROUND_RELEASE_CLEANUP_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Require an exact tooling revision
+        env:
+          TOOLING_REF: ${{ job.workflow_ref }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ && "$TOOLING_REF" == *@"$TOOLING_SHA" ]] || {
+            echo "Call the reusable workflow at its full commit SHA." >&2
+            exit 1
+          }
+
+      - name: Check out pinned Playground tooling
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.PLAYGROUND_TOOLING_READ_TOKEN || github.token }}
+          path: .playground-tools
+          persist-credentials: false
+
+      - name: Retain latest releases while protecting active and rollback versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIVE_RELEASE: ${{ needs.publish.outputs.release_key || needs.prepare.outputs.release_key }}
+          RETAIN: ${{ inputs.retain }}
+          PLAYGROUND_DEPLOYMENT_ORIGINS: ${{ vars.PLAYGROUND_DEPLOYMENT_ORIGINS }}
+          PLAYGROUND_PROTECTED_RELEASES: ${{ vars.PLAYGROUND_PROTECTED_RELEASES || '[]' }}
+          EXECUTE_RELEASE_CHANGE: 'true'
+        run: |
+          if [[ -z "$PLAYGROUND_DEPLOYMENT_ORIGINS" ]]; then
+            echo "Skipping cleanup: set repository variable PLAYGROUND_DEPLOYMENT_ORIGINS to verify active and rollback releases before deleting older releases."
+            exit 0
+          fi
+          plan="$(node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs plan)"
+          plan_sha256="$(node -e 'console.log(JSON.parse(process.argv[1]).id)' "$plan")"
+          eligible="$(node -e 'console.log(JSON.parse(process.argv[1]).eligible.length)' "$plan")"
+          skipped="$(node -e 'console.log(JSON.parse(process.argv[1]).skipped || "")' "$plan")"
+          if [[ -n "$skipped" ]]; then
+            echo "Retention skipped: $skipped"
+            exit 0
+          fi
+          if [[ "$eligible" -eq 0 ]]; then
+            echo "No retired releases eligible for deletion (retaining latest $RETAIN + active/rollback/protected)."
+            exit 0
+          fi
+          APPROVED_PLAN="$plan_sha256" node .playground-tools/tools/prebuilt-workspace/release-lifecycle.mjs cleanup
+
