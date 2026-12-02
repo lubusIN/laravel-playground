@@ -43,7 +43,13 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
   const options = { signal, cache: "no-store", redirect: "error" } as const;
   const inventory = await fetch(new URL(RELEASE_PATH, origin), options);
   if (inventory.status === 404) return null;
-  if (!inventory.ok || !inventory.headers.get("content-type")?.includes("application/json")) {
+  if (!inventory.ok) {
+    const detail = (await inventory.text().catch(() => "")).trim().slice(0, 200);
+    throw new Error(detail
+      ? `Approved release discovery failed (HTTP ${inventory.status}): ${detail}`
+      : `Approved release discovery failed (HTTP ${inventory.status}).`);
+  }
+  if (!inventory.headers.get("content-type")?.includes("application/json")) {
     throw new Error("Approved release data is unavailable.");
   }
   const registry = await inventory.json();

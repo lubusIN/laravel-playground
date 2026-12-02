@@ -456,3 +456,50 @@ test("public API-free release catalog delivery rejects redirects, missing catalo
   assert.equal(pinnedMissing.status, 404);
   assert.equal(await pinnedMissing.text(), "Release v3.0.0 does not include Playground workspace assets.");
 });
+
+test("retries transient upstream fetch failures and never falls back to stale cache on verification failures", async () => {
+  resetDiscoveryCache();
+  const env = {
+    ASSETS: {
+      fetch: async () => Response.json({
+        mode: "dedicated",
+        repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+        ref: "v3.0.0",
+        releaseTracking: "pinned",
+        prebuiltActivation: true,
+        toolingRepository: "lubusIN/laravel-playground",
+      }),
+    },
+  };
+  let attempts = 0;
+  const retryRes = await handleReleaseRequest({ request: new Request(base), env }, () => {
+    attempts += 1;
+    if (attempts === 1) throw new TypeError("Network connection lost");
+    if (attempts === 2) return new Response("bad gateway", { status: 502 });
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(attempts, 3);
+  assert.equal(retryRes.status, 404);
+  assert.equal(await retryRes.text(), "Release v3.0.0 does not include Playground workspace assets.");
+
+  // Verification failures must never be retried or masked as transient.
+  resetDiscoveryCache();
+  let verifyAttempts = 0;
+  const badAttRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
+    const u = String(url);
+    if (u.endsWith("/workspace.json")) {
+      return Response.json({
+        version: 1, repository: "sample/app", commit, php: "8.4", extensions: ["intl"],
+        prepared: { database: true, frontend: true }, archive: { bytes: bytes.length, sha256 },
+      });
+    }
+    if (u.endsWith("/workspace.zip.sigstore.json")) {
+      verifyAttempts += 1;
+      return Response.json({ mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json" });
+    }
+    throw new Error(`Unexpected fetch ${u}`);
+  });
+  assert.equal(verifyAttempts, 1);
+  assert.equal(badAttRes.status, 502);
+  assert.equal(await badAttRes.text(), "Release attestation verification failed.");
+});

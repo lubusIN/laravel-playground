@@ -71,6 +71,13 @@ describe("normal launcher release approval", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("surfaces HTTP status and server detail when /__prebuilt_release__ fails", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response("Upstream release provider request failed.", { status: 502 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(fetchActivePreparedRelease(revision, origin, new AbortController().signal))
+      .rejects.toThrow("Approved release discovery failed (HTTP 502): Upstream release provider request failed.");
+  });
+
   it("supports VITE_PLAYGROUND_RELEASE_TRACKING=latest without a pre-configured commit SHA", async () => {
     vi.stubEnv("VITE_PLAYGROUND_MODE", "dedicated");
     vi.stubEnv("VITE_PLAYGROUND_REPOSITORY", prepared.repository);

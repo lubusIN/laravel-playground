@@ -3256,6 +3256,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       }
       if (tryPrepared) {
         const controller = new AbortController();
+        let preparedFailureMessage: string | null = null;
         setPreparedAbort(controller);
         setGitHubLauncherStepMsg("Checking for an approved workspace…");
         try {
@@ -3271,7 +3272,11 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
               setGitHubLauncherStepMsg("Restoring and verifying the prepared workspace…");
               setGitHubLauncherProgress(null);
             },
-            error => appendLauncherLog(`Prepared workspace skipped: ${error instanceof Error ? error.message : String(error)}`),
+            error => {
+              const msg = error instanceof Error ? error.message : String(error);
+              preparedFailureMessage = msg;
+              appendLauncherLog(`Prepared workspace skipped: ${msg}`);
+            },
             { recoverProjectId },
           );
         } finally {
@@ -3310,7 +3315,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           throw new Error("GitHub resolved a revision other than the trusted deployment pin.");
         }
         if (hostedTrust && (trackingLatest || isReleaseTagPin) && !resolution) {
-          throw new Error("No approved prebuilt release is available for this trusted deployment.");
+          throw new Error(preparedFailureMessage || "No approved prebuilt release is available for this trusted deployment.");
         }
         if (!prepared && !savedProject) setGitHubLauncherStages(initialStages);
       }

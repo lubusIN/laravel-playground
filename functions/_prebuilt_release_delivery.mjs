@@ -11,13 +11,13 @@ import { verifyAttestationBundle } from "./_sigstore_verify.mjs";
 const MAX_BODY_TIME_MS = 60_000;
 const MAX_ACTIVE_DOWNLOADS = 4;
 const DISCOVERY_CACHE_TTL_MS = 60_000;
+const STALE_CACHE_TTL_MS = 300_000;
+const TRANSIENT_RETRY_DELAYS_MS = [150, 350];
 let activeDownloads = 0;
 const discoveryCache = new Map();
-const discoveryInFlight = new Map();
 
 export function resetDiscoveryCache() {
   discoveryCache.clear();
-  discoveryInFlight.clear();
 }
 const headers = {
   "Cache-Control": "no-store, no-transform",
@@ -31,10 +31,49 @@ const zipHeaders = {
 };
 
 class DeliveryError extends Error {
-  constructor(status, message) {
+  constructor(status, message, { transient = false } = {}) {
     super(message);
     this.status = status;
+    this.transient = transient;
   }
+}
+
+function getSharedCache() {
+  try {
+    return typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRateLimitResponse(response) {
+  return response.status === 429 || (response.status === 403 &&
+    (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")));
+}
+
+async function fetchWithTransientRetry(url, options, fetcher, { callerSignal = null } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= TRANSIENT_RETRY_DELAYS_MS.length; attempt += 1) {
+    if (callerSignal?.aborted) throw callerSignal.reason;
+    try {
+      const response = await fetcher(url, options);
+      if ([502, 503, 504].includes(response.status) && !isRateLimitResponse(response) &&
+          attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+        discard(response);
+        await new Promise(resolve => setTimeout(resolve, TRANSIENT_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      if (callerSignal?.aborted) throw error;
+      lastError = error;
+      if (attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+        await new Promise(resolve => setTimeout(resolve, TRANSIENT_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+    }
+  }
+  throw new DeliveryError(502, "Upstream release provider request failed.", { transient: true });
 }
 
 function discard(response) {
@@ -45,11 +84,14 @@ function checkedStatus(response) {
   if (response.status === 404 || response.status === 410) {
     throw new DeliveryError(404, "Release asset is unavailable.");
   }
-  if (response.status === 429 || (response.status === 403 &&
-      (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
-    throw new DeliveryError(503, "Release provider rate limited the request.");
+  if (isRateLimitResponse(response)) {
+    throw new DeliveryError(503, "Release provider rate limited the request.", { transient: true });
   }
-  if (response.status !== 200) throw new DeliveryError(502, "Release provider did not return the expected asset.");
+  if (response.status !== 200) {
+    throw new DeliveryError(502, "Release provider did not return the expected asset.", {
+      transient: [500, 502, 503, 504].includes(response.status),
+    });
+  }
 }
 
 function assetRedirect(response) {
@@ -70,27 +112,27 @@ async function getUpstream(release, token, signal, fetcher) {
   const publicHeaders = { Accept: "application/octet-stream", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
   let response;
   if (release.manifestVerified) {
-    response = await fetcher(releaseAssetBrowserUrl(release.releaseRepository, release.tag, ZIP_ASSET_NAME), {
+    response = await fetchWithTransientRetry(releaseAssetBrowserUrl(release.releaseRepository, release.tag, ZIP_ASSET_NAME), {
       ...options,
       headers: publicHeaders,
-    });
+    }, fetcher, { callerSignal: signal });
   } else {
     const api = new URL(releaseAssetPath(release), "https://api.github.com");
-    response = await fetcher(api, { ...options, headers: {
+    response = await fetchWithTransientRetry(api, { ...options, headers: {
       ...publicHeaders, "X-GitHub-Api-Version": "2022-11-28",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    } });
+    } }, fetcher, { callerSignal: signal });
     const type = response.headers.get("Content-Type") ?? "";
     if (response.status === 200 && /(?:application\/json|\+json)(?:;|$)/i.test(type)) {
       // Anonymous GitHub calls may return asset metadata instead of binary content.
       if (!matchesAsset(await readBoundedJson(response, 16_384), release)) {
         throw new DeliveryError(502, "Release provider metadata differs from the approved asset.");
       }
-      response = await fetcher(releaseBrowserUrl(release), { ...options, headers: publicHeaders });
+      response = await fetchWithTransientRetry(releaseBrowserUrl(release), { ...options, headers: publicHeaders }, fetcher, { callerSignal: signal });
     }
   }
   if ([301, 302, 303, 307, 308].includes(response.status)) {
-    response = await fetcher(assetRedirect(response), { ...options, headers: publicHeaders });
+    response = await fetchWithTransientRetry(assetRedirect(response), { ...options, headers: publicHeaders }, fetcher, { callerSignal: signal });
   }
   try {
     checkedStatus(response);
@@ -219,7 +261,7 @@ async function resolveApprovedTarget(env, requestUrl) {
 }
 
 async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
-  const response = await fetcher(new URL(path, "https://api.github.com"), {
+  const response = await fetchWithTransientRetry(new URL(path, "https://api.github.com"), {
     method: "GET",
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
@@ -229,7 +271,7 @@ async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
       "X-GitHub-Api-Version": "2022-11-28",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-  });
+  }, fetcher);
   if (response.status >= 300 && response.status < 400) {
     discard(response);
     throw new DeliveryError(502, "Unexpected release discovery redirect.");
@@ -238,14 +280,15 @@ async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
     discard(response);
     return null;
   }
-  if (response.status === 429 || (response.status === 403 &&
-      (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
+  if (isRateLimitResponse(response)) {
     discard(response);
-    throw new DeliveryError(503, "Release provider rate limited the request.");
+    throw new DeliveryError(503, "Release provider rate limited the request.", { transient: true });
   }
   if (!response.ok) {
     discard(response);
-    throw new DeliveryError(502, "Release discovery failed.");
+    throw new DeliveryError(502, "Release discovery failed.", {
+      transient: [500, 502, 503, 504].includes(response.status),
+    });
   }
   return readBoundedJson(response, maxBytes);
 }
@@ -319,6 +362,9 @@ async function readBoundedBytes(response, maxBytes) {
       }
       chunks.push(value);
     }
+  } catch (error) {
+    if (error instanceof DeliveryError) throw error;
+    throw new DeliveryError(502, "Upstream release asset stream was interrupted.", { transient: true });
   } finally {
     reader.releaseLock();
   }
@@ -355,12 +401,12 @@ function releaseTagFromLatestRedirect(location, repository, filename) {
 
 async function fetchPublicReleaseFile(initialUrl, repository, filename, maxBytes, fetcher, { allowLatestRedirect = false } = {}) {
   const publicHeaders = { Accept: "application/json", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
-  let response = await fetcher(initialUrl, {
+  let response = await fetchWithTransientRetry(initialUrl, {
     method: "GET",
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
     headers: publicHeaders,
-  });
+  }, fetcher);
   let resolvedTag = null;
   if (allowLatestRedirect && [301, 302, 303, 307, 308].includes(response.status)) {
     const location = response.headers.get("Location") ?? "";
@@ -378,20 +424,20 @@ async function fetchPublicReleaseFile(initialUrl, repository, filename, maxBytes
       throw new DeliveryError(502, "Unexpected release discovery redirect.");
     }
     resolvedTag = parsed.tag;
-    response = await fetcher(parsed.url, {
+    response = await fetchWithTransientRetry(parsed.url, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
       headers: publicHeaders,
-    });
+    }, fetcher);
   }
   if ([301, 302, 303, 307, 308].includes(response.status)) {
-    response = await fetcher(assetRedirect(response), {
+    response = await fetchWithTransientRetry(assetRedirect(response), {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
       headers: publicHeaders,
-    });
+    }, fetcher);
   }
   if (response.status >= 300 && response.status < 400) {
     discard(response);
@@ -551,34 +597,73 @@ async function fetchCatalogRegistry(target, fetcher) {
   return { active: verified.key, previous: null, releases };
 }
 
-async function discoverReleaseRegistry(target, token, fetcher) {
-  const cacheKey = `${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.tag || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
-  const cached = discoveryCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+async function readCachedDiscovery(cacheKey) {
+  const mem = discoveryCache.get(cacheKey);
+  if (mem) return mem;
+  const shared = getSharedCache();
+  if (!shared) return null;
+  try {
+    const hit = await shared.match(`https://playground-cache.internal/__prebuilt_release_discovery__/v1/${encodeURIComponent(cacheKey)}`);
+    if (!hit) return null;
+    const payload = await hit.json();
+    if (!payload || !Number.isFinite(payload.cachedAt) || !Array.isArray(payload.entries)) return null;
+    const restored = {
+      cachedAt: payload.cachedAt,
+      registry: { active: payload.active ?? null, previous: payload.previous ?? null, releases: new Map(payload.entries) },
+    };
+    discoveryCache.set(cacheKey, restored);
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedDiscovery(cacheKey, registry) {
+  const cachedAt = Date.now();
+  const entry = { cachedAt, registry };
+  discoveryCache.set(cacheKey, entry);
+  const shared = getSharedCache();
+  if (!shared) return;
+  try {
+    const body = JSON.stringify({
+      cachedAt,
+      active: registry.active ?? null,
+      previous: registry.previous ?? null,
+      entries: [...registry.releases.entries()],
+    });
+    await shared.put(
+      `https://playground-cache.internal/__prebuilt_release_discovery__/v1/${encodeURIComponent(cacheKey)}`,
+      new Response(body, {
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${Math.floor(STALE_CACHE_TTL_MS / 1000)}`,
+        },
+      }),
+    );
+  } catch {
+    // Ignore edge cache write failures; verified in-memory registry remains valid.
+  }
+}
+
+async function discoverReleaseRegistry(target, token, fetcher, deploymentOrigin = "") {
+  const cacheKey = `${deploymentOrigin}:${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.tag || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
+  const now = Date.now();
+  const cached = await readCachedDiscovery(cacheKey);
+  if (cached && now - cached.cachedAt < DISCOVERY_CACHE_TTL_MS) {
     return cached.registry;
   }
-  let pending = discoveryInFlight.get(cacheKey);
-  if (!pending) {
-    pending = (async () => {
-      try {
-        const registry = token
-          ? await fetchDiscoveredRegistry(target, token, fetcher)
-          : await fetchCatalogRegistry(target, fetcher);
-        discoveryCache.set(cacheKey, { registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-        return registry;
-      } catch (error) {
-        if (error instanceof DeliveryError && error.status === 503 && cached?.registry) {
-          discoveryCache.set(cacheKey, { registry: cached.registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
-          return cached.registry;
-        }
-        throw error;
-      } finally {
-        discoveryInFlight.delete(cacheKey);
-      }
-    })();
-    discoveryInFlight.set(cacheKey, pending);
+  try {
+    const registry = token
+      ? await fetchDiscoveredRegistry(target, token, fetcher)
+      : await fetchCatalogRegistry(target, fetcher);
+    await writeCachedDiscovery(cacheKey, registry);
+    return registry;
+  } catch (error) {
+    if (error instanceof DeliveryError && error.transient && cached && (now - cached.cachedAt < STALE_CACHE_TTL_MS)) {
+      return cached.registry;
+    }
+    throw error;
   }
-  return pending;
 }
 
 export async function handleReleaseRequest({ request, env }, fetcher = fetch, deadline = MAX_BODY_TIME_MS) {
@@ -610,7 +695,7 @@ export async function handleReleaseRequest({ request, env }, fetcher = fetch, de
     } else {
       const target = await resolveApprovedTarget(env, url.origin);
       if (!target) return respond(404, "Release delivery is disabled.");
-      registry = await discoverReleaseRegistry(target, env?.PLAYGROUND_RELEASE_READ_TOKEN, fetcher);
+      registry = await discoverReleaseRegistry(target, env?.PLAYGROUND_RELEASE_READ_TOKEN, fetcher, url.origin);
     }
     const json = value => respond(200, JSON.stringify(value), { "Content-Type": "application/json; charset=utf-8" });
     if (url.pathname === RELEASE_PATH || url.pathname === RELEASE_PATH + "/") {
