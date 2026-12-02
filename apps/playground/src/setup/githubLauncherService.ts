@@ -31,6 +31,7 @@ export interface GitHubRepoResolution {
   commitSha: string;
   defaultBranch: string;
   description?: string;
+  verifiedReleaseKey?: string;
 }
 
 export interface LaravelPlaygroundConfig {

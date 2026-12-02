@@ -638,7 +638,12 @@ async function create(): Promise<PlaygroundApi> {
           : null;
         const trustedPreviewRevision = binding === trustedWorkspace &&
           owner && binding && owner.projectId === binding.projectId && owner.sessionId === binding.sessionId
-          ? { owner: binding.owner, repo: binding.repo, commitSha: binding.commitSha }
+          ? {
+              owner: binding.owner,
+              repo: binding.repo,
+              commitSha: binding.commitSha,
+              ...(binding.verifiedReleaseKey ? { verifiedReleaseKey: binding.verifiedReleaseKey } : {}),
+            }
           : undefined;
         if (requestScope === scopeValue) respond(result, trustedPreviewRevision);
         else rejectRetiredScope();

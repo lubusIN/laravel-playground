@@ -3121,6 +3121,9 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
               commitSha: savedLatestProject.gitHubRepo.commitSha,
               ref: savedLatestProject.gitHubRepo.ref || savedLatestProject.gitHubRepo.commitSha,
               defaultBranch: savedLatestProject.gitHubRepo.ref || "main",
+              ...(savedLatestProject.gitHubRepo.verifiedReleaseKey
+                ? { verifiedReleaseKey: savedLatestProject.gitHubRepo.verifiedReleaseKey }
+                : {}),
             }
           : null;
       let resolutionError: unknown = null;
@@ -3285,6 +3288,9 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
             commitSha: resolvedCommit,
             ref: savedProject?.gitHubRepo?.ref || resolvedCommit,
             defaultBranch: savedProject?.gitHubRepo?.ref || resolvedCommit,
+            ...(savedProject?.gitHubRepo?.verifiedReleaseKey
+              ? { verifiedReleaseKey: savedProject.gitHubRepo.verifiedReleaseKey }
+              : {}),
           };
           setGitHubLauncherResolution(resolution);
         }
