@@ -93,6 +93,34 @@ describe("normal launcher release approval", () => {
     expect(result?.release.commit).toBe(prepared.commit);
     expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${key}/workspace.json`);
   });
+
+  it("supports application release tags (e.g. v3.2.0) in both latest and pinned modes", async () => {
+    const appTag = "v3.2.0";
+    const attestationSha256 = "f".repeat(64);
+    const appIdentity = { key: appTag, tag: appTag, attestationSha256, releaseRepository: prepared.repository };
+    const appDescriptor = { ...prepared, ...appIdentity, archive: { url: "./workspace.zip", bytes: 42, sha256: "b".repeat(64) } };
+
+    vi.stubEnv("VITE_PLAYGROUND_MODE", "dedicated");
+    vi.stubEnv("VITE_PLAYGROUND_REPOSITORY", prepared.repository);
+    vi.stubEnv("VITE_PLAYGROUND_REF", appTag);
+    vi.stubEnv("VITE_PLAYGROUND_RELEASE_TRACKING", "pinned");
+    vi.stubEnv("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN", origin);
+    vi.stubEnv("VITE_PLAYGROUND_PREBUILT_ACTIVATION", "true");
+    expect(canActivatePreparedWorkspace({ owner: "owner", repo: "app", commitSha: "" }, new URL(origin))).toBe(true);
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ version: 1, active: appTag, releases: [appIdentity] }))
+      .mockResolvedValueOnce(Response.json(appDescriptor));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await fetchActivePreparedRelease(
+      { owner: "owner", repo: "app", commitSha: "" },
+      origin,
+      new AbortController().signal,
+    );
+    expect(result?.key).toBe(appTag);
+    expect(result?.release.commit).toBe(prepared.commit);
+    expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${appTag}/workspace.json`);
+  });
 });
 
 describe("prebuilt workspace experiment", () => {

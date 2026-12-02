@@ -638,18 +638,23 @@ export async function verifyAttestationBundle(bundleInput, expected, trustedRoot
   if (statement?._type !== "https://in-toto.io/Statement/v1" || !Array.isArray(statement.subject)) {
     throw new Error("Invalid in-toto attestation statement.");
   }
-  const expectedSha = expected.archiveSha256.toLowerCase();
-  const subjectMatch = statement.subject.some(item =>
-    item?.digest?.sha256?.toLowerCase() === expectedSha &&
-    (!expected.archiveName || item?.name === expected.archiveName),
-  );
-  if (!subjectMatch) throw new Error("Attestation subject digest mismatch.");
+  const expectedSubjects = Array.isArray(expected.subjects) && expected.subjects.length > 0
+    ? expected.subjects
+    : [{ name: expected.archiveName, sha256: expected.archiveSha256 }];
+  for (const req of expectedSubjects) {
+    const reqSha = req.sha256.toLowerCase();
+    const matched = statement.subject.some(item =>
+      item?.digest?.sha256?.toLowerCase() === reqSha &&
+      (!req.name || item?.name === req.name),
+    );
+    if (!matched) throw new Error("Attestation subject digest mismatch.");
+  }
 
   return {
     verifiedAt: new Date(verifiedTimeMs).toISOString(),
     repository: expected.repository,
     commit: fulcio.sourceRepositoryDigest || expected.commit,
     buildSignerUri: fulcio.buildSignerUri,
-    archiveSha256: expectedSha,
+    archiveSha256: expectedSubjects[0].sha256.toLowerCase(),
   };
 }

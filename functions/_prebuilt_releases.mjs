@@ -10,10 +10,14 @@ export const MANAGED_BOT = "github-actions[bot]";
 export const ZIP_ASSET_NAME = "workspace.zip";
 export const DESCRIPTOR_ASSET_NAME = "workspace.json";
 export const ATTESTATION_ASSET_NAME = "workspace.zip.sigstore.json";
+export const CATALOG_ASSET_NAME = "playground-releases.json";
+export const CATALOG_SCHEMA_VERSION = 1;
+export const RELEASE_TAG = /^[a-z0-9][a-z0-9._+-]{0,120}$/i;
 export const MANIFEST_BRANCH = "playground-releases";
 export const MANIFEST_FILE = "latest.json";
 export const MANIFEST_VERSION = 1;
 export const MAX_ATTESTATION_BYTES = 256 * 1024;
+export const MAX_CATALOG_BYTES = 64 * 1024;
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const DEFAULT_TOOLING_REPOSITORY = "lubusIN/laravel-playground";
 export const TRUSTED_PREBUILT_WORKFLOWS = ["playground-prebuilt.yml", "prebuilt-workspace.yml"];
@@ -158,13 +162,50 @@ export function isTrustedRunProvenance(repoMeta, run, { repository, commit, prep
     );
 }
 
+export function isReleaseTag(value) {
+  return typeof value === "string" && RELEASE_TAG.test(value) && !value.includes("..");
+}
+
+export function catalogLatestBrowserUrl(repository) {
+  if (!isRepository(repository)) throw new Error("Invalid catalog repository.");
+  return `https://github.com/${repository}/releases/latest/download/${CATALOG_ASSET_NAME}`;
+}
+
 export function releaseAssetBrowserUrl(repository, tag, filename) {
-  if (!isRepository(repository) || !RELEASE_KEY.test(tag)) {
+  if (!isRepository(repository) || !isReleaseTag(tag)) {
     throw new Error("Invalid release asset coordinates.");
   }
-  const allowed = [ZIP_ASSET_NAME, DESCRIPTOR_ASSET_NAME, ATTESTATION_ASSET_NAME];
+  const allowed = [ZIP_ASSET_NAME, DESCRIPTOR_ASSET_NAME, ATTESTATION_ASSET_NAME, CATALOG_ASSET_NAME];
   if (!allowed.includes(filename)) throw new Error("Unsupported release asset filename.");
   return `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${filename}`;
+}
+
+export function parseReleaseCatalog(rawOrObject) {
+  let input = rawOrObject;
+  if (typeof rawOrObject === "string") {
+    if (rawOrObject.length > MAX_CATALOG_BYTES) throw new Error("Release catalog too large.");
+    input = JSON.parse(rawOrObject);
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      input.schemaVersion !== CATALOG_SCHEMA_VERSION ||
+      !Array.isArray(input.versions) || input.versions.length === 0 || input.versions.length > 100) {
+    throw new Error("Invalid release catalog.");
+  }
+  const seen = new Set();
+  const versions = [];
+  for (const tag of input.versions) {
+    if (!isReleaseTag(tag) || seen.has(tag)) throw new Error("Invalid release catalog version.");
+    seen.add(tag);
+    versions.push(tag);
+  }
+  if (!isReleaseTag(input.default) || !seen.has(input.default)) {
+    throw new Error("Invalid release catalog default version.");
+  }
+  return {
+    schemaVersion: CATALOG_SCHEMA_VERSION,
+    default: input.default,
+    versions,
+  };
 }
 
 export function manifestRawUrl(repository) {

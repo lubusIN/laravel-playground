@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import { open, readFile } from "node:fs/promises";
+import { open, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  ATTESTATION_ASSET_NAME, DESCRIPTOR_ASSET_NAME, isId, isRepository, MANAGED_RELEASE_PREFIX,
+  ATTESTATION_ASSET_NAME, CATALOG_ASSET_NAME, CATALOG_SCHEMA_VERSION,
+  DESCRIPTOR_ASSET_NAME, isId, isReleaseTag, isRepository, MANAGED_RELEASE_PREFIX,
   MANIFEST_BRANCH, MANIFEST_FILE, MANIFEST_VERSION, matchManagedRelease, MAX_ARCHIVE_BYTES,
-  MAX_ATTESTATION_BYTES, parseReleaseManifest, preparedDescriptor, readBoundedJson,
-  RELEASE_KEY, RELEASE_PATH, RUN_ID, SHA256, SOURCE_SHA, tagFor, ZIP_ASSET_NAME,
+  MAX_ATTESTATION_BYTES, MAX_CATALOG_BYTES, parseReleaseCatalog, parseReleaseManifest,
+  preparedDescriptor, readBoundedJson, RELEASE_KEY, RELEASE_PATH, RUN_ID, SHA256,
+  SOURCE_SHA, tagFor, ZIP_ASSET_NAME,
 } from "../../functions/_prebuilt_releases.mjs";
 
 const sha256 = value => createHash("sha256").update(value).digest("hex");
@@ -148,7 +150,7 @@ export function githubApi(repository, token, fetcher = fetch) {
 }
 
 export async function verifyPreparationRun(github, repository, runId, tooling, options = {}) {
-  const { sameRun = false, workflowFile = "prebuilt-workspace.yml" } = options;
+  const { sameRun = false, workflowFile = "prebuilt-workspace.yml", allowReleaseEvents = false } = options;
   if (!RUN_ID.test(runId)) throw new Error("Supply a numeric preparation run ID.");
   if (!isRepository(tooling?.repository) || !SOURCE_SHA.test(tooling.sha)) {
     throw new Error("An exact Playground tooling revision is required.");
@@ -159,10 +161,14 @@ export async function verifyPreparationRun(github, repository, runId, tooling, o
   const validStatus = sameRun
     ? (run.status === "in_progress" && run.conclusion !== "failure" && run.conclusion !== "cancelled")
     : run.conclusion === "success";
+  const validEvent = allowReleaseEvents
+    ? ["workflow_dispatch", "release", "push"].includes(run.event)
+    : run.event === "workflow_dispatch";
+  const validBranch = run.event === "workflow_dispatch" ? run.head_branch === repo.default_branch : true;
   if (repo.full_name?.toLowerCase() !== caller || run.repository?.full_name?.toLowerCase() !== caller ||
       run.id !== Number(runId) ||
-      !validStatus || run.event !== "workflow_dispatch" ||
-      run.head_branch !== repo.default_branch || run.head_repository?.full_name?.toLowerCase() !== caller ||
+      !validStatus || !validEvent || !validBranch ||
+      run.head_repository?.full_name?.toLowerCase() !== caller ||
       !SOURCE_SHA.test(run.head_sha) || !run.referenced_workflows?.some(
         workflow => workflow.sha === tooling.sha && workflow.path?.toLowerCase() === reusable,
       )) {
@@ -204,7 +210,10 @@ export async function publishBundle(github, repository, artifact, {
       );
     }
   }
-  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling, verifyOptions);
+  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling, {
+    ...verifyOptions,
+    allowReleaseEvents: true,
+  });
   if (visibility !== "private" && publicDistributionApproved !== true) {
     throw new Error("Non-private release distribution requires dependency and licensing approval.");
   }
@@ -435,6 +444,173 @@ async function listReleases(github) {
   throw new Error("Cannot verify a complete release inventory.");
 }
 
+export function buildReleaseCatalog({ releaseTag, currentCatalog = null, setDefault = true, removeVersions = [] }) {
+  if (!isReleaseTag(releaseTag)) throw new Error("Invalid application release tag.");
+  const removed = new Set((removeVersions || []).filter(Boolean));
+  const previous = (currentCatalog?.versions || []).filter(tag => tag !== releaseTag && !removed.has(tag));
+  const versions = [releaseTag, ...previous];
+  const defaultVersion = setDefault || !currentCatalog?.default || !versions.includes(currentCatalog.default)
+    ? releaseTag
+    : currentCatalog.default;
+  return parseReleaseCatalog({
+    schemaVersion: CATALOG_SCHEMA_VERSION,
+    default: defaultVersion,
+    versions,
+  });
+}
+
+export async function prepareReleaseCatalogFile(github, directory, releaseTag, {
+  setDefault = true,
+  removeVersions = [],
+  fetchAsset = async assetId => {
+    const res = await fetch(`https://api.github.com/repos/${github.repository}/releases/assets/${assetId}`, {
+      headers: {
+        Authorization: `Bearer ${github.token}`,
+        Accept: "application/octet-stream",
+        "User-Agent": "Laravel-Playground-release",
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`Could not fetch previous catalog asset (HTTP ${res.status}).`);
+    return readBoundedJson(res, MAX_CATALOG_BYTES);
+  },
+} = {}) {
+  let currentCatalog = null;
+  const latest = await github("/releases/latest", { allowMissing: true });
+  const existingAsset = latest?.assets?.find(a => a.name === CATALOG_ASSET_NAME && a.state === "uploaded");
+  if (existingAsset?.id) {
+    try {
+      currentCatalog = parseReleaseCatalog(await fetchAsset(existingAsset.id));
+    } catch {
+      currentCatalog = null;
+    }
+  }
+  const catalog = buildReleaseCatalog({ releaseTag, currentCatalog, setDefault, removeVersions });
+  await writeFile(join(directory, CATALOG_ASSET_NAME), JSON.stringify(catalog, null, 2) + "\n", "utf8");
+  return catalog;
+}
+
+export async function attachToApplicationRelease(github, repository, releaseTag, artifact, {
+  approved,
+  publicDistributionApproved,
+  tooling,
+  verifyOptions,
+  requireCleanAudit = true,
+  publishRelease = false,
+  draftReleaseId = null,
+}) {
+  if (!isReleaseTag(releaseTag)) throw new Error("A valid application release tag is required.");
+  const { expectedSha, approvedSha, directory, runId } = artifact;
+  if (SHA256.test(expectedSha) === false || approvedSha !== expectedSha || approved !== true) {
+    throw new Error("Attaching release assets requires approval for the exact reviewed archive SHA-256.");
+  }
+  if (requireCleanAudit) {
+    let auditStatus;
+    try {
+      auditStatus = JSON.parse(await readArtifact(directory, "audit-status.json", 4_096));
+    } catch {
+      throw new Error("Automatic publication blocked: audit-status.json is missing or unreadable.");
+    }
+    if (auditStatus?.composer !== 0 || auditStatus?.npm !== 0) {
+      throw new Error(
+        `Automatic publication blocked: dependency security audits failed (composer=${auditStatus?.composer}, npm=${auditStatus?.npm}).`,
+      );
+    }
+  }
+  const { commit, visibility } = await verifyPreparationRun(github, repository, runId, tooling, {
+    ...verifyOptions,
+    allowReleaseEvents: true,
+  });
+  if (visibility !== "private" && publicDistributionApproved !== true) {
+    throw new Error("Non-private release distribution requires dependency and licensing approval.");
+  }
+  const metadata = await readArtifact(directory, DESCRIPTOR_ASSET_NAME, 16_384);
+  const source = preparedDescriptor(JSON.parse(metadata));
+  if (source.repository.toLowerCase() !== repository.toLowerCase() || source.commit !== commit) {
+    throw new Error("Preparation artifact must identify the application repository and exact source revision from the run.");
+  }
+  const zip = await readArtifact(directory, ZIP_ASSET_NAME, MAX_ARCHIVE_BYTES);
+  if (source.archive.sha256 !== expectedSha || zip.length !== source.archive.bytes || sha256(zip) !== expectedSha) {
+    throw new Error("Preparation artifact differs from the reviewed bytes.");
+  }
+  const catalogBytes = await readArtifact(directory, CATALOG_ASSET_NAME, MAX_CATALOG_BYTES);
+  const catalog = parseReleaseCatalog(catalogBytes.toString("utf8"));
+  if (!catalog.versions.includes(releaseTag)) {
+    throw new Error("Release catalog must include the current application release tag.");
+  }
+  const attestationBytes = await readArtifact(directory, ATTESTATION_ASSET_NAME, MAX_ATTESTATION_BYTES);
+  JSON.parse(attestationBytes.toString("utf8"));
+
+  let targetRelease = null;
+  if (draftReleaseId && isId(Number(draftReleaseId))) {
+    targetRelease = await github(`/releases/${Number(draftReleaseId)}`);
+  } else {
+    const releases = await listReleases(github);
+    targetRelease = releases.find(r => r.tag_name === releaseTag) || null;
+  }
+  if (targetRelease && !targetRelease.draft && targetRelease.immutable) {
+    throw new Error(`Release ${releaseTag} is already published and immutable; attach Playground assets to a draft release.`);
+  }
+  if (!targetRelease) {
+    targetRelease = await github("/releases", {
+      method: "POST",
+      body: {
+        tag_name: releaseTag,
+        name: releaseTag,
+        target_commitish: commit,
+        draft: true,
+        prerelease: false,
+      },
+    });
+  }
+  if (!isId(targetRelease?.id)) throw new Error("GitHub did not provide a valid target release.");
+
+  const assetNames = new Set([ZIP_ASSET_NAME, DESCRIPTOR_ASSET_NAME, CATALOG_ASSET_NAME, ATTESTATION_ASSET_NAME]);
+  for (const existing of targetRelease.assets || []) {
+    if (assetNames.has(existing.name) && isId(existing.id)) {
+      await github(`/releases/assets/${existing.id}`, { method: "DELETE" });
+    }
+  }
+
+  const upload = async (filename, data, contentType) => {
+    const asset = await github(`/releases/${targetRelease.id}/assets?name=${encodeURIComponent(filename)}`, {
+      method: "POST",
+      body: data,
+      contentType,
+    });
+    if (!isId(asset.id) || asset.state !== "uploaded" || asset.name !== filename || asset.size !== data.length ||
+        asset.digest !== `sha256:${sha256(data)}`) {
+      throw new Error(`GitHub did not confirm the uploaded ${filename} bytes.`);
+    }
+  };
+  await upload(ZIP_ASSET_NAME, zip, "application/zip");
+  await upload(DESCRIPTOR_ASSET_NAME, metadata, "application/json");
+  await upload(CATALOG_ASSET_NAME, catalogBytes, "application/json");
+  await upload(ATTESTATION_ASSET_NAME, attestationBytes, "application/json");
+
+  let finalRelease = targetRelease;
+  if (publishRelease && targetRelease.draft) {
+    finalRelease = await github(`/releases/${targetRelease.id}`, {
+      method: "PATCH",
+      body: { draft: false },
+    });
+  }
+  return {
+    ...source,
+    key: releaseTag,
+    tag: releaseTag,
+    releaseId: finalRelease.id,
+    draft: Boolean(finalRelease.draft),
+    immutable: Boolean(finalRelease.immutable),
+    catalog,
+    attestation: {
+      asset: ATTESTATION_ASSET_NAME,
+      sha256: sha256(attestationBytes),
+      bytes: attestationBytes.length,
+    },
+  };
+}
+
 async function run() {
   const [command, fixture] = process.argv.slice(2);
   if (command === "fixture-plan") {
@@ -494,6 +670,39 @@ async function run() {
       result.manifestUpdated = manifestResult.updated;
       result.manifestCommit = manifestResult.commitSha || null;
     }
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (command === "prepare-catalog") {
+    github.repository = repository;
+    github.token = env.GH_TOKEN;
+    const removeVersions = env.REMOVE_VERSIONS
+      ? (env.REMOVE_VERSIONS.trim().startsWith("[")
+        ? JSON.parse(env.REMOVE_VERSIONS)
+        : env.REMOVE_VERSIONS.split(",").map(s => s.trim()).filter(Boolean))
+      : [];
+    const catalog = await prepareReleaseCatalogFile(github, env.ARTIFACT_DIR, env.RELEASE_TAG || "", {
+      setDefault: env.SET_DEFAULT !== "false",
+      removeVersions,
+    });
+    console.log(JSON.stringify(catalog, null, 2));
+    return;
+  }
+  if (command === "attach-release") {
+    const result = await attachToApplicationRelease(github, repository, env.RELEASE_TAG || "", {
+      directory: env.ARTIFACT_DIR,
+      runId: env.ARTIFACT_RUN,
+      expectedSha: env.EXPECTED_SHA,
+      approvedSha: env.APPROVED_SHA,
+    }, {
+      approved: env.EXECUTE_RELEASE_CHANGE === "true",
+      publicDistributionApproved: env.PUBLIC_DISTRIBUTION_APPROVED === "true",
+      tooling,
+      verifyOptions,
+      requireCleanAudit: sameRun || env.REQUIRE_CLEAN_AUDIT === "true",
+      publishRelease: env.PUBLISH_RELEASE === "true",
+      draftReleaseId: env.DRAFT_RELEASE_ID || null,
+    });
     console.log(JSON.stringify(result, null, 2));
     return;
   }

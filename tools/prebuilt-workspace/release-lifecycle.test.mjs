@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { applyRetention, deploymentReferences, findReusableRelease, planRetention, publishBundle, updateReleaseManifest, verifyPreparationRun, verifyReleaseDelivery } from "./release-lifecycle.mjs";
+import { applyRetention, attachToApplicationRelease, buildReleaseCatalog, deploymentReferences, findReusableRelease, planRetention, prepareReleaseCatalogFile, publishBundle, updateReleaseManifest, verifyPreparationRun, verifyReleaseDelivery } from "./release-lifecycle.mjs";
 
 const repository = "sample/app";
 const commit = "a".repeat(40);
@@ -355,4 +355,103 @@ test("updateReleaseManifest creates orphan playground-releases branch, skips unc
   assert.equal(second.updated, true);
   assert.equal(second.manifest.active.key, `playground-${commit}-2`);
   assert.equal(second.manifest.previous.key, `playground-${commit}-1`);
+});
+
+test("prepareReleaseCatalogFile and attachToApplicationRelease handle first, subsequent, and immutable draft releases", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "playground-app-release-"));
+  const zip = Buffer.from("app-release-zip");
+  const descriptor = Buffer.from(JSON.stringify({
+    version: 1, repository, commit, php: "8.4", extensions: ["intl"],
+    prepared: { database: true, frontend: true }, archive: { bytes: zip.length, sha256: digest(zip) },
+  }));
+  const attestation = Buffer.from(JSON.stringify({ mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json" }));
+  await writeFile(join(dir, "workspace.zip"), zip);
+  await writeFile(join(dir, "workspace.json"), descriptor);
+  await writeFile(join(dir, "workspace.zip.sigstore.json"), attestation);
+  await writeFile(join(dir, "audit-status.json"), JSON.stringify({ composer: 0, npm: 0 }));
+
+  // 1. First release (no prior /releases/latest) creates initial catalog
+  const firstCatalog = await prepareReleaseCatalogFile(async path => {
+    if (path === "/releases/latest") return null;
+    throw new Error(`Unexpected ${path}`);
+  }, dir, "v1.0.0");
+  assert.deepEqual(firstCatalog, { schemaVersion: 1, default: "v1.0.0", versions: ["v1.0.0"] });
+
+  // 2. Subsequent release preserves previous versions, supports removal and non-default
+  const secondCatalog = await prepareReleaseCatalogFile(
+    async path => path === "/releases/latest"
+      ? { assets: [{ id: 55, name: "playground-releases.json", state: "uploaded" }] }
+      : null,
+    dir,
+    "v1.1.0",
+    {
+      setDefault: true,
+      removeVersions: ["v0.9.0"],
+      fetchAsset: async () => ({ schemaVersion: 1, default: "v1.0.0", versions: ["v1.0.0", "v0.9.0"] }),
+    },
+  );
+  assert.deepEqual(secondCatalog, { schemaVersion: 1, default: "v1.1.0", versions: ["v1.1.0", "v1.0.0"] });
+  assert.deepEqual(
+    buildReleaseCatalog({ releaseTag: "v1.1.1-rc1", currentCatalog: secondCatalog, setDefault: false }),
+    { schemaVersion: 1, default: "v1.1.0", versions: ["v1.1.1-rc1", "v1.1.0", "v1.0.0"] },
+  );
+
+  // 3. Attaching to draft release uploads all 4 assets and leaves draft=true by default
+  const uploaded = [];
+  let publishedPatched = false;
+  const githubDraft = async (path, options = {}) => {
+    if (path === "") return { full_name: repository, default_branch: "main", visibility: "public" };
+    if (path === "/actions/runs/99") {
+      return {
+        id: 99, status: "completed", conclusion: "success", event: "release",
+        head_branch: "v1.1.0", head_sha: commit,
+        repository: { full_name: repository }, head_repository: { full_name: repository },
+        referenced_workflows: [{ sha: playgroundCommit, path: `${tooling.repository}/.github/workflows/playground-prebuilt.yml@${playgroundCommit}` }],
+      };
+    }
+    if (path === "/releases?per_page=100&page=1") {
+      return [{ id: 700, tag_name: "v1.1.0", draft: true, immutable: false, assets: [] }];
+    }
+    if (path.startsWith("/releases/700/assets?name=")) {
+      const name = decodeURIComponent(path.split("name=")[1]);
+      uploaded.push(name);
+      return { id: 800 + uploaded.length, name, state: "uploaded", size: options.body.length, digest: `sha256:${digest(options.body)}` };
+    }
+    if (path === "/releases/700" && options.method === "PATCH") {
+      publishedPatched = true;
+      return { id: 700, draft: false, immutable: true };
+    }
+    throw new Error(`Unexpected ${options.method || "GET"} ${path}`);
+  };
+
+  const attached = await attachToApplicationRelease(githubDraft, repository, "v1.1.0", {
+    directory: dir, runId: "99", expectedSha: digest(zip), approvedSha: digest(zip),
+  }, {
+    approved: true,
+    publicDistributionApproved: true,
+    tooling,
+    verifyOptions: { workflowFile: "playground-prebuilt.yml" },
+    publishRelease: false,
+  });
+  assert.equal(attached.draft, true);
+  assert.equal(publishedPatched, false);
+  assert.deepEqual(uploaded, ["workspace.zip", "workspace.json", "playground-releases.json", "workspace.zip.sigstore.json"]);
+
+  // 4. Refuses to modify an already-published immutable release
+  await assert.rejects(
+    attachToApplicationRelease(async (path, options = {}) => {
+      if (path === "/releases?per_page=100&page=1") {
+        return [{ id: 701, tag_name: "v1.1.0", draft: false, immutable: true, assets: [] }];
+      }
+      return githubDraft(path, options);
+    }, repository, "v1.1.0", {
+      directory: dir, runId: "99", expectedSha: digest(zip), approvedSha: digest(zip),
+    }, {
+      approved: true,
+      publicDistributionApproved: true,
+      tooling,
+      verifyOptions: { workflowFile: "playground-prebuilt.yml" },
+    }),
+    /already published and immutable/,
+  );
 });

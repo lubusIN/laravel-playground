@@ -37,8 +37,11 @@ export function isVerifiedReleaseKeyForCommit(key: unknown, commitSha: string): 
   if (typeof key !== "string" || !/^[a-f0-9]{40}$/i.test(commitSha)) {
     return false;
   }
-  const match = /^playground-([a-f0-9]{40})-[1-9][0-9]{0,15}$/.exec(key);
-  return match !== null && match[1] === commitSha.toLowerCase();
+  const legacyMatch = /^playground-([a-f0-9]{40})-[1-9][0-9]{0,15}$/.exec(key);
+  if (legacyMatch !== null) {
+    return legacyMatch[1] === commitSha.toLowerCase();
+  }
+  return /^[a-z0-9][a-z0-9._+-]{0,120}$/i.test(key) && !key.includes("..");
 }
 
 export function matchesTrustedPreviewRevision(
@@ -54,8 +57,13 @@ export function matchesTrustedPreviewRevision(
   if (config.releaseTracking === "latest") {
     return isVerifiedReleaseKeyForCommit(revision.verifiedReleaseKey, revision.commitSha);
   }
-  return /^[a-f0-9]{40}$/i.test(config.ref ?? "") &&
-    revision.commitSha.toLowerCase() === config.ref!.toLowerCase();
+  if (/^[a-f0-9]{40}$/i.test(config.ref ?? "")) {
+    return revision.commitSha.toLowerCase() === config.ref!.toLowerCase();
+  }
+  return typeof config.ref === "string" &&
+    config.ref.length > 0 &&
+    revision.verifiedReleaseKey === config.ref &&
+    isVerifiedReleaseKeyForCommit(revision.verifiedReleaseKey, revision.commitSha);
 }
 
 export interface DeploymentFeatures {
@@ -315,13 +323,15 @@ export function validateDeploymentConfig(
     );
   }
 
+  const prebuiltActivation = readEnvString(sourceEnv, "VITE_PLAYGROUND_PREBUILT_ACTIVATION").toLowerCase() === "true";
   const trustedPreviewOrigin = readEnvString(sourceEnv, "VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN");
   if (trustedPreviewOrigin) {
     const origin = URL.canParse(trustedPreviewOrigin) ? new URL(trustedPreviewOrigin) : null;
     if (!origin || origin.protocol !== "https:" || origin.origin !== trustedPreviewOrigin || origin.hostname.includes("*")) {
       errors.push("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN must be one exact HTTPS origin without a trailing slash.");
     }
-    if (releaseTracking !== "latest" && !/^[a-f0-9]{40}$/i.test(rawRef)) {
+    const isReleaseTagRef = prebuiltActivation && /^[a-z0-9][a-z0-9._+-]{0,120}$/i.test(rawRef) && !rawRef.includes("..");
+    if (releaseTracking !== "latest" && !/^[a-f0-9]{40}$/i.test(rawRef) && !isReleaseTagRef) {
       errors.push("A trusted preview requires VITE_PLAYGROUND_REF to be a full 40-character commit SHA.");
     }
   }

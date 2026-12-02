@@ -365,10 +365,8 @@ test("uses redirect=manual and explicitly rejects unexpected discovery redirects
   assert.equal(await res.text(), "Unexpected release discovery redirect.");
 });
 
-test("public API-free manifest delivery rejects redirects, tampered manifests, and invalid attestations without calling api.github.com", async () => {
+test("public API-free release catalog delivery rejects redirects, missing catalogs, and invalid attestations without calling api.github.com", async () => {
   resetDiscoveryCache();
-  const toolingCommit = "c".repeat(40);
-  const tag = `playground-${commit}-21`;
   const env = {
     ASSETS: {
       fetch: async () => Response.json({
@@ -382,66 +380,79 @@ test("public API-free manifest delivery rejects redirects, tampered manifests, a
     },
   };
 
-  // 1. Rejects manifest 302 redirect without touching api.github.com
+  // 1. Rejects unexpected catalog redirect without touching api.github.com
   const redirectRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
     assert.ok(!String(url).includes("api.github.com"));
-    return new Response(null, { status: 302, headers: { Location: "https://evil.example/latest.json" } });
+    return new Response(null, { status: 302, headers: { Location: "https://evil.example/playground-releases.json" } });
   });
   assert.equal(redirectRes.status, 502);
-  assert.equal(await redirectRes.text(), "Unexpected release manifest redirect.");
+  assert.equal(await redirectRes.text(), "Unexpected release discovery redirect.");
 
-  // 2. Maps 404 manifest to empty registry (zero api.github.com calls)
+  // 2. Returns clear 404 when latest application release lacks playground-releases.json
   resetDiscoveryCache();
   const missingRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
-    assert.equal(String(url), "https://raw.githubusercontent.com/sample/app/playground-releases/latest.json");
+    assert.equal(String(url), "https://github.com/sample/app/releases/latest/download/playground-releases.json");
     return new Response(null, { status: 404 });
   });
-  assert.equal(missingRes.status, 200);
-  assert.deepEqual(await missingRes.json(), { version: 1, active: null, previous: null, releases: [] });
+  assert.equal(missingRes.status, 404);
+  assert.equal(await missingRes.text(), "The latest application release does not include Playground assets.");
 
-  // 3. Rejects manifest with repository/workflow mismatch or invalid attestation checksum
+  // 3. Rejects invalid catalog schema without falling back to unrelated releases
+  resetDiscoveryCache();
+  const badCatalogRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
+    const u = String(url);
+    assert.ok(!u.includes("api.github.com"));
+    if (u.endsWith("/releases/latest/download/playground-releases.json")) {
+      return new Response(null, { status: 302, headers: { Location: "https://github.com/sample/app/releases/download/v3.2.0/playground-releases.json" } });
+    }
+    if (u.endsWith("/releases/download/v3.2.0/playground-releases.json")) {
+      return Response.json({ schemaVersion: 1, default: "v9.9.9", versions: ["v3.2.0"] });
+    }
+    throw new Error(`Unexpected fetch ${u}`);
+  });
+  assert.equal(badCatalogRes.status, 502);
+  assert.equal(await badCatalogRes.text(), "Release catalog failed validation.");
+
+  // 4. Rejects unattested catalog on latest release (zero api.github.com calls)
   resetDiscoveryCache();
   const fakeAtt = JSON.stringify({ mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json" });
-  const fakeAttSha = createHash("sha256").update(fakeAtt).digest("hex");
-  const validShapeManifest = {
-    version: 1,
-    repository: "sample/app",
-    active: {
-      key: tag,
-      tag,
-      commit,
-      preparationRun: "21",
-      playgroundCommit: toolingCommit,
-      publishedAt: "2026-12-01T00:00:00Z",
-      descriptor: {
-        version: 1,
-        repository: "sample/app",
-        commit,
-        php: "8.4",
-        extensions: ["intl", "pdo_sqlite"],
-        prepared: { database: true, frontend: true },
-        archive: { bytes: bytes.length, sha256 },
-      },
-      attestation: {
-        asset: "workspace.zip.sigstore.json",
-        sha256: fakeAttSha,
-        bytes: Buffer.byteLength(fakeAtt),
-      },
-    },
-    previous: null,
-    workflow: {
-      repository: "lubusIN/laravel-playground",
-      file: "playground-prebuilt.yml",
-      commit: toolingCommit,
-    },
-  };
   const badAttRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
     const u = String(url);
     assert.ok(!u.includes("api.github.com"));
-    if (u.endsWith("/latest.json")) return Response.json(validShapeManifest);
-    if (u.endsWith("/workspace.zip.sigstore.json")) return new Response(fakeAtt, { status: 200 });
+    if (u.endsWith("/releases/latest/download/playground-releases.json")) {
+      return new Response(null, { status: 302, headers: { Location: "https://github.com/sample/app/releases/download/v3.2.0/playground-releases.json" } });
+    }
+    if (u.endsWith("/releases/download/v3.2.0/playground-releases.json")) {
+      return Response.json({ schemaVersion: 1, default: "v3.2.0", versions: ["v3.2.0", "v3.1.0"] });
+    }
+    if (u.endsWith("/releases/download/v3.2.0/workspace.zip.sigstore.json")) {
+      return new Response(fakeAtt, { status: 200 });
+    }
     throw new Error(`Unexpected fetch ${u}`);
   });
   assert.equal(badAttRes.status, 502);
-  assert.equal(await badAttRes.text(), "Release attestation verification failed.");
+  assert.equal(await badAttRes.text(), "Release catalog attestation verification failed.");
+
+  // 5. Pinned application tag fetches workspace.json directly without /releases/latest
+  resetDiscoveryCache();
+  const pinnedEnv = {
+    ASSETS: {
+      fetch: async () => Response.json({
+        mode: "dedicated",
+        repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+        ref: "v3.0.0",
+        releaseTracking: "pinned",
+        prebuiltActivation: true,
+        toolingRepository: "lubusIN/laravel-playground",
+      }),
+    },
+  };
+  const pinnedMissing = await handleReleaseRequest({ request: new Request(base), env: pinnedEnv }, url => {
+    const u = String(url);
+    assert.ok(!u.includes("api.github.com"));
+    assert.equal(u, "https://github.com/sample/app/releases/download/v3.0.0/workspace.json");
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(pinnedMissing.status, 404);
+  assert.equal(await pinnedMissing.text(), "Release v3.0.0 does not include Playground workspace assets.");
 });

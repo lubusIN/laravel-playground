@@ -1,9 +1,10 @@
 import {
-  ATTESTATION_ASSET_NAME, DEFAULT_TOOLING_REPOSITORY, MAX_ATTESTATION_BYTES, MAX_MANIFEST_BYTES,
-  RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME,
-  isRepository, isTrustedRunProvenance, manifestRawUrl, matchManagedRelease,
-  parseReleaseManifest, readReleaseRegistry, readBoundedJson, matchesAsset,
-  releaseAssetBrowserUrl, releaseAssetPath, releaseBrowserUrl,
+  ATTESTATION_ASSET_NAME, CATALOG_ASSET_NAME, DEFAULT_TOOLING_REPOSITORY,
+  DESCRIPTOR_ASSET_NAME, MAX_ATTESTATION_BYTES, MAX_CATALOG_BYTES,
+  RELEASE_PATH, SOURCE_SHA, ZIP_ASSET_NAME,
+  catalogLatestBrowserUrl, isReleaseTag, isRepository, isTrustedRunProvenance,
+  matchManagedRelease, parseReleaseCatalog, preparedDescriptor, readReleaseRegistry,
+  readBoundedJson, matchesAsset, releaseAssetBrowserUrl, releaseAssetPath, releaseBrowserUrl,
 } from "./_prebuilt_releases.mjs";
 import { verifyAttestationBundle } from "./_sigstore_verify.mjs";
 
@@ -177,12 +178,16 @@ async function resolveApprovedTarget(env, requestUrl) {
     ? env.PLAYGROUND_TOOLING_REPOSITORY : DEFAULT_TOOLING_REPOSITORY;
   if (env?.PLAYGROUND_PREBUILT_AUTO_DISCOVER === "true" && isRepository(env.PLAYGROUND_PREBUILT_REPOSITORY)) {
     const tracking = String(env.PLAYGROUND_RELEASE_TRACKING || "").toLowerCase() === "latest" ? "latest" : "pinned";
-    const ref = typeof env.PLAYGROUND_PREBUILT_REF === "string" ? env.PLAYGROUND_PREBUILT_REF.toLowerCase() : "";
+    const rawRef = typeof env.PLAYGROUND_PREBUILT_REF === "string" ? env.PLAYGROUND_PREBUILT_REF.trim() : "";
+    const ref = rawRef.toLowerCase();
     if (tracking === "latest") {
-      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: null, tracking, toolingRepository: envTooling };
+      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: null, tag: null, tracking, toolingRepository: envTooling };
     }
     if (SOURCE_SHA.test(ref)) {
-      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: ref, tracking, toolingRepository: envTooling };
+      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: ref, tag: null, tracking, toolingRepository: envTooling };
+    }
+    if (isReleaseTag(rawRef)) {
+      return { repository: env.PLAYGROUND_PREBUILT_REPOSITORY, commit: null, tag: rawRef, tracking, toolingRepository: envTooling };
     }
   }
   if (env?.ASSETS && typeof env.ASSETS.fetch === "function") {
@@ -191,15 +196,19 @@ async function resolveApprovedTarget(env, requestUrl) {
       if (!res.ok) return null;
       const meta = await readBoundedJson(res, 16_384);
       const repo = meta?.repository?.fullName;
-      const ref = typeof meta?.ref === "string" ? meta.ref.toLowerCase() : "";
+      const rawRef = typeof meta?.ref === "string" ? meta.ref.trim() : "";
+      const ref = rawRef.toLowerCase();
       const tracking = meta?.releaseTracking === "latest" ? "latest" : "pinned";
       const toolingRepository = isRepository(meta?.toolingRepository) ? meta.toolingRepository : envTooling;
       if (meta?.mode === "dedicated" && meta?.prebuiltActivation === true && isRepository(repo)) {
         if (tracking === "latest") {
-          return { repository: repo, commit: null, tracking, toolingRepository };
+          return { repository: repo, commit: null, tag: null, tracking, toolingRepository };
         }
         if (SOURCE_SHA.test(ref)) {
-          return { repository: repo, commit: ref, tracking, toolingRepository };
+          return { repository: repo, commit: ref, tag: null, tracking, toolingRepository };
+        }
+        if (isReleaseTag(rawRef)) {
+          return { repository: repo, commit: null, tag: rawRef, tracking, toolingRepository };
         }
       }
     } catch {
@@ -327,87 +336,223 @@ async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function fetchManifestRegistry(target, fetcher) {
-  const manifestResponse = await fetcher(manifestRawUrl(target.repository), {
+function releaseTagFromLatestRedirect(location, repository, filename) {
+  if (!location || location.length > 8192) throw new DeliveryError(502, "Unexpected release discovery redirect.");
+  const target = new URL(location);
+  if (target.origin !== "https://github.com" || target.username || target.password || target.hash || target.search) {
+    throw new DeliveryError(502, "Unexpected release discovery redirect.");
+  }
+  const prefix = `/${repository.toLowerCase()}/releases/download/`;
+  const suffix = `/${filename}`;
+  const lowerPath = target.pathname.toLowerCase();
+  if (!lowerPath.startsWith(prefix) || !target.pathname.endsWith(suffix)) {
+    throw new DeliveryError(502, "Unexpected release discovery redirect.");
+  }
+  const rawTag = decodeURIComponent(target.pathname.slice(prefix.length, target.pathname.length - suffix.length));
+  if (!isReleaseTag(rawTag)) throw new DeliveryError(502, "Unexpected release tag in redirect.");
+  return { url: target, tag: rawTag };
+}
+
+async function fetchPublicReleaseFile(initialUrl, repository, filename, maxBytes, fetcher, { allowLatestRedirect = false } = {}) {
+  const publicHeaders = { Accept: "application/json", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
+  let response = await fetcher(initialUrl, {
     method: "GET",
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
-    headers: { Accept: "application/json", "User-Agent": "Laravel-Playground" },
+    headers: publicHeaders,
   });
-  if (manifestResponse.status >= 300 && manifestResponse.status < 400) {
-    discard(manifestResponse);
-    throw new DeliveryError(502, "Unexpected release manifest redirect.");
-  }
-  if (manifestResponse.status === 404) {
-    discard(manifestResponse);
-    return { active: null, previous: null, releases: new Map() };
-  }
-  checkedStatus(manifestResponse);
-  const manifestBytes = await readBoundedBytes(manifestResponse, MAX_MANIFEST_BYTES);
-  let manifest;
-  try {
-    manifest = parseReleaseManifest(new TextDecoder().decode(manifestBytes));
-  } catch {
-    throw new DeliveryError(502, "Release manifest failed validation.");
-  }
-  if (manifest.repository.toLowerCase() !== target.repository.toLowerCase() ||
-      manifest.workflow.repository.toLowerCase() !== target.toolingRepository.toLowerCase()) {
-    throw new DeliveryError(502, "Release manifest identity mismatch.");
-  }
-  const candidates = [manifest.active, manifest.previous]
-    .filter(entry => entry && (target.tracking === "latest" || entry.commit === target.commit));
-  const releases = new Map();
-  for (const entry of candidates) {
-    if (releases.has(entry.key)) continue;
-    const publicHeaders = { Accept: "application/json", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
-    let attResponse = await fetcher(releaseAssetBrowserUrl(target.repository, entry.tag, ATTESTATION_ASSET_NAME), {
+  let resolvedTag = null;
+  if (allowLatestRedirect && [301, 302, 303, 307, 308].includes(response.status)) {
+    const location = response.headers.get("Location") ?? "";
+    discard(response);
+    let parsed;
+    try {
+      const target = new URL(location);
+      if (target.origin === "https://release-assets.githubusercontent.com" || target.origin === "https://objects.githubusercontent.com") {
+        parsed = { url: target, tag: null };
+      } else {
+        parsed = releaseTagFromLatestRedirect(location, repository, filename);
+      }
+    } catch (err) {
+      if (err instanceof DeliveryError) throw err;
+      throw new DeliveryError(502, "Unexpected release discovery redirect.");
+    }
+    resolvedTag = parsed.tag;
+    response = await fetcher(parsed.url, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
       headers: publicHeaders,
     });
-    if ([301, 302, 303, 307, 308].includes(attResponse.status)) {
-      attResponse = await fetcher(assetRedirect(attResponse), {
-        method: "GET",
-        redirect: "manual",
-        signal: AbortSignal.timeout(15_000),
-        headers: publicHeaders,
-      });
-    }
-    checkedStatus(attResponse);
-    const attBytes = await readBoundedBytes(attResponse, MAX_ATTESTATION_BYTES);
-    if (attBytes.byteLength !== entry.attestation.bytes ||
-        await sha256Hex(attBytes) !== entry.attestation.sha256) {
-      throw new DeliveryError(502, "Release attestation checksum mismatch.");
-    }
-    try {
-      await verifyAttestationBundle(new TextDecoder().decode(attBytes), {
-        repository: target.repository,
-        commit: entry.commit,
-        archiveSha256: entry.descriptor.archive.sha256,
-        archiveName: ZIP_ASSET_NAME,
-        toolingRepository: target.toolingRepository,
-        playgroundCommit: entry.playgroundCommit,
-      });
-    } catch {
-      throw new DeliveryError(502, "Release attestation verification failed.");
-    }
-    releases.set(entry.key, {
-      ...entry.descriptor,
-      key: entry.key,
-      releaseRepository: target.repository,
-      tag: entry.tag,
-      filename: ZIP_ASSET_NAME,
-      attestationSha256: entry.attestation.sha256,
-      manifestVerified: true,
+  }
+  if ([301, 302, 303, 307, 308].includes(response.status)) {
+    response = await fetcher(assetRedirect(response), {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+      headers: publicHeaders,
     });
   }
-  const keys = [...releases.keys()];
-  return { active: keys[0] ?? null, previous: keys[1] ?? null, releases };
+  if (response.status >= 300 && response.status < 400) {
+    discard(response);
+    throw new DeliveryError(502, "Unexpected release asset redirect.");
+  }
+  if (response.status === 404 || response.status === 410) {
+    discard(response);
+    return null;
+  }
+  checkedStatus(response);
+  const bytes = await readBoundedBytes(response, maxBytes);
+  return { bytes, resolvedTag };
+}
+
+async function verifyPublicTagRelease(target, tag, fetcher, cachedAttestation = null) {
+  const descRes = await fetchPublicReleaseFile(
+    releaseAssetBrowserUrl(target.repository, tag, DESCRIPTOR_ASSET_NAME),
+    target.repository,
+    DESCRIPTOR_ASSET_NAME,
+    16_384,
+    fetcher,
+  );
+  if (!descRes) {
+    throw new DeliveryError(404, `Release ${tag} does not include Playground workspace assets.`);
+  }
+  const descriptorSha256 = await sha256Hex(descRes.bytes);
+  let descriptor;
+  try {
+    descriptor = preparedDescriptor(JSON.parse(new TextDecoder().decode(descRes.bytes)));
+  } catch {
+    throw new DeliveryError(502, "Release workspace descriptor failed validation.");
+  }
+  if (descriptor.repository.toLowerCase() !== target.repository.toLowerCase()) {
+    throw new DeliveryError(502, "Release workspace descriptor repository mismatch.");
+  }
+  if (target.commit && descriptor.commit.toLowerCase() !== target.commit.toLowerCase()) {
+    return null;
+  }
+  let attBytes = cachedAttestation;
+  if (!attBytes) {
+    const attRes = await fetchPublicReleaseFile(
+      releaseAssetBrowserUrl(target.repository, tag, ATTESTATION_ASSET_NAME),
+      target.repository,
+      ATTESTATION_ASSET_NAME,
+      MAX_ATTESTATION_BYTES,
+      fetcher,
+    );
+    if (!attRes) {
+      throw new DeliveryError(404, `Release ${tag} is missing its provenance attestation.`);
+    }
+    attBytes = attRes.bytes;
+  }
+  const attestationSha256 = await sha256Hex(attBytes);
+  try {
+    await verifyAttestationBundle(new TextDecoder().decode(attBytes), {
+      repository: target.repository,
+      commit: descriptor.commit,
+      toolingRepository: target.toolingRepository,
+      subjects: [
+        { name: ZIP_ASSET_NAME, sha256: descriptor.archive.sha256 },
+        { name: DESCRIPTOR_ASSET_NAME, sha256: descriptorSha256 },
+      ],
+    });
+  } catch {
+    throw new DeliveryError(502, "Release attestation verification failed.");
+  }
+  return {
+    ...descriptor,
+    key: tag,
+    releaseRepository: target.repository,
+    tag,
+    filename: ZIP_ASSET_NAME,
+    attestationSha256,
+    manifestVerified: true,
+  };
+}
+
+async function fetchCatalogRegistry(target, fetcher) {
+  const releases = new Map();
+  let selectedTag = target.tag || null;
+  let latestTag = null;
+  let latestAttBytes = null;
+
+  if (target.tracking === "latest" || (!selectedTag && target.commit)) {
+    const catalogRes = await fetchPublicReleaseFile(
+      catalogLatestBrowserUrl(target.repository),
+      target.repository,
+      CATALOG_ASSET_NAME,
+      MAX_CATALOG_BYTES,
+      fetcher,
+      { allowLatestRedirect: true },
+    );
+    if (!catalogRes) {
+      throw new DeliveryError(404, "The latest application release does not include Playground assets.");
+    }
+    let catalog;
+    try {
+      catalog = parseReleaseCatalog(new TextDecoder().decode(catalogRes.bytes));
+    } catch {
+      throw new DeliveryError(502, "Release catalog failed validation.");
+    }
+    latestTag = catalogRes.resolvedTag || catalog.default;
+    const catalogSha256 = await sha256Hex(catalogRes.bytes);
+    const attRes = await fetchPublicReleaseFile(
+      releaseAssetBrowserUrl(target.repository, latestTag, ATTESTATION_ASSET_NAME),
+      target.repository,
+      ATTESTATION_ASSET_NAME,
+      MAX_ATTESTATION_BYTES,
+      fetcher,
+    );
+    if (!attRes) {
+      throw new DeliveryError(502, "Latest release is missing catalog provenance attestation.");
+    }
+    latestAttBytes = attRes.bytes;
+    try {
+      await verifyAttestationBundle(new TextDecoder().decode(latestAttBytes), {
+        repository: target.repository,
+        toolingRepository: target.toolingRepository,
+        subjects: [{ name: CATALOG_ASSET_NAME, sha256: catalogSha256 }],
+      });
+    } catch {
+      throw new DeliveryError(502, "Release catalog attestation verification failed.");
+    }
+
+    if (target.tracking === "latest") {
+      selectedTag = catalog.default;
+    } else if (target.commit) {
+      for (const candidateTag of [catalog.default, ...catalog.versions.filter(v => v !== catalog.default)]) {
+        const verified = await verifyPublicTagRelease(
+          target,
+          candidateTag,
+          fetcher,
+          candidateTag === latestTag ? latestAttBytes : null,
+        );
+        if (verified) {
+          releases.set(verified.key, verified);
+          return { active: verified.key, previous: null, releases };
+        }
+      }
+      throw new DeliveryError(404, "No prepared application release matches the pinned commit.");
+    }
+  }
+
+  if (!selectedTag) {
+    throw new DeliveryError(404, "No release tag was resolved for Playground delivery.");
+  }
+  const verified = await verifyPublicTagRelease(
+    target,
+    selectedTag,
+    fetcher,
+    selectedTag === latestTag ? latestAttBytes : null,
+  );
+  if (!verified) {
+    throw new DeliveryError(404, "Selected release does not match the pinned revision.");
+  }
+  releases.set(verified.key, verified);
+  return { active: verified.key, previous: null, releases };
 }
 
 async function discoverReleaseRegistry(target, token, fetcher) {
-  const cacheKey = `${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
+  const cacheKey = `${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.tag || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
   const cached = discoveryCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.registry;
@@ -418,7 +563,7 @@ async function discoverReleaseRegistry(target, token, fetcher) {
       try {
         const registry = token
           ? await fetchDiscoveredRegistry(target, token, fetcher)
-          : await fetchManifestRegistry(target, fetcher);
+          : await fetchCatalogRegistry(target, fetcher);
         discoveryCache.set(cacheKey, { registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
         return registry;
       } catch (error) {
@@ -474,8 +619,14 @@ export async function handleReleaseRequest({ request, env }, fetcher = fetch, de
           ? { key: entry.key, releaseRepository: entry.releaseRepository, tag: entry.tag, attestationSha256: entry.attestationSha256 }
           : { key: entry.key, releaseRepository: entry.releaseRepository, releaseId: entry.releaseId, assetId: entry.assetId }) });
     }
-    const [key, filename, ...rest] = url.pathname.slice(RELEASE_PATH.length + 1).split("/");
-    const entry = url.pathname.startsWith(RELEASE_PATH + "/") && RELEASE_KEY.test(key) && registry.releases.get(key);
+    const [rawKey, filename, ...rest] = url.pathname.slice(RELEASE_PATH.length + 1).split("/");
+    let key = "";
+    try {
+      key = decodeURIComponent(rawKey || "");
+    } catch {
+      key = "";
+    }
+    const entry = url.pathname.startsWith(RELEASE_PATH + "/") && isReleaseTag(key) && registry.releases.get(key);
     if (!entry || rest.length || !["workspace.json", "workspace.zip"].includes(filename)) {
       return respond(404, "Release bundle is not approved.");
     }
