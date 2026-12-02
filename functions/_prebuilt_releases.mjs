@@ -9,6 +9,12 @@ export const MANAGED_RELEASE_PREFIX = "Playground managed workspace release v1\n
 export const MANAGED_BOT = "github-actions[bot]";
 export const ZIP_ASSET_NAME = "workspace.zip";
 export const DESCRIPTOR_ASSET_NAME = "workspace.json";
+export const ATTESTATION_ASSET_NAME = "workspace.zip.sigstore.json";
+export const MANIFEST_BRANCH = "playground-releases";
+export const MANIFEST_FILE = "latest.json";
+export const MANIFEST_VERSION = 1;
+export const MAX_ATTESTATION_BYTES = 256 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const DEFAULT_TOOLING_REPOSITORY = "lubusIN/laravel-playground";
 export const TRUSTED_PREBUILT_WORKFLOWS = ["playground-prebuilt.yml", "prebuilt-workspace.yml"];
 export const isId = value => Number.isSafeInteger(value) && value > 0;
@@ -108,15 +114,20 @@ export function matchManagedRelease(release) {
     const source = preparedDescriptor(marker);
     const zip = release.assets?.find(asset => asset.name === ZIP_ASSET_NAME && asset.state === "uploaded");
     const descriptor = release.assets?.find(asset => asset.name === DESCRIPTOR_ASSET_NAME && asset.state === "uploaded");
+    const attestation = release.assets?.find(asset => asset.name === ATTESTATION_ASSET_NAME && asset.state === "uploaded");
+    const expectedAssetCount = attestation ? 3 : 2;
     if (tagFor(source, marker.preparationRun) !== release.tag_name || !RUN_ID.test(marker.preparationRun) ||
-        !SOURCE_SHA.test(marker.playgroundCommit) || !zip || !descriptor || release.assets.length !== 2 ||
+        !SOURCE_SHA.test(marker.playgroundCommit) || !zip || !descriptor || release.assets.length !== expectedAssetCount ||
         !isId(zip.id) || zip.size !== source.archive.bytes || zip.digest !== `sha256:${source.archive.sha256}` ||
         !isId(descriptor.size) || descriptor.size > 16_384 || !SHA256.test(descriptor.digest?.slice(7)) ||
-        !descriptor.digest.startsWith("sha256:") || !Number.isFinite(Date.parse(release.published_at))) return null;
+        !descriptor.digest.startsWith("sha256:") || !Number.isFinite(Date.parse(release.published_at)) ||
+        (attestation && (!isId(attestation.size) || attestation.size > MAX_ATTESTATION_BYTES ||
+          !attestation.digest?.startsWith("sha256:") || !SHA256.test(attestation.digest?.slice(7))))) return null;
     return {
       key: release.tag_name, id: release.id, assetId: zip.id, source,
       preparationRun: marker.preparationRun, playgroundCommit: marker.playgroundCommit,
-      bytes: zip.size + descriptor.size, published: release.published_at,
+      bytes: zip.size + descriptor.size + (attestation?.size || 0), published: release.published_at,
+      attestation: attestation ? { asset: ATTESTATION_ASSET_NAME, sha256: attestation.digest.slice(7), bytes: attestation.size } : null,
     };
   } catch {
     return null;
@@ -145,4 +156,88 @@ export function isTrustedRunProvenance(repoMeta, run, { repository, commit, prep
         file => workflow?.path?.toLowerCase() === `${tooling}/.github/workflows/${file}@${playgroundCommit}`,
       ),
     );
+}
+
+export function releaseAssetBrowserUrl(repository, tag, filename) {
+  if (!isRepository(repository) || !RELEASE_KEY.test(tag)) {
+    throw new Error("Invalid release asset coordinates.");
+  }
+  const allowed = [ZIP_ASSET_NAME, DESCRIPTOR_ASSET_NAME, ATTESTATION_ASSET_NAME];
+  if (!allowed.includes(filename)) throw new Error("Unsupported release asset filename.");
+  return `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${filename}`;
+}
+
+export function manifestRawUrl(repository) {
+  if (!isRepository(repository)) throw new Error("Invalid manifest repository.");
+  return `https://raw.githubusercontent.com/${repository}/${MANIFEST_BRANCH}/${MANIFEST_FILE}`;
+}
+
+export function parseReleaseManifestEntry(value, expectedRepository) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid release manifest entry.");
+  }
+  const source = preparedDescriptor(value.descriptor);
+  if (source.repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    throw new Error("Manifest entry repository mismatch.");
+  }
+  const match = RELEASE_KEY.exec(value.key);
+  if (!match || value.tag !== value.key || match[1] !== source.commit ||
+      value.commit !== source.commit || value.preparationRun !== match[2] ||
+      !SOURCE_SHA.test(value.playgroundCommit || "") ||
+      !Number.isFinite(Date.parse(value.publishedAt || ""))) {
+    throw new Error("Invalid release manifest entry identity.");
+  }
+  const attestation = value.attestation;
+  if (!attestation || attestation.asset !== ATTESTATION_ASSET_NAME ||
+      !SHA256.test(attestation.sha256 || "") ||
+      !isId(attestation.bytes) || attestation.bytes > MAX_ATTESTATION_BYTES) {
+    throw new Error("Invalid release manifest attestation metadata.");
+  }
+  return {
+    key: value.key,
+    tag: value.tag,
+    commit: value.commit,
+    preparationRun: value.preparationRun,
+    playgroundCommit: value.playgroundCommit,
+    publishedAt: value.publishedAt,
+    descriptor: source,
+    attestation: {
+      asset: ATTESTATION_ASSET_NAME,
+      sha256: attestation.sha256,
+      bytes: attestation.bytes,
+    },
+  };
+}
+
+export function parseReleaseManifest(rawOrObject) {
+  let input = rawOrObject;
+  if (typeof rawOrObject === "string") {
+    if (rawOrObject.length > MAX_MANIFEST_BYTES) throw new Error("Release manifest too large.");
+    input = JSON.parse(rawOrObject);
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      input.version !== MANIFEST_VERSION || !isRepository(input.repository)) {
+    throw new Error("Invalid release manifest.");
+  }
+  const active = parseReleaseManifestEntry(input.active, input.repository);
+  const previous = input.previous === null || input.previous === undefined
+    ? null
+    : parseReleaseManifestEntry(input.previous, input.repository);
+  const wf = input.workflow;
+  if (!wf || !isRepository(wf.repository) ||
+      !TRUSTED_PREBUILT_WORKFLOWS.includes(wf.file) ||
+      !SOURCE_SHA.test(wf.commit || "")) {
+    throw new Error("Invalid release manifest workflow identity.");
+  }
+  return {
+    version: MANIFEST_VERSION,
+    repository: input.repository,
+    active,
+    previous,
+    workflow: {
+      repository: wf.repository,
+      file: wf.file,
+      commit: wf.commit,
+    },
+  };
 }

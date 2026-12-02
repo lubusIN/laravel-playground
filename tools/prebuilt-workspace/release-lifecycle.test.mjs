@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { applyRetention, deploymentReferences, findReusableRelease, planRetention, publishBundle, verifyPreparationRun, verifyReleaseDelivery } from "./release-lifecycle.mjs";
+import { applyRetention, deploymentReferences, findReusableRelease, planRetention, publishBundle, updateReleaseManifest, verifyPreparationRun, verifyReleaseDelivery } from "./release-lifecycle.mjs";
 
 const repository = "sample/app";
 const commit = "a".repeat(40);
@@ -264,4 +264,95 @@ test("requireCleanAudit blocks automatic publication when composer or npm audit 
   await writeFile(join(artifact.directory, "audit-status.json"), JSON.stringify({ composer: 0, npm: 0 }));
   const published = await publishBundle(github, repository, artifact, { ...approval, requireCleanAudit: true });
   assert.equal(published.assetId, 100);
+});
+
+test("updateReleaseManifest creates orphan playground-releases branch, skips unchanged commits, and retries concurrent updates", async () => {
+  const workflow = { repository: "lubusIN/laravel-playground", file: "playground-prebuilt.yml", commit: playgroundCommit };
+  const makeEntry = (runId, sha = commit) => ({
+    version: 1,
+    repository,
+    commit: sha,
+    php: "8.4",
+    extensions: ["intl"],
+    prepared: { database: true, frontend: true },
+    archive: { bytes: 123, sha256: "d".repeat(64) },
+    key: `playground-${sha}-${runId}`,
+    tag: `playground-${sha}-${runId}`,
+    preparationRun: String(runId),
+    playgroundCommit,
+    publishedAt: `2026-12-01T00:0${runId}:00Z`,
+    attestation: { asset: "workspace.zip.sigstore.json", sha256: "e".repeat(64), bytes: 512 },
+  });
+
+  let refSha = null;
+  let storedText = null;
+  let patchConflicts = 1;
+  const commits = [];
+
+  const github = async (path, options = {}) => {
+    if (path === "/git/ref/heads/playground-releases" && !options.method) {
+      return refSha ? { object: { sha: refSha } } : null;
+    }
+    if (path === "/contents/latest.json?ref=playground-releases") {
+      return storedText ? { content: Buffer.from(storedText, "utf8").toString("base64") } : null;
+    }
+    if (path === "/git/blobs" && options.method === "POST") {
+      return { sha: "blob-" + commits.length, content: options.body.content };
+    }
+    if (path === "/git/trees" && options.method === "POST") {
+      assert.equal(options.body.tree.length, 1);
+      assert.equal(options.body.tree[0].path, "latest.json");
+      return { sha: "tree-" + commits.length, content: options.body };
+    }
+    if (path === "/git/commits" && options.method === "POST") {
+      const sha = "commit-" + (commits.length + 1);
+      commits.push({ sha, parents: options.body.parents });
+      return { sha };
+    }
+    if (path === "/git/refs" && options.method === "POST") {
+      assert.equal(options.body.ref, "refs/heads/playground-releases");
+      refSha = options.body.sha;
+      return { ref: options.body.ref, object: { sha: refSha } };
+    }
+    if (path === "/git/refs/heads/playground-releases" && options.method === "PATCH") {
+      if (patchConflicts > 0) {
+        patchConflicts -= 1;
+        throw new Error("GitHub release operation returned HTTP 422.");
+      }
+      refSha = options.body.sha;
+      return { object: { sha: refSha } };
+    }
+    throw new Error(`Unexpected call ${options.method || "GET"} ${path}`);
+  };
+
+  // Monkey-patch blob content tracking via wrapped github
+  let pendingContent = "";
+  const trackedGithub = async (path, options = {}) => {
+    if (path === "/git/blobs" && options.method === "POST") {
+      pendingContent = options.body.content;
+    }
+    const res = await github(path, options);
+    if ((path === "/git/refs" && options.method === "POST") ||
+        (path === "/git/refs/heads/playground-releases" && options.method === "PATCH")) {
+      storedText = pendingContent;
+    }
+    return res;
+  };
+
+  // 1. First publication creates orphan branch (parents: [])
+  const first = await updateReleaseManifest(trackedGithub, repository, makeEntry(1), workflow);
+  assert.equal(first.updated, true);
+  assert.deepEqual(commits[0].parents, []);
+  assert.equal(first.manifest.active.key, `playground-${commit}-1`);
+  assert.equal(first.manifest.previous, null);
+
+  // 2. Identical manifest skips commit
+  const same = await updateReleaseManifest(trackedGithub, repository, makeEntry(1), workflow);
+  assert.equal(same.updated, false);
+
+  // 3. Second publication retries HTTP 422 conflict and sets previous
+  const second = await updateReleaseManifest(trackedGithub, repository, makeEntry(2), workflow);
+  assert.equal(second.updated, true);
+  assert.equal(second.manifest.active.key, `playground-${commit}-2`);
+  assert.equal(second.manifest.previous.key, `playground-${commit}-1`);
 });

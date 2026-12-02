@@ -214,6 +214,7 @@ test("discovers approved immutable releases from __playground_deployment.json wh
     ...opts,
   });
   const discoveryEnv = {
+    PLAYGROUND_RELEASE_READ_TOKEN: "ghp_private_test",
     ASSETS: {
       fetch: async () => Response.json(deploymentMeta),
     },
@@ -292,7 +293,7 @@ test("supports releaseTracking=latest with workflow provenance verification and 
     referenced_workflows: [{ sha: toolingCommit, path: workflowPath }],
   });
   let listCalls = 0;
-  const discoveryEnv = { ASSETS: { fetch: async () => Response.json(deploymentMeta) } };
+  const discoveryEnv = { PLAYGROUND_RELEASE_READ_TOKEN: "ghp_private_test", ASSETS: { fetch: async () => Response.json(deploymentMeta) } };
   const fetcher = url => {
     const u = String(url);
     if (u === "https://api.github.com/repos/sample/app/releases?per_page=30") {
@@ -343,6 +344,7 @@ test("supports releaseTracking=latest with workflow provenance verification and 
 test("uses redirect=manual and explicitly rejects unexpected discovery redirects", async () => {
   resetDiscoveryCache();
   const discoveryEnv = {
+    PLAYGROUND_RELEASE_READ_TOKEN: "ghp_private_test",
     ASSETS: {
       fetch: async () => Response.json({
         mode: "dedicated",
@@ -361,4 +363,85 @@ test("uses redirect=manual and explicitly rejects unexpected discovery redirects
   assert.equal(seenRedirect, "manual");
   assert.equal(res.status, 502);
   assert.equal(await res.text(), "Unexpected release discovery redirect.");
+});
+
+test("public API-free manifest delivery rejects redirects, tampered manifests, and invalid attestations without calling api.github.com", async () => {
+  resetDiscoveryCache();
+  const toolingCommit = "c".repeat(40);
+  const tag = `playground-${commit}-21`;
+  const env = {
+    ASSETS: {
+      fetch: async () => Response.json({
+        mode: "dedicated",
+        repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+        ref: null,
+        releaseTracking: "latest",
+        prebuiltActivation: true,
+        toolingRepository: "lubusIN/laravel-playground",
+      }),
+    },
+  };
+
+  // 1. Rejects manifest 302 redirect without touching api.github.com
+  const redirectRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
+    assert.ok(!String(url).includes("api.github.com"));
+    return new Response(null, { status: 302, headers: { Location: "https://evil.example/latest.json" } });
+  });
+  assert.equal(redirectRes.status, 502);
+  assert.equal(await redirectRes.text(), "Unexpected release manifest redirect.");
+
+  // 2. Maps 404 manifest to empty registry (zero api.github.com calls)
+  resetDiscoveryCache();
+  const missingRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
+    assert.equal(String(url), "https://raw.githubusercontent.com/sample/app/playground-releases/latest.json");
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(missingRes.status, 200);
+  assert.deepEqual(await missingRes.json(), { version: 1, active: null, previous: null, releases: [] });
+
+  // 3. Rejects manifest with repository/workflow mismatch or invalid attestation checksum
+  resetDiscoveryCache();
+  const fakeAtt = JSON.stringify({ mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json" });
+  const fakeAttSha = createHash("sha256").update(fakeAtt).digest("hex");
+  const validShapeManifest = {
+    version: 1,
+    repository: "sample/app",
+    active: {
+      key: tag,
+      tag,
+      commit,
+      preparationRun: "21",
+      playgroundCommit: toolingCommit,
+      publishedAt: "2026-12-01T00:00:00Z",
+      descriptor: {
+        version: 1,
+        repository: "sample/app",
+        commit,
+        php: "8.4",
+        extensions: ["intl", "pdo_sqlite"],
+        prepared: { database: true, frontend: true },
+        archive: { bytes: bytes.length, sha256 },
+      },
+      attestation: {
+        asset: "workspace.zip.sigstore.json",
+        sha256: fakeAttSha,
+        bytes: Buffer.byteLength(fakeAtt),
+      },
+    },
+    previous: null,
+    workflow: {
+      repository: "lubusIN/laravel-playground",
+      file: "playground-prebuilt.yml",
+      commit: toolingCommit,
+    },
+  };
+  const badAttRes = await handleReleaseRequest({ request: new Request(base), env }, url => {
+    const u = String(url);
+    assert.ok(!u.includes("api.github.com"));
+    if (u.endsWith("/latest.json")) return Response.json(validShapeManifest);
+    if (u.endsWith("/workspace.zip.sigstore.json")) return new Response(fakeAtt, { status: 200 });
+    throw new Error(`Unexpected fetch ${u}`);
+  });
+  assert.equal(badAttRes.status, 502);
+  assert.equal(await badAttRes.text(), "Release attestation verification failed.");
 });

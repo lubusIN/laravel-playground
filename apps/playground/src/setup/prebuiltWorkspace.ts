@@ -40,16 +40,21 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
   if (registry.version !== 1 || typeof key !== "string" || !keyCommit ||
       (expectedCommit && keyCommit !== expectedCommit) || !Array.isArray(registry.releases)) return null;
   const approved = registry.releases.find((entry: any) => entry?.key === key);
-  if (!approved || !Number.isSafeInteger(approved.assetId) || !Number.isSafeInteger(approved.releaseId) ||
-      typeof approved.releaseRepository !== "string") throw new Error("The active release is missing its asset identity.");
+  const hasRestAssetId = Number.isSafeInteger(approved?.assetId) && Number.isSafeInteger(approved?.releaseId);
+  const hasManifestAssetId = typeof approved?.tag === "string" && /^[a-f0-9]{64}$/.test(approved?.attestationSha256 ?? "");
+  if (!approved || typeof approved.releaseRepository !== "string" || (!hasRestAssetId && !hasManifestAssetId)) {
+    throw new Error("The active release is missing its asset identity.");
+  }
   const url = new URL(`${RELEASE_PATH}/${key}/workspace.json`, origin);
   const response = await fetch(url, options);
   if (!response.ok) throw new Error(`Approved release descriptor returned HTTP ${response.status}.`);
   const value = await response.json();
   const release = parsePreparedRelease(value);
+  const restMatch = hasRestAssetId && value.releaseId === approved.releaseId && value.assetId === approved.assetId;
+  const manifestMatch = hasManifestAssetId && value.tag === approved.tag && value.attestationSha256 === approved.attestationSha256;
   if (release.repository.toLowerCase() !== `${revision.owner}/${revision.repo}`.toLowerCase() ||
       release.commit !== keyCommit || value.key !== key ||
-      value.releaseRepository !== approved.releaseRepository || value.releaseId !== approved.releaseId || value.assetId !== approved.assetId) {
+      value.releaseRepository !== approved.releaseRepository || (!restMatch && !manifestMatch)) {
     throw new Error("The prepared release does not match the approved application and asset.");
   }
   return { release, url, key };

@@ -3,8 +3,10 @@ import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  DESCRIPTOR_ASSET_NAME, isId, isRepository, MANAGED_RELEASE_PREFIX, matchManagedRelease, MAX_ARCHIVE_BYTES,
-  preparedDescriptor, readBoundedJson, RELEASE_KEY, RELEASE_PATH, RUN_ID, SHA256, SOURCE_SHA, tagFor, ZIP_ASSET_NAME,
+  ATTESTATION_ASSET_NAME, DESCRIPTOR_ASSET_NAME, isId, isRepository, MANAGED_RELEASE_PREFIX,
+  MANIFEST_BRANCH, MANIFEST_FILE, MANIFEST_VERSION, matchManagedRelease, MAX_ARCHIVE_BYTES,
+  MAX_ATTESTATION_BYTES, parseReleaseManifest, preparedDescriptor, readBoundedJson,
+  RELEASE_KEY, RELEASE_PATH, RUN_ID, SHA256, SOURCE_SHA, tagFor, ZIP_ASSET_NAME,
 } from "../../functions/_prebuilt_releases.mjs";
 
 const sha256 = value => createHash("sha256").update(value).digest("hex");
@@ -41,11 +43,13 @@ export function deploymentReferences(origin, value) {
     throw new Error("Invalid deployed workspace registry.");
   }
   const items = new Map();
-  for (const { key, releaseRepository, releaseId, assetId } of value.releases) {
-    if (!RELEASE_KEY.test(key) || !isRepository(releaseRepository) || !isId(releaseId) || !isId(assetId) || items.has(key)) {
+  for (const { key, releaseRepository, releaseId, assetId, tag, attestationSha256 } of value.releases) {
+    const hasIds = isId(releaseId) && isId(assetId);
+    const hasAttestation = typeof tag === "string" && SHA256.test(attestationSha256 || "");
+    if (!RELEASE_KEY.test(key) || !isRepository(releaseRepository) || (!hasIds && !hasAttestation) || items.has(key)) {
       throw new Error("Invalid deployed release reference.");
     }
-    items.set(key, { key, releaseRepository: releaseRepository.toLowerCase(), releaseId, assetId });
+    items.set(key, { key, releaseRepository: releaseRepository.toLowerCase(), releaseId, assetId, tag, attestationSha256 });
   }
   const { active, previous } = value;
   if ((active !== null && !items.has(active)) ||
@@ -180,6 +184,7 @@ async function readArtifact(directory, name, max) {
 
 export async function publishBundle(github, repository, artifact, {
   approved, publicDistributionApproved, tooling, verifyOptions, requireCleanAudit = false,
+  requireAttestation = false,
   checkImmutability = () => github("/immutable-releases"),
 }) {
   const { expectedSha, approvedSha, directory, runId } = artifact;
@@ -216,6 +221,18 @@ export async function publishBundle(github, repository, artifact, {
   if (source.archive.sha256 !== expectedSha || zip.length !== source.archive.bytes || sha256(zip) !== expectedSha) {
     throw new Error("Preparation artifact differs from the reviewed bytes.");
   }
+  let attestation = null;
+  let attestationBytes = null;
+  try {
+    attestationBytes = await readArtifact(directory, ATTESTATION_ASSET_NAME, MAX_ATTESTATION_BYTES);
+    JSON.parse(attestationBytes.toString("utf8"));
+    attestation = { asset: ATTESTATION_ASSET_NAME, sha256: sha256(attestationBytes), bytes: attestationBytes.length };
+  } catch {
+    if (requireAttestation) {
+      throw new Error("Publishing requires a valid workspace.zip.sigstore.json provenance attestation.");
+    }
+    attestationBytes = null;
+  }
   const key = tagFor(source, runId);
   if ((await listReleases(github)).some(release => release.tag_name === key) ||
       await github(`/git/ref/tags/${key}`, { allowMissing: true })) {
@@ -235,6 +252,9 @@ export async function publishBundle(github, repository, artifact, {
   };
   await upload(ZIP_ASSET_NAME, zip, "application/zip");
   await upload(DESCRIPTOR_ASSET_NAME, metadata, "application/json");
+  if (attestationBytes) {
+    await upload(ATTESTATION_ASSET_NAME, attestationBytes, "application/json");
+  }
   const published = await github(`/releases/${draft.id}`, { method: "PATCH", body: { draft: false, make_latest: "false" } });
   const release = matchManagedRelease(published);
   if (!release || release.id !== draft.id || release.key !== key) {
@@ -243,7 +263,109 @@ export async function publishBundle(github, repository, artifact, {
     }
     throw new Error("GitHub did not confirm an immutable Playground release.");
   }
-  return { ...source, key, tag: key, filename: ZIP_ASSET_NAME, releaseRepository: repository, releaseId: release.id, assetId: release.assetId };
+  return {
+    ...source,
+    key,
+    tag: key,
+    filename: ZIP_ASSET_NAME,
+    releaseRepository: repository,
+    releaseId: release.id,
+    assetId: release.assetId,
+    preparationRun: runId,
+    playgroundCommit: tooling.sha,
+    publishedAt: release.published,
+    attestation,
+  };
+}
+
+export function buildReleaseManifest({ repository, entry, currentManifest, workflow }) {
+  if (!entry?.attestation) throw new Error("Release manifest requires an attested release.");
+  const nextActive = {
+    key: entry.key,
+    tag: entry.tag,
+    commit: entry.commit,
+    preparationRun: String(entry.preparationRun),
+    playgroundCommit: entry.playgroundCommit,
+    publishedAt: entry.publishedAt,
+    descriptor: preparedDescriptor(entry),
+    attestation: entry.attestation,
+  };
+  let nextPrevious = currentManifest?.previous ?? null;
+  if (currentManifest?.active && currentManifest.active.key !== nextActive.key) {
+    nextPrevious = currentManifest.active;
+  } else if (nextPrevious?.key === nextActive.key) {
+    nextPrevious = null;
+  }
+  return parseReleaseManifest({
+    version: MANIFEST_VERSION,
+    repository,
+    active: nextActive,
+    previous: nextPrevious,
+    workflow,
+  });
+}
+
+export async function updateReleaseManifest(github, repository, entry, workflow, maxRetries = 3) {
+  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+    const existingRef = await github(`/git/ref/heads/${MANIFEST_BRANCH}`, { allowMissing: true });
+    let currentManifest = null;
+    let currentText = null;
+    if (existingRef?.object?.sha) {
+      const file = await github(`/contents/${MANIFEST_FILE}?ref=${MANIFEST_BRANCH}`, { allowMissing: true });
+      if (file?.content) {
+        currentText = Buffer.from(file.content, "base64").toString("utf8");
+        try {
+          currentManifest = parseReleaseManifest(currentText);
+        } catch {
+          currentManifest = null;
+        }
+      }
+    }
+    const nextManifest = buildReleaseManifest({ repository, entry, currentManifest, workflow });
+    const nextText = JSON.stringify(nextManifest, null, 2) + "\n";
+    if (currentText === nextText) {
+      return { updated: false, manifest: nextManifest };
+    }
+    const blob = await github("/git/blobs", {
+      method: "POST",
+      body: { content: nextText, encoding: "utf-8" },
+    });
+    const tree = await github("/git/trees", {
+      method: "POST",
+      body: {
+        tree: [{ path: MANIFEST_FILE, mode: "100644", type: "blob", sha: blob.sha }],
+      },
+    });
+    const commit = await github("/git/commits", {
+      method: "POST",
+      body: {
+        message: `chore(playground): publish ${entry.key}`,
+        tree: tree.sha,
+        parents: existingRef?.object?.sha ? [existingRef.object.sha] : [],
+      },
+    });
+    try {
+      if (existingRef?.object?.sha) {
+        await github(`/git/refs/heads/${MANIFEST_BRANCH}`, {
+          method: "PATCH",
+          body: { sha: commit.sha, force: false },
+        });
+      } else {
+        await github("/git/refs", {
+          method: "POST",
+          body: { ref: `refs/heads/${MANIFEST_BRANCH}`, sha: commit.sha },
+        });
+      }
+      return { updated: true, manifest: nextManifest, commitSha: commit.sha };
+    } catch (error) {
+      const message = String(error?.message || "");
+      if ((message.includes("HTTP 422") || message.includes("HTTP 409")) && attempt + 1 < maxRetries) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error("Could not update playground-releases manifest due to concurrent updates.");
 }
 
 function checkedOrigins(raw) {
@@ -283,7 +405,9 @@ export async function verifyReleaseDelivery(plan, fetcher = fetch) {
     if (!descriptor.ok) throw new Error("Active workspace descriptor is unavailable.");
     const value = await readBoundedJson(descriptor, 16_384);
     const actual = preparedDescriptor(value);
-    if (value.assetId !== active.assetId || value.releaseId !== active.id ||
+    const idMatches = (value.assetId === active.assetId && value.releaseId === active.id) ||
+      (value.tag === active.key && value.attestationSha256 === active.attestation?.sha256);
+    if (!idMatches ||
         value.releaseRepository?.toLowerCase() !== plan.repository.toLowerCase() ||
         JSON.stringify(actual) !== JSON.stringify(active.source)) {
       throw new Error("Active workspace descriptor differs from the approved release.");
@@ -358,8 +482,18 @@ async function run() {
       tooling,
       verifyOptions,
       requireCleanAudit: sameRun || env.REQUIRE_CLEAN_AUDIT === "true",
+      requireAttestation: env.REQUIRE_ATTESTATION === "true",
       checkImmutability,
     });
+    if (env.UPDATE_MANIFEST === "true") {
+      const manifestResult = await updateReleaseManifest(github, repository, result, {
+        repository: tooling.repository,
+        file: env.WORKFLOW_FILE || "playground-prebuilt.yml",
+        commit: tooling.sha,
+      });
+      result.manifestUpdated = manifestResult.updated;
+      result.manifestCommit = manifestResult.commitSha || null;
+    }
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -367,6 +501,16 @@ async function run() {
   const origins = checkedOrigins(env.PLAYGROUND_DEPLOYMENT_ORIGINS);
   const protectedKeys = JSON.parse(env.PLAYGROUND_PROTECTED_RELEASES || "[]");
   if (!Array.isArray(protectedKeys)) throw new Error("Expected a list of explicitly protected release keys.");
+  const manifestFile = await github(`/contents/${MANIFEST_FILE}?ref=${MANIFEST_BRANCH}`, { allowMissing: true });
+  if (manifestFile?.content) {
+    try {
+      const manifest = parseReleaseManifest(Buffer.from(manifestFile.content, "base64").toString("utf8"));
+      if (manifest.active?.key) protectedKeys.push(manifest.active.key);
+      if (manifest.previous?.key) protectedKeys.push(manifest.previous.key);
+    } catch {
+      // Ignore invalid manifest when planning retention.
+    }
+  }
   const options = { repository, target: env.ACTIVE_RELEASE ?? "", retain: Number(env.RETAIN ?? 3), protectedKeys };
   const readPlan = async () => {
     const [releases, state] = await Promise.all([listReleases(github), readDeployments(origins)]);

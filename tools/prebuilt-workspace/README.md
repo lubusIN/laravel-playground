@@ -6,9 +6,9 @@
 2. Enable **Immutable releases** in the application repository settings. For a public/internal repository, set the repository variable `PLAYGROUND_PUBLIC_DISTRIBUTION_APPROVED=true` once after reviewing dependency and licensing terms.
 3. Copy [playground-prebuilt.yml](examples/laravel/playground-prebuilt.yml) into your application's `.github/workflows/`, pin it to the reviewed Playground full commit SHA, and run **Publish Playground workspace** from the default branch.
    - `prepare` (`contents: read`) reuses an existing valid immutable prerelease if `(app commit, tooling commit)` already matches, or builds, sanitizes, verifies in Chromium (`--prepared-smoke`), and passes an internal temporary artifact (`retention-days: 1`).
-   - `publish` (`contents: write, actions: read`) verifies the artifact SHA-256 and provenance and publishes the versioned immutable prerelease `playground-<app commit>-<run ID>`.
-   - `cleanup` is **opt-in** (`cleanup: true` input or `PLAYGROUND_RELEASE_CLEANUP_ENABLED=true`) and retains the latest 3 releases while protecting active and rollback versions reported by `PLAYGROUND_DEPLOYMENT_ORIGINS`.
-4. On an approved dedicated Cloudflare Pages deployment (`VITE_PLAYGROUND_MODE=dedicated`, `VITE_PLAYGROUND_REPOSITORY`, `VITE_PLAYGROUND_REF=<40-char SHA>`, `VITE_PLAYGROUND_PREBUILT_ACTIVATION=true`, `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN`), `/__prebuilt_release__` automatically discovers the newest valid immutable prerelease for that pinned commit (or uses `PLAYGROUND_PREBUILT_RELEASES` if explicitly set). Saved visitor workspaces always take precedence.
+   - `publish` (`contents: write, actions: read, id-token: write, attestations: write`) generates a Sigstore build provenance attestation (`workspace.zip.sigstore.json`) via `actions/attest-build-provenance`, publishes the versioned immutable prerelease `playground-<app commit>-<run ID>`, and updates `latest.json` on an orphan `playground-releases` metadata branch (automatically created on first publish).
+   - `cleanup` is **opt-in** (`cleanup: true` input or `PLAYGROUND_RELEASE_CLEANUP_ENABLED=true`) and retains the latest 3 releases while protecting active and rollback versions from `latest.json` and `PLAYGROUND_DEPLOYMENT_ORIGINS`.
+4. On an approved dedicated Cloudflare Pages deployment (`VITE_PLAYGROUND_MODE=dedicated`, `VITE_PLAYGROUND_REPOSITORY`, `VITE_PLAYGROUND_REF=<40-char SHA>`, `VITE_PLAYGROUND_PREBUILT_ACTIVATION=true`, `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN`), `/__prebuilt_release__` delivers public releases **without GitHub REST API calls** by reading `https://raw.githubusercontent.com/<owner>/<repo>/playground-releases/latest.json`, verifying the `workspace.zip.sigstore.json` Sigstore provenance attestation offline in Cloudflare Workers, and streaming `workspace.zip` directly from GitHub's release download CDN (or uses `PLAYGROUND_PREBUILT_RELEASES` / `PLAYGROUND_RELEASE_READ_TOKEN` for explicit overrides or private repositories). Saved visitor workspaces always take precedence.
    - To track the latest valid immutable release automatically without updating `VITE_PLAYGROUND_REF` or redeploying Cloudflare for new application commits, set `VITE_PLAYGROUND_RELEASE_TRACKING=latest` on the dedicated build (the default remains `pinned`). Explicit rollback remains supported via `PLAYGROUND_PREBUILT_RELEASES` or pinning `VITE_PLAYGROUND_REF` in `pinned` mode.
 
 ## Call from an application repository (manual approval workflow)
@@ -84,7 +84,7 @@ Run the caller configuration, Function and retention checks with Python 3.11 and
 
 ```sh
 python3 tools/prebuilt-workspace/prepare_application_test.py
-node --test tools/prebuilt-workspace/release-delivery.test.mjs tools/prebuilt-workspace/release-lifecycle.test.mjs
+node --test tools/prebuilt-workspace/sigstore-verify.test.mjs tools/prebuilt-workspace/release-delivery.test.mjs tools/prebuilt-workspace/release-lifecycle.test.mjs
 ```
 
 ## Enable approved releases

@@ -1,8 +1,11 @@
 import {
-  DEFAULT_TOOLING_REPOSITORY, RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME,
-  isRepository, isTrustedRunProvenance, matchManagedRelease,
-  readReleaseRegistry, readBoundedJson, matchesAsset, releaseAssetPath, releaseBrowserUrl,
+  ATTESTATION_ASSET_NAME, DEFAULT_TOOLING_REPOSITORY, MAX_ATTESTATION_BYTES, MAX_MANIFEST_BYTES,
+  RELEASE_PATH, RELEASE_KEY, SOURCE_SHA, ZIP_ASSET_NAME,
+  isRepository, isTrustedRunProvenance, manifestRawUrl, matchManagedRelease,
+  parseReleaseManifest, readReleaseRegistry, readBoundedJson, matchesAsset,
+  releaseAssetBrowserUrl, releaseAssetPath, releaseBrowserUrl,
 } from "./_prebuilt_releases.mjs";
+import { verifyAttestationBundle } from "./_sigstore_verify.mjs";
 
 const MAX_BODY_TIME_MS = 60_000;
 const MAX_ACTIVE_DOWNLOADS = 4;
@@ -53,7 +56,9 @@ function assetRedirect(response) {
   discard(response);
   if (!location || location.length > 8192) throw new DeliveryError(502, "Unexpected release asset redirect.");
   const target = new URL(location);
-  if (target.origin !== "https://release-assets.githubusercontent.com" || target.username || target.password || target.hash) {
+  const allowedOrigin = target.origin === "https://release-assets.githubusercontent.com" ||
+    target.origin === "https://objects.githubusercontent.com";
+  if (!allowedOrigin || target.username || target.password || target.hash) {
     throw new DeliveryError(502, "Unexpected release asset redirect.");
   }
   return target;
@@ -62,18 +67,26 @@ function assetRedirect(response) {
 async function getUpstream(release, token, signal, fetcher) {
   const options = { method: "GET", redirect: "manual", signal };
   const publicHeaders = { Accept: "application/octet-stream", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
-  const api = new URL(releaseAssetPath(release), "https://api.github.com");
-  let response = await fetcher(api, { ...options, headers: {
-    ...publicHeaders, "X-GitHub-Api-Version": "2022-11-28",
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  } });
-  const type = response.headers.get("Content-Type") ?? "";
-  if (response.status === 200 && /(?:application\/json|\+json)(?:;|$)/i.test(type)) {
-    // Anonymous GitHub calls may return asset metadata instead of binary content.
-    if (!matchesAsset(await readBoundedJson(response, 16_384), release)) {
-      throw new DeliveryError(502, "Release provider metadata differs from the approved asset.");
+  let response;
+  if (release.manifestVerified) {
+    response = await fetcher(releaseAssetBrowserUrl(release.releaseRepository, release.tag, ZIP_ASSET_NAME), {
+      ...options,
+      headers: publicHeaders,
+    });
+  } else {
+    const api = new URL(releaseAssetPath(release), "https://api.github.com");
+    response = await fetcher(api, { ...options, headers: {
+      ...publicHeaders, "X-GitHub-Api-Version": "2022-11-28",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    } });
+    const type = response.headers.get("Content-Type") ?? "";
+    if (response.status === 200 && /(?:application\/json|\+json)(?:;|$)/i.test(type)) {
+      // Anonymous GitHub calls may return asset metadata instead of binary content.
+      if (!matchesAsset(await readBoundedJson(response, 16_384), release)) {
+        throw new DeliveryError(502, "Release provider metadata differs from the approved asset.");
+      }
+      response = await fetcher(releaseBrowserUrl(release), { ...options, headers: publicHeaders });
     }
-    response = await fetcher(releaseBrowserUrl(release), { ...options, headers: publicHeaders });
   }
   if ([301, 302, 303, 307, 308].includes(response.status)) {
     response = await fetcher(assetRedirect(response), { ...options, headers: publicHeaders });
@@ -276,6 +289,123 @@ async function fetchDiscoveredRegistry(target, token, fetcher) {
   return { active: keys[0] ?? null, previous: keys[1] ?? null, releases };
 }
 
+async function readBoundedBytes(response, maxBytes) {
+  const contentLength = response.headers.get("Content-Length");
+  if (contentLength !== null && (!/^[0-9]+$/.test(contentLength) || Number(contentLength) > maxBytes)) {
+    discard(response);
+    throw new DeliveryError(502, "Release provider payload exceeded size limit.");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new DeliveryError(502, "Release provider returned an empty response.");
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new DeliveryError(502, "Release provider payload exceeded size limit.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function fetchManifestRegistry(target, fetcher) {
+  const manifestResponse = await fetcher(manifestRawUrl(target.repository), {
+    method: "GET",
+    redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
+    headers: { Accept: "application/json", "User-Agent": "Laravel-Playground" },
+  });
+  if (manifestResponse.status >= 300 && manifestResponse.status < 400) {
+    discard(manifestResponse);
+    throw new DeliveryError(502, "Unexpected release manifest redirect.");
+  }
+  if (manifestResponse.status === 404) {
+    discard(manifestResponse);
+    return { active: null, previous: null, releases: new Map() };
+  }
+  checkedStatus(manifestResponse);
+  const manifestBytes = await readBoundedBytes(manifestResponse, MAX_MANIFEST_BYTES);
+  let manifest;
+  try {
+    manifest = parseReleaseManifest(new TextDecoder().decode(manifestBytes));
+  } catch {
+    throw new DeliveryError(502, "Release manifest failed validation.");
+  }
+  if (manifest.repository.toLowerCase() !== target.repository.toLowerCase() ||
+      manifest.workflow.repository.toLowerCase() !== target.toolingRepository.toLowerCase()) {
+    throw new DeliveryError(502, "Release manifest identity mismatch.");
+  }
+  const candidates = [manifest.active, manifest.previous]
+    .filter(entry => entry && (target.tracking === "latest" || entry.commit === target.commit));
+  const releases = new Map();
+  for (const entry of candidates) {
+    if (releases.has(entry.key)) continue;
+    const publicHeaders = { Accept: "application/json", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
+    let attResponse = await fetcher(releaseAssetBrowserUrl(target.repository, entry.tag, ATTESTATION_ASSET_NAME), {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+      headers: publicHeaders,
+    });
+    if ([301, 302, 303, 307, 308].includes(attResponse.status)) {
+      attResponse = await fetcher(assetRedirect(attResponse), {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000),
+        headers: publicHeaders,
+      });
+    }
+    checkedStatus(attResponse);
+    const attBytes = await readBoundedBytes(attResponse, MAX_ATTESTATION_BYTES);
+    if (attBytes.byteLength !== entry.attestation.bytes ||
+        await sha256Hex(attBytes) !== entry.attestation.sha256) {
+      throw new DeliveryError(502, "Release attestation checksum mismatch.");
+    }
+    try {
+      await verifyAttestationBundle(new TextDecoder().decode(attBytes), {
+        repository: target.repository,
+        commit: entry.commit,
+        archiveSha256: entry.descriptor.archive.sha256,
+        archiveName: ZIP_ASSET_NAME,
+        toolingRepository: target.toolingRepository,
+        playgroundCommit: entry.playgroundCommit,
+      });
+    } catch {
+      throw new DeliveryError(502, "Release attestation verification failed.");
+    }
+    releases.set(entry.key, {
+      ...entry.descriptor,
+      key: entry.key,
+      releaseRepository: target.repository,
+      tag: entry.tag,
+      filename: ZIP_ASSET_NAME,
+      attestationSha256: entry.attestation.sha256,
+      manifestVerified: true,
+    });
+  }
+  const keys = [...releases.keys()];
+  return { active: keys[0] ?? null, previous: keys[1] ?? null, releases };
+}
+
 async function discoverReleaseRegistry(target, token, fetcher) {
   const cacheKey = `${target.repository.toLowerCase()}:${target.tracking}:${target.commit || ""}:${target.toolingRepository.toLowerCase()}:${Boolean(token)}`;
   const cached = discoveryCache.get(cacheKey);
@@ -286,7 +416,9 @@ async function discoverReleaseRegistry(target, token, fetcher) {
   if (!pending) {
     pending = (async () => {
       try {
-        const registry = await fetchDiscoveredRegistry(target, token, fetcher);
+        const registry = token
+          ? await fetchDiscoveredRegistry(target, token, fetcher)
+          : await fetchManifestRegistry(target, fetcher);
         discoveryCache.set(cacheKey, { registry, expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS });
         return registry;
       } catch (error) {
@@ -338,8 +470,9 @@ export async function handleReleaseRequest({ request, env }, fetcher = fetch, de
     const json = value => respond(200, JSON.stringify(value), { "Content-Type": "application/json; charset=utf-8" });
     if (url.pathname === RELEASE_PATH || url.pathname === RELEASE_PATH + "/") {
       return json({ version: 1, active: registry.active, previous: registry.previous,
-        releases: [...registry.releases.values()].map(({ key, releaseRepository, releaseId, assetId }) =>
-          ({ key, releaseRepository, releaseId, assetId })) });
+        releases: [...registry.releases.values()].map(entry => entry.manifestVerified
+          ? { key: entry.key, releaseRepository: entry.releaseRepository, tag: entry.tag, attestationSha256: entry.attestationSha256 }
+          : { key: entry.key, releaseRepository: entry.releaseRepository, releaseId: entry.releaseId, assetId: entry.assetId }) });
     }
     const [key, filename, ...rest] = url.pathname.slice(RELEASE_PATH.length + 1).split("/");
     const entry = url.pathname.startsWith(RELEASE_PATH + "/") && RELEASE_KEY.test(key) && registry.releases.get(key);
