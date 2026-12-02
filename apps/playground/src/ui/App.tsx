@@ -1206,6 +1206,11 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
     try {
       const iframe = iframeRef.current;
       if (iframe && iframe.contentWindow) {
+        const currentHref = iframe.contentWindow.location.href;
+        if (!currentHref || currentHref === "about:blank") {
+          setPreviewError(null);
+          return;
+        }
         iframe.contentWindow.location.reload();
         setPreviewError(null);
         return;
@@ -3510,7 +3515,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
             sessionId: nextSession,
           });
           setAppScreen("workspace");
-          schedulePreviewReload();
           refreshChanges().catch(() => {});
           appendLauncherLog(`${prepared ? "Prepared workspace" : "Returning visit"} ready. Opening preview at ${effectivePath}`);
           return;
@@ -3851,7 +3855,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       // 11. Transition to Workspace Screen
       if (hostedTrust) bindTrustedPreview({ ...resolution, projectId: newProjectId, sessionId: nextSession });
       setAppScreen("workspace");
-      schedulePreviewReload();
       refreshChanges().catch(() => {});
     } catch (err: any) {
       setIsResolvingBranding(false);
