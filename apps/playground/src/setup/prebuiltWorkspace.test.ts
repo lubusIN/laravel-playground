@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { MAX_PROJECT_ARCHIVE_BYTES, unpackProjectArchive } from "./projectArchive";
 import { canActivatePreparedWorkspace, fetchActivePreparedRelease, parsePreparedRelease, validatePreparedArchive, type PreparedWorkspace } from "./prebuiltWorkspace";
+import { findCompatibleSavedWorkspace, isVerifiedPreparedProjectRecord } from "./validatePreparedWorkspace";
+import { generateGitHubProjectId, generateProjectSnapshotName, type ProjectRecord } from "../ui/projects/projectService";
+import type { DeploymentConfig } from "./deploymentConfig";
 
 vi.mock("./deploymentConfig", async importOriginal => {
   const original = await importOriginal<typeof import("./deploymentConfig")>();
@@ -120,5 +123,74 @@ describe("prebuilt workspace experiment", () => {
     expect(() => validatePreparedArchive({ ...files, ".env": strToU8("APP_KEY=a") }, prepared)).toThrow("runtime state");
     delete files["public/build/assets/app.js"];
     expect(() => validatePreparedArchive(files, prepared)).toThrow("missing asset");
+  });
+});
+
+describe("workspace compatibility and recovery in latest mode", () => {
+  const commit = "a".repeat(40);
+  const key = `playground-${commit}-42`;
+  const baseId = generateGitHubProjectId("owner", "app", commit, commit);
+  const latestDeployment: DeploymentConfig = {
+    mode: "dedicated",
+    repository: { owner: "owner", repo: "app", fullName: "owner/app" },
+    releaseTracking: "latest",
+    trustedPreviewOrigin: "https://demo.example.com",
+  };
+  const baseRecord = (overrides: Partial<ProjectRecord> = {}): ProjectRecord => ({
+    id: baseId,
+    snapshotName: generateProjectSnapshotName(baseId),
+    name: "App",
+    projectType: "github",
+    createdAt: 1,
+    lastOpenedAt: 1,
+    environment: { phpVersion: "8.4", laravelVersion: "12.x", database: "sqlite" },
+    gitHubRepo: { owner: "owner", repo: "app", commitSha: commit, ref: commit, verifiedReleaseKey: key },
+    ...overrides,
+  });
+
+  it("handles fresh session, valid saved workspace, legacy/incomplete records, and pinned->latest migration", () => {
+    // 1. Fresh browser session
+    expect(findCompatibleSavedWorkspace([], latestDeployment, "owner", "app")).toBeUndefined();
+
+    // 2. Valid saved prepared workspace
+    const valid = baseRecord();
+    expect(findCompatibleSavedWorkspace([valid], latestDeployment, "owner", "app")?.id).toBe(baseId);
+
+    // 3. Legacy workspace created before release tracking (no verifiedReleaseKey)
+    const legacy = baseRecord({
+      gitHubRepo: { owner: "owner", repo: "app", commitSha: commit, ref: commit },
+    });
+    expect(findCompatibleSavedWorkspace([legacy], latestDeployment, "owner", "app")).toBeUndefined();
+    expect(isVerifiedPreparedProjectRecord(legacy, "owner", "app")).toBe(false);
+
+    // 4. Incomplete or incompatible saved workspace (other repo, missing snapshotName, or mismatched key)
+    const otherRepo = baseRecord({
+      id: "gh-other-repo-1",
+      snapshotName: "proj-snap-gh-other-repo-1",
+      gitHubRepo: { owner: "other", repo: "repo", commitSha: commit, verifiedReleaseKey: key },
+    });
+    const missingSnapshot = baseRecord({ snapshotName: undefined });
+    const badKey = baseRecord({
+      gitHubRepo: { owner: "owner", repo: "app", commitSha: commit, verifiedReleaseKey: `playground-${"b".repeat(40)}-42` },
+    });
+    expect(findCompatibleSavedWorkspace([otherRepo, missingSnapshot, badKey], latestDeployment, "owner", "app")).toBeUndefined();
+
+    // 5. Migrated non-colliding prepared workspace alongside preserved legacy workspace
+    const preparedId = `${baseId}-prepared-42`;
+    const preparedAlongside = baseRecord({
+      id: preparedId,
+      snapshotName: generateProjectSnapshotName(preparedId),
+    });
+    expect(findCompatibleSavedWorkspace([legacy, preparedAlongside], latestDeployment, "owner", "app")?.id).toBe(preparedId);
+
+    // 6. Migration from pinned mode: pinned record WITH verifiedReleaseKey stays compatible in latest mode
+    const pinnedWithKey: DeploymentConfig = {
+      mode: "dedicated",
+      repository: { owner: "owner", repo: "app", fullName: "owner/app" },
+      ref: commit,
+      trustedPreviewOrigin: "https://demo.example.com",
+    };
+    expect(findCompatibleSavedWorkspace([valid], pinnedWithKey, "owner", "app")?.id).toBe(baseId);
+    expect(findCompatibleSavedWorkspace([valid], latestDeployment, "owner", "app")?.id).toBe(baseId);
   });
 });

@@ -77,7 +77,7 @@ import {
 } from "../setup/deploymentConfig";
 import { discoverPlaygroundConfigFromWorkspace } from "../setup/playgroundConfig";
 import { canActivatePreparedWorkspace } from "../setup/prebuiltWorkspace";
-import { activatePreparedWorkspace } from "../setup/validatePreparedWorkspace";
+import { activatePreparedWorkspace, findCompatibleSavedWorkspace } from "../setup/validatePreparedWorkspace";
 import {
   DEFAULT_PLAYGROUND_BRANDING,
   cacheProjectBranding,
@@ -3078,6 +3078,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
         : "/__composer_proxy__";
 
+      await reconcileProjectCheckpointRecords().catch(() => {});
       let existingRecords = loadProjectRecords();
       const olderProject = existingRecords.find(
         (r) =>
@@ -3090,23 +3091,17 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       setGitHubLauncherStepMsg("Resolving repository information...");
       const trackingLatest = deploymentConfig.mode === "dedicated" && deploymentConfig.releaseTracking === "latest";
       const requestedRevision = { owner: params.owner, repo: params.repo, commitSha: params.ref?.toLowerCase() || "" };
-      const tryPrepared = !existingRecords.length && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href));
       const savedLatestProject = trackingLatest
-        ? existingRecords.find((record) => {
-            if (record.projectType !== "github" || !record.gitHubRepo?.commitSha) return false;
-            const expectedId = generateGitHubProjectId(
-              params.owner,
-              params.repo,
-              record.gitHubRepo.commitSha,
-              record.gitHubRepo.commitSha
-            );
-            return (
-              record.id === expectedId &&
-              record.snapshotName === generateProjectSnapshotName(expectedId) &&
-              matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo)
-            );
-          })
+        ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo)
         : undefined;
+      const compatiblePinnedProject = !trackingLatest
+        ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo) ??
+          (!hostedTrust
+            ? findMatchingSavedGitHubProject(existingRecords, params.owner, params.repo, params.ref, params.ref) ?? undefined
+            : undefined)
+        : undefined;
+      const hasCompatibleSaved = Boolean(savedLatestProject || compatiblePinnedProject);
+      let tryPrepared = !hasCompatibleSaved && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href));
       if (hostedTrust && trackingLatest && !savedLatestProject && !tryPrepared) {
         throw new Error("Trusted release-tracking mode requires prebuilt activation.");
       }
@@ -3232,6 +3227,18 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       setPreviewUrl(p);
 
       let prepared: Awaited<ReturnType<typeof activatePreparedWorkspace>> = null;
+      let allowPreparedRecovery = false;
+      if (!tryPrepared && savedProject?.snapshotName && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href))) {
+        const snapValid = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
+        if (!snapValid) {
+          appendLauncherLog("Saved workspace snapshot is incomplete; recovering from approved prebuilt release...");
+          tryPrepared = true;
+          allowPreparedRecovery = true;
+          if (trackingLatest) {
+            resolution = null;
+          }
+        }
+      }
       if (tryPrepared) {
         const controller = new AbortController();
         setPreparedAbort(controller);
@@ -3250,6 +3257,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
               setGitHubLauncherProgress(null);
             },
             error => appendLauncherLog(`Prepared workspace skipped: ${error instanceof Error ? error.message : String(error)}`),
+            { allowRecovery: allowPreparedRecovery },
           );
         } finally {
           setPreparedAbort(null);
@@ -3259,20 +3267,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         await reconcileProjectCheckpointRecords();
         existingRecords = loadProjectRecords();
         savedProject = prepared?.record ?? (trackingLatest
-          ? existingRecords.find((record) => {
-              if (record.projectType !== "github" || !record.gitHubRepo?.commitSha) return false;
-              const expectedId = generateGitHubProjectId(
-                params.owner,
-                params.repo,
-                record.gitHubRepo.commitSha,
-                record.gitHubRepo.commitSha
-              );
-              return (
-                record.id === expectedId &&
-                record.snapshotName === generateProjectSnapshotName(expectedId) &&
-                matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo)
-              );
-            })
+          ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo) ?? null
           : findMatchingSavedGitHubProject(
               existingRecords,
               params.owner,

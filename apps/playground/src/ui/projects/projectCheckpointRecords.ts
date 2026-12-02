@@ -16,8 +16,13 @@ export async function reconcileProjectCheckpointRecords(): Promise<void> {
             removeProjectRecord(records, change.projectId);
           }
         } else {
-          if (!records.some(record => record.id === change.record.id)) {
+          const existingIndex = records.findIndex(record => record.id === change.record.id);
+          if (existingIndex === -1) {
             saveProjectRecords([change.record, ...records]);
+          } else if (change.record.gitHubRepo?.verifiedReleaseKey) {
+            const next = records.slice();
+            next[existingIndex] = change.record;
+            saveProjectRecords(next);
           }
           if (change.workspace) saveProjectWorkspaceState(change.record.id, change.workspace, true);
           if (change.active && !getActiveProjectId()) setActiveProjectId(change.record.id, true);

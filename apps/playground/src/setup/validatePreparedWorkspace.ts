@@ -1,6 +1,6 @@
 import type { PlaygroundApi, ProjectResumeContext } from "../php/client";
 import { generateGitHubProjectId, generateProjectSnapshotName, loadProjectRecords, type ProjectRecord } from "../ui/projects/projectService";
-import type { TrustedPreviewRevision } from "./deploymentConfig";
+import { isVerifiedReleaseKeyForCommit, matchesTrustedPreviewRevision, type DeploymentConfig, type TrustedPreviewRevision } from "./deploymentConfig";
 import { discoverPlaygroundConfigFromWorkspace } from "./playgroundConfig";
 import { downloadPreparedWorkspace, fetchActivePreparedRelease, type PreparedWorkspace } from "./prebuiltWorkspace";
 import { executeAutoLoginSession } from "./projectSetupOrchestrator";
@@ -31,31 +31,83 @@ export async function validatePreparedWorkspace(api: PlaygroundApi, release: Pre
   return { config, framework, previewPath };
 }
 
+export function isVerifiedPreparedProjectRecord(
+  record: ProjectRecord | null | undefined,
+  owner: string,
+  repo: string,
+  commitSha?: string,
+): boolean {
+  if (!record || record.projectType !== "github" || !record.gitHubRepo?.commitSha) return false;
+  if (record.gitHubRepo.owner.toLowerCase() !== owner.toLowerCase() ||
+      record.gitHubRepo.repo.toLowerCase() !== repo.toLowerCase()) return false;
+  if (commitSha && record.gitHubRepo.commitSha.toLowerCase() !== commitSha.toLowerCase()) return false;
+  const baseId = generateGitHubProjectId(owner, repo, record.gitHubRepo.commitSha, record.gitHubRepo.commitSha);
+  if (record.id !== baseId && !record.id.startsWith(`${baseId}-prepared-`)) return false;
+  if (record.snapshotName !== generateProjectSnapshotName(record.id)) return false;
+  return isVerifiedReleaseKeyForCommit(record.gitHubRepo.verifiedReleaseKey, record.gitHubRepo.commitSha);
+}
+
+export function findCompatibleSavedWorkspace(
+  records: ProjectRecord[],
+  deploymentConfig: DeploymentConfig,
+  owner: string,
+  repo: string,
+): ProjectRecord | undefined {
+  if (deploymentConfig.mode === "dedicated" && deploymentConfig.releaseTracking === "latest") {
+    return records.find(
+      (record) =>
+        isVerifiedPreparedProjectRecord(record, owner, repo) &&
+        matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo),
+    );
+  }
+  if (deploymentConfig.mode === "dedicated" && deploymentConfig.trustedPreviewOrigin && deploymentConfig.ref) {
+    const pinnedId = generateGitHubProjectId(owner, repo, deploymentConfig.ref, deploymentConfig.ref);
+    return records.find(
+      (record) =>
+        record.projectType === "github" &&
+        record.id === pinnedId &&
+        record.snapshotName === generateProjectSnapshotName(pinnedId) &&
+        matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo),
+    );
+  }
+  return undefined;
+}
+
 export async function activatePreparedWorkspace(
   api: PlaygroundApi, revision: TrustedPreviewRevision, origin: string, signal: AbortSignal,
   onDownload: (bytes: number, total: number) => void, onRestore: () => void, onFailure: (error: unknown) => void,
+  options?: { allowRecovery?: boolean },
 ) {
   let context: ProjectResumeContext | undefined;
+  const allowRecovery = options?.allowRecovery === true;
+  const hasVerifiedSaved = (commitSha?: string) =>
+    !allowRecovery &&
+    loadProjectRecords().some(record => isVerifiedPreparedProjectRecord(record, revision.owner, revision.repo, commitSha));
   const activate = async () => {
-    if (loadProjectRecords().length) return null;
+    if (hasVerifiedSaved(revision.commitSha || undefined)) return null;
     const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(65_000)]);
     const candidate = await fetchActivePreparedRelease(revision, origin, downloadSignal);
     if (!candidate) return null;
     const { release, url, key } = candidate;
+    if (hasVerifiedSaved(release.commit)) return null;
     onDownload(0, release.archive.bytes);
     const zip = await downloadPreparedWorkspace(release, url, downloadSignal, bytes => onDownload(bytes, release.archive.bytes));
     signal.throwIfAborted();
-    if (loadProjectRecords().length) return null;
+    if (hasVerifiedSaved(release.commit)) return null;
     onRestore();
     const { owner, repo } = revision;
-    const id = generateGitHubProjectId(owner, repo, release.commit, release.commit);
+    const baseId = generateGitHubProjectId(owner, repo, release.commit, release.commit);
+    const existingRecords = loadProjectRecords();
+    const hasIdCollision = existingRecords.some(record => record.id === baseId);
+    const runSuffix = key.split("-").pop() || "1";
+    const id = hasIdCollision && !allowRecovery ? `${baseId}-prepared-${runSuffix}` : baseId;
     const snapshotName = generateProjectSnapshotName(id);
     context = { projectId: id, sessionId: crypto.randomUUID(), snapshotName, phpVersion: release.php };
     await api.stagePreparedWorkspace(zip, release, context);
     signal.throwIfAborted();
     const { config, framework, previewPath } = await validatePreparedWorkspace(api, release);
     signal.throwIfAborted();
-    if (loadProjectRecords().length) throw new Error("A saved workspace became available during setup.");
+    if (hasVerifiedSaved(release.commit)) throw new Error("A saved workspace became available during setup.");
     const now = Date.now();
     const record: ProjectRecord = {
       id, snapshotName, name: config.name || release.repository, projectType: "github", createdAt: now, lastOpenedAt: now,
