@@ -66,7 +66,7 @@ test("accepts direct binary replies and streams chunks before the upstream compl
     assert.equal(url.pathname, releaseAssetPath(release));
     assert.equal(url.origin, "https://api.github.com");
     assert.equal(options.headers.Authorization, "Bearer test-only token");
-    assert.equal(options.cache, "no-store");
+    assert.equal(options.redirect, "manual");
     return readyZip(new ReadableStream({ start(controller) { upstream = controller; } }));
   };
   const response = await call(fetcher);
@@ -338,4 +338,27 @@ test("supports releaseTracking=latest with workflow provenance verification and 
   assert.equal(zipRes.status, 200);
   assert.deepEqual(new Uint8Array(await zipRes.arrayBuffer()), bytes);
   assert.equal(listCalls, 1);
+});
+
+test("uses redirect=manual and explicitly rejects unexpected discovery redirects", async () => {
+  resetDiscoveryCache();
+  const discoveryEnv = {
+    ASSETS: {
+      fetch: async () => Response.json({
+        mode: "dedicated",
+        repository: { owner: "sample", repo: "app", fullName: "sample/app" },
+        ref: null,
+        releaseTracking: "latest",
+        prebuiltActivation: true,
+      }),
+    },
+  };
+  let seenRedirect = "";
+  const res = await handleReleaseRequest({ request: new Request(base), env: discoveryEnv }, (_url, options) => {
+    seenRedirect = options.redirect;
+    return new Response(null, { status: 302, headers: { Location: "https://evil.example/releases" } });
+  });
+  assert.equal(seenRedirect, "manual");
+  assert.equal(res.status, 502);
+  assert.equal(await res.text(), "Unexpected release discovery redirect.");
 });

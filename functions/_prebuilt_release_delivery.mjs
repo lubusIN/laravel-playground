@@ -60,7 +60,7 @@ function assetRedirect(response) {
 }
 
 async function getUpstream(release, token, signal, fetcher) {
-  const options = { method: "GET", redirect: "manual", cache: "no-store", signal };
+  const options = { method: "GET", redirect: "manual", signal };
   const publicHeaders = { Accept: "application/octet-stream", "Accept-Encoding": "identity", "User-Agent": "Laravel-Playground" };
   const api = new URL(releaseAssetPath(release), "https://api.github.com");
   let response = await fetcher(api, { ...options, headers: {
@@ -199,8 +199,7 @@ async function resolveApprovedTarget(env, requestUrl) {
 async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
   const response = await fetcher(new URL(path, "https://api.github.com"), {
     method: "GET",
-    redirect: "error",
-    cache: "no-store",
+    redirect: "manual",
     signal: AbortSignal.timeout(15_000),
     headers: {
       Accept: "application/vnd.github+json",
@@ -209,12 +208,23 @@ async function fetchGitHubApiJson(path, token, fetcher, maxBytes) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
-  if (response.status === 404) return null;
+  if (response.status >= 300 && response.status < 400) {
+    discard(response);
+    throw new DeliveryError(502, "Unexpected release discovery redirect.");
+  }
+  if (response.status === 404) {
+    discard(response);
+    return null;
+  }
   if (response.status === 429 || (response.status === 403 &&
       (response.headers.get("X-RateLimit-Remaining") === "0" || response.headers.has("Retry-After")))) {
+    discard(response);
     throw new DeliveryError(503, "Release provider rate limited the request.");
   }
-  if (!response.ok) throw new DeliveryError(502, "Release discovery failed.");
+  if (!response.ok) {
+    discard(response);
+    throw new DeliveryError(502, "Release discovery failed.");
+  }
   return readBoundedJson(response, maxBytes);
 }
 
@@ -341,6 +351,19 @@ export async function handleReleaseRequest({ request, env }, fetcher = fetch, de
     return await download(request, entry, env.PLAYGROUND_RELEASE_READ_TOKEN, fetcher, deadline);
   } catch (error) {
     const status = error instanceof DeliveryError ? error.status : 502;
+    if (!(error instanceof DeliveryError)) {
+      let pathname = "";
+      try {
+        pathname = new URL(request.url).pathname;
+      } catch {
+        // ignore invalid URL in diagnostic logging
+      }
+      console.error("[prebuilt_release_delivery] unexpected error", {
+        name: error instanceof Error ? error.name : "Error",
+        message: error instanceof Error ? error.message : String(error),
+        pathname,
+      });
+    }
     return respond(status, error instanceof DeliveryError ? error.message : "Release asset could not be delivered.",
       status === 503 || status === 429 ? { "Retry-After": "60" } : undefined);
   }
