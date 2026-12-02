@@ -1011,9 +1011,9 @@ type ExposedApi = {
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<any>;
   importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<ZipImportResult>;
-  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void>;
+  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext, options?: { allowRecovery?: boolean }): Promise<void>;
   discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
-  commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd): Promise<void>;
+  commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd, options?: { allowRecovery?: boolean }): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -5124,13 +5124,12 @@ async function clearWorkspaceContents({ keepMarker }: { keepMarker: boolean }): 
 
 let stagedPreparedWorkspace: ProjectResumeContext | null = null;
 
-async function assertEmptyPreparedWorkspaceStorage(): Promise<void> {
-  if (await idbGetSnapshot() || (await idbListNamedSnapshots()).length || await idbGetSetupState()) {
-    throw new Error("Existing Playground data takes priority. Open the normal project launcher.");
-  }
-}
-
-async function stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void> {
+async function stagePreparedWorkspace(
+  buffer: ArrayBuffer,
+  expected: PreparedWorkspace,
+  context: ProjectResumeContext,
+  options?: { allowRecovery?: boolean },
+): Promise<void> {
   const experiment = import.meta.env.VITE_PLAYGROUND_PREBUILT_EXPERIMENT === "true" &&
     ["localhost", "127.0.0.1", "[::1]"].includes(self.location.hostname);
   const [owner, repo] = expected.repository.split("/");
@@ -5138,7 +5137,10 @@ async function stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWor
     throw new Error("The prepared workspace does not match the deployment configuration.");
   }
   if (php || initPromise || currentOwnerProjectId) throw new Error("Start the experiment in a fresh browser profile.");
-  await assertEmptyPreparedWorkspaceStorage();
+  const existingTargetSnapshot = await idbGetNamedSnapshot(context.snapshotName);
+  if (existingTargetSnapshot && !options?.allowRecovery) {
+    throw new Error("Existing Playground snapshot already exists for this workspace.");
+  }
   if (php || initPromise || currentOwnerProjectId || stagedPreparedWorkspace) throw new Error("The worker is already in use.");
   const start = performance.now();
   const entries = unpackProjectArchive(new Uint8Array(buffer));
@@ -5187,7 +5189,11 @@ async function discardPreparedWorkspace(context: ProjectResumeContext): Promise<
   persistSuspended = false;
 }
 
-async function commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd): Promise<void> {
+async function commitPreparedWorkspace(
+  context: ProjectResumeContext,
+  change: ProjectCheckpointAdd,
+  options?: { allowRecovery?: boolean },
+): Promise<void> {
   if (!stagedPreparedWorkspace || !isTransitioningProject ||
       stagedPreparedWorkspace.projectId !== context.projectId || currentOwnerProjectId !== context.projectId ||
       currentSessionId !== context.sessionId || stagedPreparedWorkspace.sessionId !== context.sessionId ||
@@ -5206,26 +5212,20 @@ async function commitPreparedWorkspace(context: ProjectResumeContext, change: Pr
   const snapshot = { ...installed, zip: new Uint8Array(source).buffer };
   const vendorName = `proj-vendor-${writer.projectId}`;
   await checkpointWrite((store, fail) => {
-    const named = store.getKey(IDBKeyRange.bound(NAMED_PREFIX, NAMED_PREFIX + "\uffff"));
-    named.onsuccess = () => {
-      try {
-        readCheckpointKeys(store, [SNAPSHOT_KEY, SETUP_STATE_KEY, OVERLAY_WRITER_KEY, writerKey(writer.projectId), ownerKey(writer.snapshotName)],
-          fail, (overlay, setup, overlayWriter, previous, owner) => {
-            assertCurrentCheckpoint(writer, epoch);
-            if (named.result || overlay || setup || overlayWriter || previous || owner) {
-              throw new Error("Existing Playground data takes priority. Open the normal project launcher.");
-            }
-            store.put(snapshot, SNAPSHOT_KEY);
-            store.put({ ...snapshot, name: writer.snapshotName }, namedSnapshotKey(writer.snapshotName));
-            store.put({ ...installed, zip: new Uint8Array(vendor.zip).buffer, name: vendorName }, namedSnapshotKey(vendorName));
-            store.put(writer, writerKey(writer.projectId));
-            store.put(writer, OVERLAY_WRITER_KEY);
-            store.put(writer.projectId, ownerKey(writer.snapshotName));
-            store.put(cookieStore.cookies, projectCookiesKey(writer.projectId));
-            store.put(change, changeKey(change));
-          });
-      } catch (error) { fail(error); }
-    };
+    readCheckpointKeys(store, [namedSnapshotKey(writer.snapshotName)], fail, (existingTargetSnap) => {
+      assertCurrentCheckpoint(writer, epoch);
+      if (existingTargetSnap && !options?.allowRecovery) {
+        throw new Error("Existing Playground snapshot already exists for this workspace.");
+      }
+      store.put(snapshot, SNAPSHOT_KEY);
+      store.put({ ...snapshot, name: writer.snapshotName }, namedSnapshotKey(writer.snapshotName));
+      store.put({ ...installed, zip: new Uint8Array(vendor.zip).buffer, name: vendorName }, namedSnapshotKey(vendorName));
+      store.put(writer, writerKey(writer.projectId));
+      store.put(writer, OVERLAY_WRITER_KEY);
+      store.put(writer.projectId, ownerKey(writer.snapshotName));
+      store.put(cookieStore.cookies, projectCookiesKey(writer.projectId));
+      store.put(change, changeKey(change));
+    });
   });
   notifyCheckpointWriterChange(context.projectId);
   profilePhpEvent("archive-end", "prepared-checkpoint", { sourceBytes: source.byteLength, vendorBytes: vendor.zip.byteLength });

@@ -208,9 +208,9 @@ export type PlaygroundApi = {
   sqliteListTables(): Promise<string[]>;
   sqliteQuery(sql: string, options?: { maxRows?: number }): Promise<SqliteQueryResult>;
   importZip(buffer: ArrayBuffer, options?: { mode?: "merge" | "replace"; persistVendor?: boolean; context?: FsOperationContext; phpVersion?: "8.3" | "8.4" }): Promise<ZipImportResult>;
-  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext): Promise<void>;
+  stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext, options?: { allowRecovery?: boolean }): Promise<void>;
   discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
-  commitPreparedWorkspace(context: ProjectResumeContext, change: Extract<ProjectCheckpointChange, { kind: "add" }>): Promise<void>;
+  commitPreparedWorkspace(context: ProjectResumeContext, change: Extract<ProjectCheckpointChange, { kind: "add" }>, options?: { allowRecovery?: boolean }): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];

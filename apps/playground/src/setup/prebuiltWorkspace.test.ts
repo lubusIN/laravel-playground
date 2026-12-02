@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { MAX_PROJECT_ARCHIVE_BYTES, unpackProjectArchive } from "./projectArchive";
 import { canActivatePreparedWorkspace, fetchActivePreparedRelease, parsePreparedRelease, validatePreparedArchive, type PreparedWorkspace } from "./prebuiltWorkspace";
-import { findCompatibleSavedWorkspace, isVerifiedPreparedProjectRecord } from "./validatePreparedWorkspace";
+import { allocateUnusedPreparedProjectId, findCompatibleSavedWorkspace, isVerifiedPreparedProjectRecord } from "./validatePreparedWorkspace";
 import { generateGitHubProjectId, generateProjectSnapshotName, type ProjectRecord } from "../ui/projects/projectService";
 import type { DeploymentConfig } from "./deploymentConfig";
 
@@ -192,5 +192,37 @@ describe("workspace compatibility and recovery in latest mode", () => {
     };
     expect(findCompatibleSavedWorkspace([valid], pinnedWithKey, "owner", "app")?.id).toBe(baseId);
     expect(findCompatibleSavedWorkspace([valid], latestDeployment, "owner", "app")?.id).toBe(baseId);
+  });
+
+  it("targets only the exact damaged workspace during recovery and allocates genuinely unused IDs on collision", () => {
+    const legacy = baseRecord({
+      gitHubRepo: { owner: "owner", repo: "app", commitSha: commit, ref: commit },
+    });
+    const preparedId = `${baseId}-prepared-42`;
+    const damagedPrepared = baseRecord({
+      id: preparedId,
+      snapshotName: generateProjectSnapshotName(preparedId),
+    });
+
+    // Fresh allocation uses baseId
+    expect(allocateUnusedPreparedProjectId([], "owner", "app", commit, key)).toBe(baseId);
+
+    // Collision with legacy workspace allocates -prepared-<run>
+    expect(allocateUnusedPreparedProjectId([legacy], "owner", "app", commit, key)).toBe(preparedId);
+
+    // Collision with both baseId and -prepared-<run> allocates -prepared-<run>-2
+    expect(allocateUnusedPreparedProjectId([legacy, damagedPrepared], "owner", "app", commit, key)).toBe(`${preparedId}-2`);
+
+    // Recovery targets ONLY the exact damaged workspace (preparedId), never the legacy workspace at baseId
+    expect(allocateUnusedPreparedProjectId([legacy, damagedPrepared], "owner", "app", commit, key, preparedId)).toBe(preparedId);
+
+    // Recovery cannot overwrite a legacy workspace even if recoverProjectId pointed to baseId
+    expect(allocateUnusedPreparedProjectId([legacy], "owner", "app", commit, key, baseId)).toBe(preparedId);
+
+    // Recovery for a previous commit does not overwrite an older workspace when activating a newer commit
+    const commitB = "b".repeat(40);
+    const keyB = `playground-${commitB}-99`;
+    const baseIdB = generateGitHubProjectId("owner", "app", commitB, commitB);
+    expect(allocateUnusedPreparedProjectId([legacy, damagedPrepared], "owner", "app", commitB, keyB, preparedId)).toBe(baseIdB);
   });
 });

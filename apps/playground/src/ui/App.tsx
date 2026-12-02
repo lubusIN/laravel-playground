@@ -3227,13 +3227,13 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       setPreviewUrl(p);
 
       let prepared: Awaited<ReturnType<typeof activatePreparedWorkspace>> = null;
-      let allowPreparedRecovery = false;
+      let recoverProjectId: string | undefined;
       if (!tryPrepared && savedProject?.snapshotName && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href))) {
         const snapValid = await validateSavedProjectSnapshot(activeApi, savedProject.snapshotName);
         if (!snapValid) {
           appendLauncherLog("Saved workspace snapshot is incomplete; recovering from approved prebuilt release...");
           tryPrepared = true;
-          allowPreparedRecovery = true;
+          recoverProjectId = savedProject.id;
           if (trackingLatest) {
             resolution = null;
           }
@@ -3257,7 +3257,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
               setGitHubLauncherProgress(null);
             },
             error => appendLauncherLog(`Prepared workspace skipped: ${error instanceof Error ? error.message : String(error)}`),
-            { allowRecovery: allowPreparedRecovery },
+            { recoverProjectId },
           );
         } finally {
           setPreparedAbort(null);
@@ -3266,7 +3266,9 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         // Replay committed metadata before considering source setup, including commits made in another tab.
         await reconcileProjectCheckpointRecords();
         existingRecords = loadProjectRecords();
-        savedProject = prepared?.record ?? (trackingLatest
+        savedProject = prepared?.record ?? (recoverProjectId
+          ? null
+          : trackingLatest
           ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo) ?? null
           : findMatchingSavedGitHubProject(
               existingRecords,

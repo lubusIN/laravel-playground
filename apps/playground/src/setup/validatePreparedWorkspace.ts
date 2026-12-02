@@ -73,16 +73,48 @@ export function findCompatibleSavedWorkspace(
   return undefined;
 }
 
+export function allocateUnusedPreparedProjectId(
+  existingRecords: ProjectRecord[],
+  owner: string,
+  repo: string,
+  commit: string,
+  releaseKey: string,
+  recoverProjectId?: string,
+): string {
+  const existingIds = new Set(existingRecords.map(record => record.id));
+  if (recoverProjectId) {
+    const damaged = existingRecords.find(record => record.id === recoverProjectId);
+    if (isVerifiedPreparedProjectRecord(damaged, owner, repo, commit)) {
+      return recoverProjectId;
+    }
+  }
+  const baseId = generateGitHubProjectId(owner, repo, commit, commit);
+  if (!existingIds.has(baseId)) {
+    return baseId;
+  }
+  const runSuffix = releaseKey.split("-").pop() || "1";
+  const preferred = `${baseId}-prepared-${runSuffix}`;
+  if (!existingIds.has(preferred)) {
+    return preferred;
+  }
+  let attempt = 2;
+  while (existingIds.has(`${preferred}-${attempt}`)) {
+    attempt++;
+  }
+  return `${preferred}-${attempt}`;
+}
+
 export async function activatePreparedWorkspace(
   api: PlaygroundApi, revision: TrustedPreviewRevision, origin: string, signal: AbortSignal,
   onDownload: (bytes: number, total: number) => void, onRestore: () => void, onFailure: (error: unknown) => void,
-  options?: { allowRecovery?: boolean },
+  options?: { recoverProjectId?: string },
 ) {
   let context: ProjectResumeContext | undefined;
-  const allowRecovery = options?.allowRecovery === true;
+  const recoverProjectId = options?.recoverProjectId;
   const hasVerifiedSaved = (commitSha?: string) =>
-    !allowRecovery &&
-    loadProjectRecords().some(record => isVerifiedPreparedProjectRecord(record, revision.owner, revision.repo, commitSha));
+    loadProjectRecords().some(record =>
+      record.id !== recoverProjectId &&
+      isVerifiedPreparedProjectRecord(record, revision.owner, revision.repo, commitSha));
   const activate = async () => {
     if (hasVerifiedSaved(revision.commitSha || undefined)) return null;
     const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(65_000)]);
@@ -96,14 +128,10 @@ export async function activatePreparedWorkspace(
     if (hasVerifiedSaved(release.commit)) return null;
     onRestore();
     const { owner, repo } = revision;
-    const baseId = generateGitHubProjectId(owner, repo, release.commit, release.commit);
-    const existingRecords = loadProjectRecords();
-    const hasIdCollision = existingRecords.some(record => record.id === baseId);
-    const runSuffix = key.split("-").pop() || "1";
-    const id = hasIdCollision && !allowRecovery ? `${baseId}-prepared-${runSuffix}` : baseId;
+    const id = allocateUnusedPreparedProjectId(loadProjectRecords(), owner, repo, release.commit, key, recoverProjectId);
     const snapshotName = generateProjectSnapshotName(id);
     context = { projectId: id, sessionId: crypto.randomUUID(), snapshotName, phpVersion: release.php };
-    await api.stagePreparedWorkspace(zip, release, context);
+    await api.stagePreparedWorkspace(zip, release, context, { allowRecovery: Boolean(recoverProjectId) });
     signal.throwIfAborted();
     const { config, framework, previewPath } = await validatePreparedWorkspace(api, release);
     signal.throwIfAborted();
@@ -114,7 +142,7 @@ export async function activatePreparedWorkspace(
       environment: { phpVersion: release.php, laravelVersion: framework + ".x", database: "sqlite" },
       gitHubRepo: { owner, repo, commitSha: release.commit, ref: release.commit, targetPath: previewPath, verifiedReleaseKey: key },
     };
-    await api.commitPreparedWorkspace(context, { id: crypto.randomUUID(), kind: "add", record, active: true });
+    await api.commitPreparedWorkspace(context, { id: crypto.randomUUID(), kind: "add", record, active: true }, { allowRecovery: Boolean(recoverProjectId) });
     return { record, context, config };
   };
   try {
