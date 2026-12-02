@@ -94,32 +94,61 @@ describe("normal launcher release approval", () => {
     expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${key}/workspace.json`);
   });
 
-  it("supports application release tags (e.g. v3.2.0) in both latest and pinned modes", async () => {
-    const appTag = "v3.2.0";
-    const attestationSha256 = "f".repeat(64);
-    const appIdentity = { key: appTag, tag: appTag, attestationSha256, releaseRepository: prepared.repository };
-    const appDescriptor = { ...prepared, ...appIdentity, archive: { url: "./workspace.zip", bytes: 42, sha256: "b".repeat(64) } };
+  it("supports application release tags (e.g. v3.2.0 and playground-testing-1) in both latest and pinned modes", async () => {
+    for (const appTag of ["v3.2.0", "playground-testing-1"]) {
+      const attestationSha256 = "f".repeat(64);
+      const appIdentity = { key: appTag, tag: appTag, attestationSha256, releaseRepository: prepared.repository };
+      const appDescriptor = { ...prepared, ...appIdentity, archive: { url: "./workspace.zip", bytes: 42, sha256: "b".repeat(64) } };
 
-    vi.stubEnv("VITE_PLAYGROUND_MODE", "dedicated");
-    vi.stubEnv("VITE_PLAYGROUND_REPOSITORY", prepared.repository);
-    vi.stubEnv("VITE_PLAYGROUND_REF", appTag);
-    vi.stubEnv("VITE_PLAYGROUND_RELEASE_TRACKING", "pinned");
-    vi.stubEnv("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN", origin);
-    vi.stubEnv("VITE_PLAYGROUND_PREBUILT_ACTIVATION", "true");
-    expect(canActivatePreparedWorkspace({ owner: "owner", repo: "app", commitSha: "" }, new URL(origin))).toBe(true);
+      vi.stubEnv("VITE_PLAYGROUND_MODE", "dedicated");
+      vi.stubEnv("VITE_PLAYGROUND_REPOSITORY", prepared.repository);
+      vi.stubEnv("VITE_PLAYGROUND_REF", appTag);
+      vi.stubEnv("VITE_PLAYGROUND_RELEASE_TRACKING", "pinned");
+      vi.stubEnv("VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN", origin);
+      vi.stubEnv("VITE_PLAYGROUND_PREBUILT_ACTIVATION", "true");
 
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(Response.json({ version: 1, active: appTag, releases: [appIdentity] }))
-      .mockResolvedValueOnce(Response.json(appDescriptor));
-    vi.stubGlobal("fetch", fetchMock);
-    const result = await fetchActivePreparedRelease(
-      { owner: "owner", repo: "app", commitSha: "" },
-      origin,
-      new AbortController().signal,
-    );
-    expect(result?.key).toBe(appTag);
-    expect(result?.release.commit).toBe(prepared.commit);
-    expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${appTag}/workspace.json`);
+      // Release tag must never be passed as commitSha; it must be separated into releaseTag.
+      expect(canActivatePreparedWorkspace({ owner: "owner", repo: "app", commitSha: appTag }, new URL(origin))).toBe(false);
+      expect(canActivatePreparedWorkspace({ owner: "owner", repo: "app", commitSha: "", releaseTag: appTag }, new URL(origin))).toBe(true);
+
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ version: 1, active: appTag, releases: [appIdentity] }))
+        .mockResolvedValueOnce(Response.json(appDescriptor));
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await fetchActivePreparedRelease(
+        { owner: "owner", repo: "app", commitSha: "", releaseTag: appTag },
+        origin,
+        new AbortController().signal,
+      );
+      expect(result?.key).toBe(appTag);
+      expect(result?.release.commit).toBe(prepared.commit);
+      expect(result?.url.href).toBe(`${origin}/__prebuilt_release__/${appTag}/workspace.json`);
+
+      // Saved workspace lookup matches release-tag pin via verifiedReleaseKey + commitSha
+      const savedId = generateGitHubProjectId("owner", "app", prepared.commit, prepared.commit);
+      const savedRecord: ProjectRecord = {
+        id: savedId,
+        snapshotName: generateProjectSnapshotName(savedId),
+        name: "Test App",
+        projectType: "github",
+        createdAt: 1,
+        lastOpenedAt: 1,
+        environment: { phpVersion: "8.4", laravelVersion: "12.x", database: "sqlite" },
+        gitHubRepo: { owner: "owner", repo: "app", commitSha: prepared.commit, ref: prepared.commit, verifiedReleaseKey: appTag },
+      };
+      const pinnedCfg: DeploymentConfig = {
+        mode: "dedicated",
+        repository: { owner: "owner", repo: "app", fullName: "owner/app" },
+        ref: appTag,
+        releaseTracking: "pinned",
+        trustedPreviewOrigin: origin,
+      };
+      expect(findCompatibleSavedWorkspace([savedRecord], pinnedCfg, "owner", "app")?.id).toBe(savedId);
+      // Unverified saved record (missing verifiedReleaseKey) must not match tag pin
+      expect(findCompatibleSavedWorkspace([
+        { ...savedRecord, gitHubRepo: { ...savedRecord.gitHubRepo!, verifiedReleaseKey: undefined } },
+      ], pinnedCfg, "owner", "app")).toBeUndefined();
+    }
   });
 });
 

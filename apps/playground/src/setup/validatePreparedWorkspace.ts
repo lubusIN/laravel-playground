@@ -61,6 +61,13 @@ export function findCompatibleSavedWorkspace(
     );
   }
   if (deploymentConfig.mode === "dedicated" && deploymentConfig.trustedPreviewOrigin && deploymentConfig.ref) {
+    if (!/^[a-f0-9]{40}$/i.test(deploymentConfig.ref)) {
+      return records.find(
+        (record) =>
+          isVerifiedPreparedProjectRecord(record, owner, repo) &&
+          matchesTrustedPreviewRevision(deploymentConfig, record.gitHubRepo),
+      );
+    }
     const pinnedId = generateGitHubProjectId(owner, repo, deploymentConfig.ref, deploymentConfig.ref);
     return records.find(
       (record) =>

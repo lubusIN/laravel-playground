@@ -30,6 +30,7 @@ export interface TrustedPreviewRevision {
   owner: string;
   repo: string;
   commitSha: string;
+  releaseTag?: string;
   verifiedReleaseKey?: string;
 }
 

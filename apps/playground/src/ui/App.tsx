@@ -3090,39 +3090,54 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       // 1. Resolve repository and commit BEFORE initializing PHP/Node runtimes
       setGitHubLauncherStepMsg("Resolving repository information...");
       const trackingLatest = deploymentConfig.mode === "dedicated" && deploymentConfig.releaseTracking === "latest";
-      const requestedRevision = { owner: params.owner, repo: params.repo, commitSha: params.ref?.toLowerCase() || "" };
-      const savedLatestProject = trackingLatest
+      const isCommitPin = Boolean(params.ref && /^[a-f0-9]{40}$/i.test(params.ref));
+      const isReleaseTagPin = !trackingLatest &&
+        Boolean(params.ref) &&
+        !isCommitPin &&
+        deploymentConfig.mode === "dedicated" &&
+        import.meta.env.VITE_PLAYGROUND_PREBUILT_ACTIVATION === "true";
+      const requestedRevision = {
+        owner: params.owner,
+        repo: params.repo,
+        commitSha: isCommitPin ? params.ref!.toLowerCase() : "",
+        ...(isReleaseTagPin && params.ref ? { releaseTag: params.ref } : {}),
+      };
+      const savedPreparedProject = (trackingLatest || isReleaseTagPin)
         ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo)
         : undefined;
-      const compatiblePinnedProject = !trackingLatest
+      const compatiblePinnedProject = (!trackingLatest && !isReleaseTagPin)
         ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo) ??
           (!hostedTrust
             ? findMatchingSavedGitHubProject(existingRecords, params.owner, params.repo, params.ref, params.ref) ?? undefined
             : undefined)
         : undefined;
-      const hasCompatibleSaved = Boolean(savedLatestProject || compatiblePinnedProject);
+      const hasCompatibleSaved = Boolean(savedPreparedProject || compatiblePinnedProject);
       let tryPrepared = !hasCompatibleSaved && canActivatePreparedWorkspace(requestedRevision, new URL(window.location.href));
-      if (hostedTrust && trackingLatest && !savedLatestProject && !tryPrepared) {
-        throw new Error("Trusted release-tracking mode requires prebuilt activation.");
+      if (hostedTrust && (trackingLatest || isReleaseTagPin) && !savedPreparedProject && !tryPrepared) {
+        throw new Error(
+          trackingLatest
+            ? "Trusted release-tracking mode requires prebuilt activation."
+            : "Trusted release-tag mode requires prebuilt activation.",
+        );
       }
       // The supplied full SHA also pins source fallback if GitHub metadata is unavailable.
       let resolution: GitHubRepoResolution | null =
-        tryPrepared && /^[a-f0-9]{40}$/i.test(requestedRevision.commitSha)
+        tryPrepared && isCommitPin
           ? { ...requestedRevision, ref: requestedRevision.commitSha, defaultBranch: requestedRevision.commitSha }
-          : savedLatestProject?.gitHubRepo?.commitSha
+          : savedPreparedProject?.gitHubRepo?.commitSha
           ? {
               owner: params.owner,
               repo: params.repo,
-              commitSha: savedLatestProject.gitHubRepo.commitSha,
-              ref: savedLatestProject.gitHubRepo.ref || savedLatestProject.gitHubRepo.commitSha,
-              defaultBranch: savedLatestProject.gitHubRepo.ref || "main",
-              ...(savedLatestProject.gitHubRepo.verifiedReleaseKey
-                ? { verifiedReleaseKey: savedLatestProject.gitHubRepo.verifiedReleaseKey }
+              commitSha: savedPreparedProject.gitHubRepo.commitSha,
+              ref: savedPreparedProject.gitHubRepo.ref || savedPreparedProject.gitHubRepo.commitSha,
+              defaultBranch: savedPreparedProject.gitHubRepo.ref || "main",
+              ...(savedPreparedProject.gitHubRepo.verifiedReleaseKey
+                ? { verifiedReleaseKey: savedPreparedProject.gitHubRepo.verifiedReleaseKey }
                 : {}),
             }
           : null;
       let resolutionError: unknown = null;
-      if (!trackingLatest || !hostedTrust) {
+      if ((!trackingLatest && !isReleaseTagPin) || !hostedTrust) {
         try {
           resolution ??= await resolveGitHubRepoAndCommit(
             params.owner,
@@ -3149,11 +3164,11 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       if (hostedTrust && resolution && !matchesTrustedPreviewRevision(deploymentConfig, resolution)) {
         throw new Error("GitHub resolved a revision other than the trusted deployment pin.");
       }
-      const pinnedProjectId = hostedTrust && !trackingLatest && params.ref
+      const pinnedProjectId = hostedTrust && !trackingLatest && !isReleaseTagPin && params.ref
         ? generateGitHubProjectId(params.owner, params.repo, params.ref, params.ref)
         : null;
-      let savedProject = savedLatestProject
-        ? savedLatestProject
+      let savedProject = savedPreparedProject
+        ? savedPreparedProject
         : pinnedProjectId
         ? existingRecords.find((record) => record.projectType === "github" &&
             record.id === pinnedProjectId &&
@@ -3234,7 +3249,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           appendLauncherLog("Saved workspace snapshot is incomplete; recovering from approved prebuilt release...");
           tryPrepared = true;
           recoverProjectId = savedProject.id;
-          if (trackingLatest) {
+          if (trackingLatest || isReleaseTagPin) {
             resolution = null;
           }
         }
@@ -3268,7 +3283,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         existingRecords = loadProjectRecords();
         savedProject = prepared?.record ?? (recoverProjectId
           ? null
-          : trackingLatest
+          : (trackingLatest || isReleaseTagPin)
           ? findCompatibleSavedWorkspace(existingRecords, deploymentConfig, params.owner, params.repo) ?? null
           : findMatchingSavedGitHubProject(
               existingRecords,
@@ -3291,7 +3306,10 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           };
           setGitHubLauncherResolution(resolution);
         }
-        if (hostedTrust && trackingLatest && !resolution) {
+        if (hostedTrust && resolution && !matchesTrustedPreviewRevision(deploymentConfig, resolution)) {
+          throw new Error("GitHub resolved a revision other than the trusted deployment pin.");
+        }
+        if (hostedTrust && (trackingLatest || isReleaseTagPin) && !resolution) {
           throw new Error("No approved prebuilt release is available for this trusted deployment.");
         }
         if (!prepared && !savedProject) setGitHubLauncherStages(initialStages);

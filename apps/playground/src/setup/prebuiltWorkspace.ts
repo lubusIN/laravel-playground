@@ -20,6 +20,7 @@ export function canActivatePreparedWorkspace(revision: TrustedPreviewRevision, l
     isValidReleaseKey(deployment.config.ref) &&
     !/^[a-f0-9]{40}$/i.test(deployment.config.ref) &&
     repoMatches &&
+    (!revision.releaseTag || revision.releaseTag === deployment.config.ref) &&
     (revision.commitSha === "" || /^[a-f0-9]{40}$/i.test(revision.commitSha));
   const trackingLatest = deployment.config.mode === "dedicated" &&
     deployment.config.releaseTracking === "latest" &&
@@ -49,6 +50,7 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
   const key = registry.active;
   const expectedCommit = /^[a-f0-9]{40}$/i.test(revision.commitSha) ? revision.commitSha.toLowerCase() : null;
   if (registry.version !== 1 || !isValidReleaseKey(key) || !Array.isArray(registry.releases)) return null;
+  if (revision.releaseTag && key !== revision.releaseTag) return null;
   const legacyKeyCommit = RELEASE_KEY.exec(key)?.[1];
   if (legacyKeyCommit && expectedCommit && legacyKeyCommit !== expectedCommit) return null;
   const approved = registry.releases.find((entry: any) => entry?.key === key);
