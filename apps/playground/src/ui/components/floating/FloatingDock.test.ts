@@ -284,17 +284,29 @@ describe("FloatingDock component", () => {
     expect(html).toContain("w-full min-w-0 bg-transparent text-[13px]");
   });
 
-  it("supports drag-to-dock corner collapsing without a separate minimize button, with persistence and keyboard support", () => {
+  it("supports single-container drag-to-dock corner collapsing with mutually exclusive states, persistence, and keyboard support", () => {
     const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
     const content = fs.readFileSync(filePath, "utf-8");
-    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+    const centerHtml = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
 
-    expect(html).not.toContain('title="Minimize toolbar"');
-    expect(html).toContain('title="Restore Playground toolbar"');
-    expect(html).toContain('aria-label="Restore Playground toolbar"');
-    expect(html).toContain('aria-controls="playground-floating-toolbar"');
-    expect(html).toContain('id="playground-floating-toolbar"');
-    expect(html).toContain("safe-area-inset-bottom");
+    expect(centerHtml).not.toContain('title="Minimize toolbar"');
+    expect(centerHtml).not.toContain('title="Restore Playground toolbar"');
+    expect(centerHtml).toContain('id="playground-floating-toolbar"');
+    expect(centerHtml).toContain('data-dock-position="center"');
+    expect(centerHtml).toContain("safe-area-inset-bottom");
+
+    // Verify docked state renders ONLY the compact icon (no expanded toolbar)
+    const origLocalStorage = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = { getItem: (k: string) => (k === "lp:dock:position" ? "left" : null) };
+    try {
+      const dockedHtml = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+      expect(dockedHtml).toContain('title="Restore Playground toolbar"');
+      expect(dockedHtml).toContain('data-dock-position="left"');
+      expect(dockedHtml).not.toContain('title="Reload preview"');
+    } finally {
+      (globalThis as any).localStorage = origLocalStorage;
+    }
+
     expect(content).toContain("PlaygroundLogo");
     expect(content).toContain("lp:dock:position");
     expect(content).toContain("handleDockPointerDown");
