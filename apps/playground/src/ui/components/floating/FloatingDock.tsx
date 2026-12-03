@@ -3,6 +3,7 @@ import {
   STANDARD_DEPLOYMENT_FEATURES,
   type DeploymentFeatures,
 } from "../../../setup/deploymentConfig";
+import { PlaygroundLogo } from "../Brand";
 
 export type FloatingPanelKind =
   | "terminal"
@@ -80,7 +81,16 @@ export function FloatingDock({
   const newButtonRef = useRef<HTMLButtonElement | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
   const toolsGroupRef = useRef<HTMLDivElement | null>(null);
+  const collapseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const restoreButtonRef = useRef<HTMLButtonElement | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("lp:dock:collapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [minimized, setMinimized] = useState(() => {
     try {
       return localStorage.getItem("lp:dock:minimized") === "true";
@@ -88,6 +98,26 @@ export function FloatingDock({
       return false;
     }
   });
+
+  function setDockCollapsed(next: boolean, moveFocus = false) {
+    setNewMenuOpen(false);
+    if (next) {
+      setActivePanel(null);
+    }
+    setCollapsed(next);
+    try {
+      localStorage.setItem("lp:dock:collapsed", String(next));
+    } catch {}
+    if (moveFocus) {
+      requestAnimationFrame(() => {
+        if (next) {
+          restoreButtonRef.current?.focus();
+        } else {
+          collapseButtonRef.current?.focus();
+        }
+      });
+    }
+  }
 
   const [transitioning, setTransitioning] = useState(false);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -173,10 +203,33 @@ export function FloatingDock({
 
   return (
     <>
+      <button
+        ref={restoreButtonRef}
+        type="button"
+        aria-label="Restore Playground toolbar"
+        title="Restore Playground toolbar"
+        aria-expanded={!collapsed}
+        aria-controls="playground-floating-toolbar"
+        onClick={() => setDockCollapsed(false, true)}
+        className={`fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)] hover:bg-[#1b1b1b] hover:border-white/25 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition-all duration-200 ease-out select-none ${
+          collapsed
+            ? "opacity-100 scale-100 translate-y-0 visible"
+            : "opacity-0 scale-90 translate-y-2 pointer-events-none invisible"
+        }`}
+      >
+        <PlaygroundLogo className="h-5 w-5 text-white" strokeWidth={5.5} />
+      </button>
+
       <nav
+        id="playground-floating-toolbar"
         ref={dockRef}
         aria-label="Playground Toolbar"
-        className="fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none"
+        aria-hidden={collapsed}
+        className={`fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none transition-all duration-200 ease-out origin-bottom ${
+          collapsed
+            ? "opacity-0 scale-95 translate-y-2 pointer-events-none invisible"
+            : "opacity-100 scale-100 translate-y-0 visible"
+        }`}
       >
         {/* New Project Floating Menu Modal */}
         {canShowNewMenu && newMenuOpen ? (
@@ -371,6 +424,22 @@ export function FloatingDock({
               strokeWidth="2.2"
             >
               <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
+            </svg>
+          </button>
+
+          {/* Minimize entire toolbar into compact Playground icon */}
+          <button
+            ref={collapseButtonRef}
+            type="button"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition shrink-0"
+            title="Minimize toolbar"
+            aria-label="Minimize toolbar"
+            aria-expanded={!collapsed}
+            aria-controls="playground-floating-toolbar"
+            onClick={() => setDockCollapsed(true, true)}
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M5 12h14" />
             </svg>
           </button>
         </div>

@@ -283,5 +283,20 @@ describe("FloatingDock component", () => {
     expect(content).toContain("w-full min-w-0 bg-transparent text-[13px]");
     expect(html).toContain("w-full min-w-0 bg-transparent text-[13px]");
   });
+
+  it("renders minimize-to-icon control and compact PlaygroundLogo restore button with persistence and accessibility", () => {
+    const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
+    const content = fs.readFileSync(filePath, "utf-8");
+    const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+
+    expect(html).toContain('title="Minimize toolbar"');
+    expect(html).toContain('aria-label="Minimize toolbar"');
+    expect(html).toContain('title="Restore Playground toolbar"');
+    expect(html).toContain('aria-label="Restore Playground toolbar"');
+    expect(html).toContain('aria-controls="playground-floating-toolbar"');
+    expect(html).toContain('id="playground-floating-toolbar"');
+    expect(content).toContain("PlaygroundLogo");
+    expect(content).toContain("lp:dock:collapsed");
+  });
 });
 
