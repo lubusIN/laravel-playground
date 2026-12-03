@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { FloatingSiteSettingsCard } from "./FloatingSiteSettingsCard";
+import { BrandingProvider } from "../../branding/BrandingContext";
+import { DEFAULT_PLAYGROUND_BRANDING } from "../../../setup/brandingService";
 
 describe("FloatingSiteSettingsCard (Config Modal)", () => {
   const defaultProps = {
@@ -127,5 +129,27 @@ describe("FloatingSiteSettingsCard (Config Modal)", () => {
     expect(html).not.toContain("Composer Packages ↗");
     expect(html).not.toContain("Local Companion ↗");
     expect(html).not.toContain("Clear All Stored Data");
+  });
+
+  it("omits application website link, Powered by text, and footer separator in dedicated branded deployments", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(BrandingProvider, {
+        branding: {
+          ...DEFAULT_PLAYGROUND_BRANDING,
+          appName: "Demo App",
+          website: "https://example.com",
+          showPoweredBy: true,
+          isCustomShellBranded: true,
+        },
+        children: React.createElement(FloatingSiteSettingsCard, defaultProps),
+      })
+    );
+
+    expect(html).toContain("Apply to this Playground");
+    expect(html).toContain("p-6 select-auto font-sans");
+    expect(html).not.toContain("https://example.com");
+    expect(html).not.toContain("example.com");
+    expect(html).not.toContain("Powered by Playground for Laravel");
+    expect(html).not.toContain("border-t border-slate-100");
   });
 });

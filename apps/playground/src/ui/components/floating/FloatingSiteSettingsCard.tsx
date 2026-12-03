@@ -1,8 +1,6 @@
 import React, { useState, useEffect } from "react";
 import type { PhpPlatform, PlaygroundStatus } from "../../../php/client";
 import { ModalTitle } from "../ModalTitle";
-import { useBranding } from "../../branding/BrandingContext";
-import { PoweredByPlayground } from "../Brand";
 import {
   SUPPORTED_LARAVEL_VERSIONS,
   SUPPORTED_PHP_RUNTIMES,
@@ -69,7 +67,6 @@ export function FloatingSiteSettingsCard({
   onOpenComposer?: () => void;
   onOpenCompanion?: () => void;
 }) {
-  const { branding } = useBranding();
   const [selectedLaravelVersion, setSelectedLaravelVersion] = useState(currentLaravelVersion);
   const [selectedPhpVersion, setSelectedPhpVersion] = useState(currentPhpVersion);
   const [allowNetwork, setAllowNetwork] = useState(
@@ -431,23 +428,6 @@ export function FloatingSiteSettingsCard({
           )}
         </button>
       </div>
-      {(branding.website || branding.showPoweredBy) ? (
-        <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-          {branding.website ? (
-            <a
-              href={branding.website}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-slate-600 hover:text-slate-900 underline-offset-2 hover:underline truncate"
-            >
-              {branding.website.replace(/^https?:\/\//, "")}
-            </a>
-          ) : (
-            <span />
-          )}
-          {branding.showPoweredBy ? <PoweredByPlayground /> : null}
-        </div>
-      ) : null}
     </div>
   );
 }
