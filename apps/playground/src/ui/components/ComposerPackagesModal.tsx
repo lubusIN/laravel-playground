@@ -1,6 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ToolingJobView } from "../remoteTooling/jobs";
-import { ToolingJobPanel } from "./ToolingJobPanel";
 import type { ComposerOperationState } from "../composer/composer-output-parser";
 import { ComposerOperationPanel } from "../composer/ComposerOperationPanel";
 import { ModalTitle } from "./ModalTitle";
@@ -81,13 +79,11 @@ export function ComposerPackagesModal({
   error,
   notice,
   preflight,
-  job,
   activeOperation,
   initialTab,
   initialSelectedPackage,
   onClose,
   onRefresh,
-  onConnect: _onConnect,
   onSearch,
   onPreflight,
   onClearPreflight,
@@ -95,7 +91,6 @@ export function ComposerPackagesModal({
   onUpdate,
   onUpdateAll,
   onRemove,
-  onCancelJob,
   onOpenActiveOperation,
   onDismissOperation,
   onRetryOperation,
@@ -104,7 +99,7 @@ export function ComposerPackagesModal({
   onClearNotice,
 }: {
   open: boolean;
-  connected: boolean;
+  connected?: boolean;
   installed: ComposerPackage[];
   searchResults: ComposerSearchResult[];
   loading: boolean;
@@ -112,13 +107,13 @@ export function ComposerPackagesModal({
   error: string | null;
   notice: string | null;
   preflight: ComposerPreflight | null;
-  job: ToolingJobView | null;
+  job?: unknown;
   activeOperation?: ComposerOperationState | null;
   initialTab?: "installed" | "search";
   initialSelectedPackage?: string;
   onClose: () => void;
   onRefresh: () => void;
-  onConnect: () => void;
+  onConnect?: () => void;
   onSearch: (query: string) => void;
   onPreflight: (packageName: string, constraint: string, dev: boolean) => void;
   onClearPreflight: () => void;
@@ -126,7 +121,7 @@ export function ComposerPackagesModal({
   onUpdate?: (packageName: string, dev: boolean) => void;
   onUpdateAll?: () => void;
   onRemove: (packageName: string, dev: boolean) => void;
-  onCancelJob: () => void;
+  onCancelJob?: () => void;
   onOpenActiveOperation?: () => void;
   onDismissOperation?: () => void;
   onRetryOperation?: () => void;
@@ -1021,13 +1016,6 @@ export function ComposerPackagesModal({
             </div>
           </>
         )}
-
-        {/* Tooling job panel if present */}
-        {job ? (
-          <div className="shrink-0">
-            <ToolingJobPanel job={job} onCancel={onCancelJob} />
-          </div>
-        ) : null}
 
         {/* Error feedback */}
         {error ? (

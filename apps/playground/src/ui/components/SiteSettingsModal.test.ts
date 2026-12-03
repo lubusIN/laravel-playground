@@ -56,7 +56,6 @@ describe("SiteSettingsModal", () => {
         onUpdateNetworkPolicy: vi.fn(),
         onRevokeNetworkPermission: vi.fn(),
         onClose: vi.fn(),
-        onOpenCompanion: vi.fn(),
         onClearData: vi.fn(),
       })
     );
@@ -94,7 +93,6 @@ describe("SiteSettingsModal", () => {
         isDedicatedMode: true,
         onRevokeNetworkPermission: vi.fn(),
         onClose: vi.fn(),
-        onOpenCompanion: vi.fn(),
         onClearData: vi.fn(),
       })
     );
@@ -105,7 +103,7 @@ describe("SiteSettingsModal", () => {
     expect(html).not.toContain("Outbound Network Mode");
   });
 
-  it("consolidates environment details, Service Worker diagnostics, PHP extensions, and Local Companion in runtime mode", () => {
+  it("consolidates environment details, Service Worker diagnostics, and PHP extensions in runtime mode", () => {
     const html = renderToStaticMarkup(
       React.createElement(SiteSettingsModal, {
         open: true,
@@ -118,7 +116,6 @@ describe("SiteSettingsModal", () => {
         networkPolicy: samplePolicy,
         networkLogs: sampleLogs,
         onClose: vi.fn(),
-        onOpenCompanion: vi.fn(),
         onReset: vi.fn(),
         onClearData: vi.fn(),
       })
@@ -130,7 +127,7 @@ describe("SiteSettingsModal", () => {
     expect(html).toContain("Loaded PHP Extensions");
     expect(html).toContain("PHP 8.4.17 (Wasm)");
     expect(html).toContain("intl");
-    expect(html).toContain("Local Companion");
+    expect(html).not.toContain("Local Companion");
     expect(html).toContain("Clear All Stored Data");
 
     // Must not duplicate Composer Packages or branding/attribution

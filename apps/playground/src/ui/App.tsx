@@ -123,7 +123,6 @@ import {
 } from "./editor/documentSyncService";
 import { ExternalFileConflictBanner } from "./components/ExternalFileConflictBanner";
 import { isExcludedFromTracking } from "../php/trackingExclusions";
-import { RemoteToolingModal } from "./components/RemoteToolingModal";
 import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { BlueprintModal } from "./components/BlueprintModal";
 import { EmailModal } from "./components/EmailModal";
@@ -196,18 +195,6 @@ import {
   type FolderInspectionResult
 } from "./sync/localFolderSyncService";
 import { ConflictResolutionModal } from "./components/ConflictResolutionModal";
-import type { RemoteToolingConfig, ToolingCacheStats } from "./remoteTooling/types";
-import { loadRemoteToolingConfig, saveRemoteToolingConfig } from "./remoteTooling/storage";
-import {
-  cancelToolingJob,
-  createToolingJob,
-  downloadToolingArtifact,
-  streamToolingJob,
-  ToolingRequestError,
-  type ToolingJobEvent,
-  type ToolingJobKind,
-  type ToolingJobView
-} from "./remoteTooling/jobs";
 import { nodeRuntime, profileNode, ProjectSyncService } from "../node";
 
 initMonacoEnvironment();
@@ -308,15 +295,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
   const [bootVisible, setBootVisible] = useState(false);
   const [installBusy, setInstallBusy] = useState(false);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
-  const [remoteToolingOpen, setRemoteToolingOpen] = useState(false);
-  const [remoteToolingBusy, setRemoteToolingBusy] = useState(false);
-  const [remoteToolingError, setRemoteToolingError] = useState<string | null>(null);
-  const [remoteToolingNotice, setRemoteToolingNotice] = useState<string | null>(null);
-  const [remoteToolingConnected, setRemoteToolingConnected] = useState(false);
-  const [toolingCache, setToolingCache] = useState<ToolingCacheStats | null>(null);
-  const [toolingCacheBusy, setToolingCacheBusy] = useState(false);
-  const [remoteToolingConfig, setRemoteToolingConfig] = useState<RemoteToolingConfig>(() => loadRemoteToolingConfig());
-  const remoteToolingSessionRef = useRef<{ origin: string; token: string } | null>(null);
   const [composerPackagesOpen, setComposerPackagesOpen] = useState(false);
   const [composerPackagesLoading, setComposerPackagesLoading] = useState(false);
   const [composerPackagesBusy, setComposerPackagesBusy] = useState(false);
@@ -330,8 +308,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
   const [composerPreflight, setComposerPreflight] = useState<ComposerPreflight | null>(null);
   const [activeComposerOp, setActiveComposerOp] = useState<ComposerOperationState | null>(null);
   const [composerInitialTab, setComposerInitialTab] = useState<"installed" | "search">("installed");
-  const [toolingJob, setToolingJob] = useState<ToolingJobView | null>(null);
-  const activeToolingJobRef = useRef<{ base: URL; token: string; id: string; kind: ToolingJobKind } | null>(null);
 
   useEffect(() => {
     const cleanup = onComposerOutput((event) => {
@@ -697,126 +673,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       ];
       return next.length > 300 ? next.slice(next.length - 300) : next;
     });
-  }
-
-  function applyToolingJobEvent(event: ToolingJobEvent) {
-    setToolingJob((current) => {
-      if (!current) return current;
-      if (event.type === "log") {
-        const prefix = event.stream === "stderr" ? "[stderr] " : "";
-        const logs = `${current.logs}${prefix}${event.chunk ?? ""}`;
-        return { ...current, updatedAt: event.at, logs: logs.slice(-200_000) };
-      }
-      return {
-        ...current,
-        status: event.status ?? current.status,
-        phase: event.phase ?? current.phase,
-        message: event.message ?? current.message,
-        progress: event.progress ?? current.progress,
-        updatedAt: event.at,
-        error: event.error === undefined ? current.error : event.error,
-        artifactReady: event.type === "done" && event.status === "succeeded" ? true : current.artifactReady
-      };
-    });
-  }
-
-  async function executeToolingJob(
-    kind: ToolingJobKind,
-    base: URL,
-    token: string,
-    workspaceZip: ArrayBuffer,
-    headers: Record<string, string> = {}
-  ): Promise<ArrayBuffer> {
-    if (activeToolingJobRef.current) throw new Error("Another tooling job is already running.");
-    const now = new Date().toISOString();
-    activeToolingJobRef.current = { base, token, id: "", kind };
-    setToolingJob({
-      id: "",
-      kind,
-      status: "queued",
-      phase: "uploading",
-      message: "Uploading workspace",
-      progress: 0,
-      createdAt: now,
-      updatedAt: now,
-      error: null,
-      artifactReady: false,
-      logs: ""
-    });
-
-    try {
-      const job = await createToolingJob(base, token, kind, workspaceZip, headers);
-      activeToolingJobRef.current = { base, token, id: job.id, kind };
-      setToolingJob({ ...job, logs: "" });
-      let completed: ToolingJobEvent | null = null;
-      let lastSequence = 0;
-      for (let attempt = 0; attempt < 3 && !completed; attempt += 1) {
-        try {
-          completed = await streamToolingJob(base, token, job.id, (event) => {
-            if (event.seq <= lastSequence) return;
-            lastSequence = event.seq;
-            applyToolingJobEvent(event);
-          });
-        } catch (error) {
-          if (error instanceof ToolingRequestError && error.status === 401) throw error;
-          if (attempt === 2) throw error;
-          await new Promise((resolve) => window.setTimeout(resolve, 500 * (attempt + 1)));
-        }
-      }
-      if (!completed) throw new Error("Tooling job did not complete.");
-      if (completed.status !== "succeeded") {
-        throw new Error(completed.status === "cancelled" ? "Job cancelled" : completed.error || completed.message || "Tooling job failed");
-      }
-      return await downloadToolingArtifact(base, token, job.id);
-    } catch (error) {
-      if (error instanceof ToolingRequestError && error.status === 401) {
-        remoteToolingSessionRef.current = null;
-        setRemoteToolingConnected(false);
-      }
-      setToolingJob((current) => current && (current.status === "queued" || current.status === "running")
-        ? {
-            ...current,
-            status: error instanceof Error && error.message === "Job cancelled" ? "cancelled" : "failed",
-            phase: error instanceof Error && error.message === "Job cancelled" ? "cancelled" : "failed",
-            message: error instanceof Error ? error.message : String(error),
-            error: error instanceof Error && error.message === "Job cancelled" ? null : error instanceof Error ? error.message : String(error),
-            updatedAt: new Date().toISOString()
-          }
-        : current);
-      throw error;
-    } finally {
-      activeToolingJobRef.current = null;
-    }
-  }
-
-  async function cancelActiveToolingJob() {
-    const active = activeToolingJobRef.current;
-    if (!active?.id) return;
-    setToolingJob((current) => current ? { ...current, phase: "cancelling", message: "Stopping the active process" } : current);
-    try {
-      await cancelToolingJob(active.base, active.token, active.id);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (active.kind === "composer") setComposerPackagesError(message);
-      else setRemoteToolingError(message);
-    }
-  }
-
-  function syncPreviewOutboundAllowlist(cfg: RemoteToolingConfig) {
-    const allowed: string[] = [];
-    if (cfg.allowPreviewOutbound) {
-      try {
-        const origin = new URL(cfg.url).origin;
-        if (origin && origin !== "null") allowed.push(origin);
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      navigator.serviceWorker?.controller?.postMessage({ type: "playground/config", previewOutboundAllowlist: allowed });
-    } catch {
-      // ignore
-    }
   }
 
   const activeTargetRepoFullName = useMemo(() => {
@@ -3928,180 +3784,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
     }
   }
 
-  function saveRemoteTooling(next: RemoteToolingConfig) {
-    const previousOrigin = (() => {
-      try {
-        return remoteToolingConfig.url ? new URL(remoteToolingConfig.url).origin : "";
-      } catch {
-        return "";
-      }
-    })();
-    const nextOrigin = (() => {
-      try {
-        return next.url ? new URL(next.url).origin : "";
-      } catch {
-        return "";
-      }
-    })();
-    if (previousOrigin !== nextOrigin) {
-      remoteToolingSessionRef.current = null;
-      setRemoteToolingConnected(false);
-      setToolingCache(null);
-    }
-    setRemoteToolingConfig(next);
-    saveRemoteToolingConfig(next);
-    syncPreviewOutboundAllowlist(next);
-    setRemoteToolingNotice(null);
-    emitUiLog("info", "Local companion settings saved", {
-      toolingOrigin: (() => {
-        try {
-          return next.url ? new URL(next.url).origin : "";
-        } catch {
-          return "";
-        }
-      })(),
-      allowPreviewOutbound: next.allowPreviewOutbound
-    });
-  }
-
-  async function connectLocalCompanion(
-    next: RemoteToolingConfig,
-    options: { force?: boolean } = {}
-  ): Promise<{ base: URL; token: string }> {
-    const base = new URL(next.url);
-    const existing = remoteToolingSessionRef.current;
-    if (!options.force && existing?.origin === base.origin) return { base, token: existing.token };
-    if (!next.token.trim()) throw new Error("Enter the pairing code shown by the local companion.");
-
-    const pairUrl = new URL("/v1/pair", base).toString();
-    const pairResponse = await fetch(pairUrl, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${next.token.trim()}` }
-    });
-    if (!pairResponse.ok) {
-      const body = (await pairResponse.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error || `Pairing failed (${pairResponse.status})`);
-    }
-    const body = (await pairResponse.json()) as { token?: string };
-    if (!body.token) throw new Error("Companion returned an invalid pairing response.");
-    remoteToolingSessionRef.current = { origin: base.origin, token: body.token };
-    setRemoteToolingConnected(true);
-    return { base, token: body.token };
-  }
-
-  async function testRemoteTooling(next: RemoteToolingConfig) {
-    setRemoteToolingError(null);
-    setRemoteToolingNotice(null);
-    setRemoteToolingBusy(true);
-    try {
-      saveRemoteTooling(next);
-      const { base, token } = await connectLocalCompanion(next, { force: true });
-      const healthUrl = new URL("/v1/health", base).toString();
-      const res = await fetch(healthUrl, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(text || `Health check failed (${res.status})`);
-      }
-      const body = (await res.json().catch(() => null)) as any;
-      setToolingCache(body?.cache ?? null);
-      setRemoteToolingNotice(`Connected: ${base.origin}${body?.version ? ` (v${body.version})` : ""}`);
-      emitUiLog("info", "Local companion is connected", { url: base.origin, version: body?.version });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setRemoteToolingError(msg);
-      setRemoteToolingConnected(false);
-      remoteToolingSessionRef.current = null;
-      emitUiLog("error", "Local companion connection failed", { error: msg });
-    } finally {
-      setRemoteToolingBusy(false);
-    }
-  }
-
-  async function remoteBuild(next: RemoteToolingConfig) {
-    if (!api) return;
-    setRemoteToolingError(null);
-    setRemoteToolingNotice(null);
-    setRemoteToolingBusy(true);
-    try {
-      saveRemoteTooling(next);
-      const { base, token } = await connectLocalCompanion(next);
-
-      emitUiLog("info", "Local build: exporting workspace zip…");
-      const workspaceZip = await api.exportZip({ includeVendor: false });
-      emitUiLog("info", "Local build: sending workspace…", { bytes: workspaceZip.byteLength });
-      const artifact = await executeToolingJob("build", base, token, workspaceZip);
-      emitUiLog("info", "Local build: applying artifacts…", { bytes: artifact.byteLength });
-      await api.importZip(artifact, { mode: "merge", persistVendor: true });
-
-      setStatus(await api.getStatus());
-      navigatePreviewPath("/");
-      setFilesIndex(null);
-      setSearchResults(null);
-      setExplorerKey((k) => k + 1);
-      schedulePreviewReload();
-
-      setRemoteToolingNotice(`Build applied from ${base.origin}`);
-      emitUiLog("info", "Local build applied", { toolingOrigin: base.origin });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (msg === "Job cancelled") {
-        setRemoteToolingNotice("Build cancelled. The workspace was not changed.");
-        emitUiLog("warn", "Local build cancelled");
-      } else {
-        setRemoteToolingError(msg);
-        emitUiLog("error", "Local build failed", { error: msg });
-      }
-    } finally {
-      setRemoteToolingBusy(false);
-    }
-  }
-
-  async function manageToolingCache(clear = false) {
-    setRemoteToolingError(null);
-    setRemoteToolingNotice(null);
-    setToolingCacheBusy(true);
-    try {
-      const { base, token } = connectedCompanion();
-      const response = await fetch(new URL("/v1/cache", base), {
-        method: clear ? "DELETE" : "GET",
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (response.status === 401) {
-        remoteToolingSessionRef.current = null;
-        setRemoteToolingConnected(false);
-      }
-      if (!response.ok) throw await responseError(response, "Cache request failed");
-      const body = (await response.json()) as { cache?: ToolingCacheStats };
-      if (!body.cache) throw new Error("Companion returned an invalid cache response.");
-      setToolingCache(body.cache);
-      if (clear) setRemoteToolingNotice("Download cache cleared. Workspace files and installed packages are unchanged.");
-    } catch (error) {
-      setRemoteToolingError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setToolingCacheBusy(false);
-    }
-  }
-
-  async function responseError(response: Response, fallback: string): Promise<Error> {
-    const text = await response.text().catch(() => "");
-    try {
-      const body = JSON.parse(text) as { error?: string };
-      if (body?.error) return new Error(body.error);
-    } catch {}
-    return new Error(text || `${fallback} (${response.status})`);
-  }
-
-  function connectedCompanion(): { base: URL; token: string } {
-    const session = remoteToolingSessionRef.current;
-    const base = new URL(remoteToolingConfig.url);
-    if (!session || session.origin !== base.origin) {
-      throw new Error("Connect the Local Companion before managing Composer packages.");
-    }
-    return { base, token: session.token };
-  }
-
   async function refreshComposerPackages(options?: { force?: boolean }) {
     if (!api || appScreen !== "workspace") {
       if (composerPackagesOpen || activeFloatingPanel === "packages") {
@@ -6577,9 +6259,8 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
 
   useEffect(() => {
     if (!swControlled) return;
-    syncPreviewOutboundAllowlist(remoteToolingConfig);
     api?.syncSwNetworkPolicy?.(toSwNetworkPolicy(effectiveNetworkPolicy));
-  }, [remoteToolingConfig, swControlled, api, effectiveNetworkPolicy]);
+  }, [swControlled, api, effectiveNetworkPolicy]);
 
   // Immediate preview error listener from Service Worker / PHP request bridge:
   // Shows PreviewErrorCard instantly upon HTTP 500 response without waiting for iframe DOM rendering.
@@ -7434,11 +7115,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
                 }
               : undefined
           }
-          onOpenCompanion={() => {
-            setActiveFloatingPanel(null);
-            setRemoteToolingError(null);
-            setRemoteToolingOpen(true);
-          }}
         />
       ) : null}
 
@@ -7671,28 +7347,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         />
       ) : null}
 
-      <RemoteToolingModal
-        open={remoteToolingOpen}
-        busy={remoteToolingBusy}
-        error={remoteToolingError}
-        notice={remoteToolingNotice}
-        connected={remoteToolingConnected}
-        job={toolingJob?.kind === "build" ? toolingJob : null}
-        cache={toolingCache}
-        cacheBusy={toolingCacheBusy}
-        onRefreshCache={() => manageToolingCache().catch(() => {})}
-        onClearCache={() => manageToolingCache(true).catch(() => {})}
-        config={remoteToolingConfig}
-        onClose={() => {
-          if (remoteToolingBusy) return;
-          setRemoteToolingOpen(false);
-        }}
-        onSave={(next) => saveRemoteTooling(next)}
-        onTest={(next) => testRemoteTooling(next).catch(() => {})}
-        onBuild={(next) => remoteBuild(next).catch(() => {})}
-        onCancelJob={() => cancelActiveToolingJob().catch(() => {})}
-      />
-
       <ComposerPackagesModal
         open={isComposerModalOpen}
         connected={true}
@@ -7703,7 +7357,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         error={composerPackagesError}
         notice={composerPackagesNotice}
         preflight={composerPreflight}
-        job={null}
         activeOperation={activeComposerOp}
         initialTab={composerInitialTab}
         onOpenActiveOperation={() => {
@@ -7728,9 +7381,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           const action = op.type === "install" ? "require" : op.type === "remove" ? "remove" : "update";
           runComposerPackageAction(action, op.packageName, op.constraint || "", op.dev || false).catch(() => {});
         }}
-        onCancelOperation={toolingJob ? () => cancelActiveToolingJob().catch(() => {}) : undefined}
         onRefresh={() => refreshComposerPackages({ force: true }).catch(() => {})}
-        onConnect={() => {}}
         onSearch={(query) => searchComposerPackages(query).catch(() => {})}
         onPreflight={(packageName, constraint, dev) => preflightComposerPackage(packageName, constraint, dev).catch(() => {})}
         onClearPreflight={() => setComposerPreflight(null)}
@@ -7738,7 +7389,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         onUpdate={(packageName, dev) => runComposerPackageAction("update", packageName, "", dev).catch(() => {})}
         onUpdateAll={() => runComposerPackageAction("update", "*", "", false).catch(() => {})}
         onRemove={(packageName, dev) => runComposerPackageAction("remove", packageName, "", dev).catch(() => {})}
-        onCancelJob={() => cancelActiveToolingJob().catch(() => {})}
       />
 
       <ChangesModal
@@ -7800,10 +7450,6 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         onRevokeNetworkPermission={handleRevokeNetworkPermission}
         onRestoreDedicatedNetwork={handleRestoreDedicatedNetwork}
         onClose={() => setSiteSettingsMode(null)}
-        onOpenCompanion={() => {
-          setRemoteToolingError(null);
-          setRemoteToolingOpen(true);
-        }}
         onReset={features.createProject ? () => reset().catch(() => {}) : undefined}
         onClearData={() => clearPlaygroundData().catch(() => {})}
       />

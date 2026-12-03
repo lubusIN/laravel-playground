@@ -12,8 +12,6 @@
     "test:intl": "node tools/test-intl-smoke.mjs",
     "e2e": "corepack pnpm -C apps/playground test:e2e",
     "base-image": "corepack pnpm -C tools/build-base-image build",
-    "companion": "corepack pnpm -C tools/remote-tooling-service start",
-    "companion:image": "corepack pnpm -C tools/remote-tooling-service worker-image",
     "browser-runtime": "corepack pnpm -C tools/browser-runtime-spike dev",
     "browser-runtime:test:workspace": "corepack pnpm -C tools/browser-runtime-spike test:workspace",
     "browser-runtime:test:persistence": "corepack pnpm -C tools/browser-runtime-spike test:persistence",

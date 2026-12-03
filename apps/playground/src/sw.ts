@@ -40,7 +40,6 @@ const trustedLocalPreview = import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIE
   );
 const hostedTrustEnabled = deployment.valid && deployment.config.trustedPreviewOrigin === self.location.origin;
 
-let previewOutboundAllowlist = new Set<string>();
 const DEFAULT_SW_NETWORK_POLICY: SwScopeNetworkPolicy = {
   mode: "disabled",
   approved: false,
@@ -321,21 +320,6 @@ self.addEventListener("message", async (event: ExtendableMessageEvent) => {
       return;
     }
 
-    const raw = Array.isArray(data.previewOutboundAllowlist) ? data.previewOutboundAllowlist : null;
-    if (raw) {
-      const next = new Set<string>();
-      for (const v of raw) {
-        if (typeof v !== "string") continue;
-        try {
-          const origin = new URL(v).origin;
-          if (origin && origin !== "null") next.add(origin);
-        } catch {
-          // ignore invalid
-        }
-      }
-      previewOutboundAllowlist = next;
-    }
-
     if ("networkPolicy" in data) {
       const normalizedPolicy = normalizeSwNetworkPolicy(data.networkPolicy);
       const targetScope = typeof data.scope === "string" && data.scope.trim() ? data.scope.trim() : null;
@@ -517,10 +501,6 @@ self.addEventListener("fetch", (event: FetchEvent) => {
 
       // Sandbox: outbound networking from preview is strictly gated by network policy.
       if (url.origin !== self.location.origin) {
-        if (previewOutboundAllowlist.has(url.origin)) {
-          return fetch(event.request);
-        }
-
         const policy = getScopeNetworkPolicy(scope);
         const method = String(event.request.method || "GET").toUpperCase();
         const evalResult = evaluateOutboundRequestPolicy(url, method, policy);

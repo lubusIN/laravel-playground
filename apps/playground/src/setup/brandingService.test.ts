@@ -524,7 +524,6 @@ describe("Playground Project Directory & Custom Branding", () => {
             swActiveByPing: true,
             onClose: vi.fn(),
             onOpenComposer: vi.fn(),
-            onOpenCompanion: vi.fn(),
             onClearData: vi.fn(),
           }),
         })

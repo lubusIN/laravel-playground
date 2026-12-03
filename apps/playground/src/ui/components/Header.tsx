@@ -59,7 +59,6 @@ export type HeaderProps = {
   onToggleAutoBuild?: () => void;
   // Keyboard shortcuts & tooling
   onOpenKeyboardShortcuts?: () => void;
-  onOpenRemoteTooling?: () => void;
   onOpenHelp?: () => void;
   // Secondary / overflow actions
   onOpenPackages?: () => void;
@@ -114,7 +113,6 @@ export function Header({
   onToggleAutoRefresh,
   onToggleAutoBuild,
   onOpenKeyboardShortcuts,
-  onOpenRemoteTooling,
   onOpenHelp,
   onOpenPackages,
   onOpenTerminal,

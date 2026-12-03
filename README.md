@@ -54,16 +54,6 @@ storage and APIs. Standard hosted previews retain the opaque sandbox.
 - The preview runs under a per-tab scoped path (e.g. `/preview/<scope>/`) so multiple tabs can run independently.
 - Optional tool: if your base image includes Adminer, open it at `/preview/<scope>/__tools__/adminer.php` and connect to SQLite at `/workspace/database/database.sqlite`.
 
-## Local Companion (optional)
-Composer and Node cannot run universally inside the browser. The free tooling path uses a localhost companion with a restricted Docker worker for `composer install`, `npm install`, and `npm run build`.
-
-Docs:
-- `docs/LOCAL_COMPANION.md`
-
-Optional legacy BYO cloud tooling:
-- `docs/REMOTE_TOOLING.md`
-- `docs/REMOTE_TOOLING_SECURITY.md`
-
 ## Experimental browser build
 The Workspace menu includes **Browser Build** in development. It sends only frontend build sources to the separate browser-Linux runtime and imports the verified `public/build` output back into Laravel. This is an opt-in experiment, not an npm/Composer replacement: dependencies must already be bundled in the runtime image, and the build can take several minutes and reserve over 2 GiB of WASM memory.
 

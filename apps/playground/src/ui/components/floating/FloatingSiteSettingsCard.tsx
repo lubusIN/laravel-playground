@@ -43,8 +43,7 @@ export function FloatingSiteSettingsCard({
   onUpgradeFramework,
   onReset,
   onClearData,
-  onOpenComposer,
-  onOpenCompanion
+  onOpenComposer
 }: {
   projectName?: string;
   onRenameProject?: () => void;
@@ -67,7 +66,6 @@ export function FloatingSiteSettingsCard({
   onReset?: () => void;
   onClearData?: () => void;
   onOpenComposer?: () => void;
-  onOpenCompanion?: () => void;
 }) {
   const [selectedLaravelVersion, setSelectedLaravelVersion] = useState(currentLaravelVersion);
   const [selectedPhpVersion, setSelectedPhpVersion] = useState(currentPhpVersion);

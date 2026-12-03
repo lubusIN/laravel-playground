@@ -25,7 +25,6 @@ export function SiteSettingsModal({
   onRevokeNetworkPermission,
   onRestoreDedicatedNetwork,
   onClose,
-  onOpenCompanion,
   onReset,
   onClearData,
 }: {
@@ -49,7 +48,6 @@ export function SiteSettingsModal({
   onRestoreDedicatedNetwork?: () => void;
   onClose: () => void;
   onOpenComposer?: () => void;
-  onOpenCompanion: () => void;
   onReset?: () => void;
   onClearData: () => void;
 }) {
@@ -385,26 +383,6 @@ export function SiteSettingsModal({
                     </span>
                   ))}
                 </div>
-              </section>
-
-              {/* Local Companion */}
-              <section className="py-4 flex items-center justify-between gap-4">
-                <div>
-                  <div className="font-medium text-slate-900">Local Companion</div>
-                  <div className="text-[11px] text-slate-500">
-                    Connect local host tools &amp; remote builds
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenCompanion();
-                  }}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer shrink-0"
-                >
-                  Open
-                </button>
               </section>
 
               {/* Storage & Reset */}
