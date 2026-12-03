@@ -15,7 +15,7 @@ import {
 import { unpackProjectArchive } from "../setup/projectArchive";
 import { canActivatePreparedWorkspace, validatePreparedArchive, type PreparedWorkspace } from "../setup/prebuiltWorkspace";
 import { checkpointWrite, readCheckpointKeys, requireCheckpointWriter, ownerKey, writerKey,
-  changeKey, hasReservedSnapshotPrefix, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
+  changeKey, demoBaselineKey, hasReservedSnapshotPrefix, OVERLAY_WRITER_KEY, openSnapshotDb, SNAPSHOT_STORE, NAMED_PREFIX, OVERLAY_KEY, type CheckpointWriter, type ProjectCheckpointChange, CheckpointOwnershipError, isCheckpointWriterCurrent, notifyCheckpointWriterChange } from "./checkpointStore";
 import type { ZipImportResult } from "./client";
 import type { EffectiveNetworkPolicy } from "../networking/networkPolicy";
 import {
@@ -1014,6 +1014,10 @@ type ExposedApi = {
   stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext, options?: { allowRecovery?: boolean }): Promise<void>;
   discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
   commitPreparedWorkspace(context: ProjectResumeContext, change: ProjectCheckpointAdd, options?: { allowRecovery?: boolean }): Promise<void>;
+  saveDemoBaseline(projectId?: string): Promise<{ ok: boolean; error?: string }>;
+  hasDemoBaseline(projectId?: string): Promise<boolean>;
+  resetDemoFromLocalBaseline(): Promise<{ ok: boolean; reason?: "missing" | "error"; error?: string }>;
+  resetDemoFromPreparedArchive(buffer: ArrayBuffer, expected: PreparedWorkspace): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];
@@ -4358,6 +4362,7 @@ async function deleteProjectCheckpoints(projectId: string, names: string[]): Pro
         store.put(projectId, ownerKey(name));
       });
       store.delete(namedSnapshotKey(vendor));
+      store.delete(demoBaselineKey(projectId));
       store.delete(projectCookiesKey(projectId));
       store.delete(projectLoggedOutKey(projectId));
       if (overlay?.projectId === projectId || (!overlay?.projectId && overlayWriter?.projectId === projectId)) store.delete(SNAPSHOT_KEY);
@@ -5228,6 +5233,13 @@ async function commitPreparedWorkspace(
     });
   });
   notifyCheckpointWriterChange(context.projectId);
+  await idbPutDemoBaseline({
+    version: 1,
+    projectId: writer.projectId,
+    updatedAt,
+    sourceZip: new Uint8Array(source).buffer,
+    vendorZip: new Uint8Array(vendor.zip).buffer,
+  }).catch(() => {});
   profilePhpEvent("archive-end", "prepared-checkpoint", { sourceBytes: source.byteLength, vendorBytes: vendor.zip.byteLength });
   vendorDirty = false;
   projectHasDependencyArchive = true;
@@ -5235,6 +5247,270 @@ async function commitPreparedWorkspace(
   stagedPreparedWorkspace = null;
   persistSuspended = false;
   isTransitioningProject = false;
+}
+
+type DemoBaselineRecord = {
+  version: 1;
+  projectId: string;
+  updatedAt: string;
+  sourceZip: ArrayBuffer;
+  vendorZip?: ArrayBuffer;
+};
+
+async function idbGetDemoBaseline(projectId: string): Promise<DemoBaselineRecord | null> {
+  if (!projectId) return null;
+  const db = await openSnapshotDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readonly");
+      const req = tx.objectStore(SNAPSHOT_STORE).get(demoBaselineKey(projectId));
+      req.onsuccess = () => resolve((req.result as DemoBaselineRecord) ?? null);
+      req.onerror = () => reject(req.error ?? new Error("IndexedDB get failed"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbPutDemoBaseline(record: DemoBaselineRecord): Promise<void> {
+  if (!record.projectId) return;
+  const db = await openSnapshotDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAPSHOT_STORE, "readwrite");
+      tx.objectStore(SNAPSHOT_STORE).put(record, demoBaselineKey(record.projectId));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function clearLaravelSessionFiles(): void {
+  if (!php || !safeIsDir(LARAVEL_SESSION_DIRECTORY)) return;
+  try {
+    for (const entry of php.listFiles(LARAVEL_SESSION_DIRECTORY)) {
+      if (entry === "." || entry === ".." || entry === ".gitignore" || entry === ".gitkeep") continue;
+      const fullPath = `${LARAVEL_SESSION_DIRECTORY}/${entry}`;
+      if (safeIsFile(fullPath)) php.unlink(fullPath);
+    }
+  } catch {}
+}
+
+async function saveDemoBaseline(projectId?: string): Promise<{ ok: boolean; error?: string }> {
+  const targetId = projectId || currentOwnerProjectId;
+  if (!targetId) return { ok: false, error: "No active project." };
+  try {
+    await init();
+    await checkpointSqlite();
+    const source = exportOverlayZipBytes({ includeVendor: false });
+    const vendor = exportVendorZipBytes();
+    await idbPutDemoBaseline({
+      version: 1,
+      projectId: targetId,
+      updatedAt: new Date().toISOString(),
+      sourceZip: new Uint8Array(source).buffer,
+      vendorZip: vendor.count > 0 ? new Uint8Array(vendor.zip).buffer : undefined,
+    });
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "QuotaExceededError") {
+      return { ok: false, error: "Not enough browser storage is available." };
+    }
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function hasDemoBaseline(projectId?: string): Promise<boolean> {
+  const targetId = projectId || currentOwnerProjectId;
+  if (!targetId) return false;
+  try {
+    const baseline = await idbGetDemoBaseline(targetId);
+    return Boolean(baseline && baseline.version === 1 && baseline.sourceZip?.byteLength > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function rollbackDemoReset(
+  writer: CheckpointWriter,
+  restoreEpoch: number,
+  previous: PersistedSnapshot | null,
+  previousVendor: NamedSnapshot | null,
+  previousPhp: "8.3" | "8.4",
+  previousCookies: Record<string, string>,
+  previousLoggedOut: boolean,
+): Promise<void> {
+  try {
+    assertCurrentCheckpoint(writer, restoreEpoch);
+    await beginProjectTransition();
+    if (previousVendor) {
+      await checkpointWrite((store, fail) => {
+        requireCheckpointWriter(store, writer, fail, () => {
+          store.put(previousVendor, namedSnapshotKey(`proj-vendor-${writer.projectId}`));
+        });
+      }).catch(() => {});
+    }
+    cookieStore = new HttpCookieStore();
+    cookieStore.cookies = { ...previousCookies };
+    primedSessionCookies.clear();
+    await idbPutProjectCookies(writer.projectId, previousCookies).catch(() => {});
+    await idbPutProjectLoggedOut(writer.projectId, previousLoggedOut).catch(() => {});
+    if (previous) {
+      await applyCheckpoint(previous, previousPhp, true);
+      restoredOverlayZip = null;
+      vendorDirty = false;
+    }
+  } finally {
+    isTransitioningProject = false;
+    persistSuspended = false;
+  }
+}
+
+async function resetDemoFromLocalBaseline(): Promise<{ ok: boolean; reason?: "missing" | "error"; error?: string }> {
+  requireIdlePhp();
+  if (snapshotRestoreInProgress || projectSelectionInProgress) {
+    throw new Error("Wait for the current workspace operation to finish.");
+  }
+  snapshotRestoreInProgress = true;
+  try {
+    await Promise.allSettled(previewRequestsInFlight);
+    if (initPromise) await initPromise;
+    const writer = activeCheckpointWriter();
+    if (!writer) return { ok: false, reason: "error", error: "No active workspace owner." };
+    const baseline = await idbGetDemoBaseline(writer.projectId);
+    if (!baseline || baseline.version !== 1 || !baseline.sourceZip?.byteLength) {
+      return { ok: false, reason: "missing" };
+    }
+
+    const previous = await readRecoveryCheckpoint();
+    const previousVendor = await idbGetNamedSnapshot(`proj-vendor-${writer.projectId}`);
+    const previousPhp = activePhpTargetVersion;
+    const previousCookies = { ...cookieStore.cookies };
+    const previousLoggedOut = await idbGetProjectLoggedOut(writer.projectId);
+
+    await beginProjectTransition();
+    const restoreEpoch = persistenceEpoch;
+    try {
+      if (baseline.vendorZip && baseline.vendorZip.byteLength > 0) {
+        const vendorName = `proj-vendor-${writer.projectId}`;
+        await checkpointWrite((store, fail) => {
+          requireCheckpointWriter(store, writer, fail, () => {
+            store.put({
+              version: 1,
+              updatedAt: baseline.updatedAt,
+              projectId: writer.projectId,
+              name: vendorName,
+              zip: new Uint8Array(baseline.vendorZip!).buffer,
+            }, namedSnapshotKey(vendorName));
+          });
+        });
+      }
+      cookieStore = new HttpCookieStore();
+      primedSessionCookies.clear();
+      await idbDeleteProjectCookies(writer.projectId);
+      await idbPutProjectLoggedOut(writer.projectId, false);
+
+      await applyCheckpoint({
+        version: 1,
+        zip: new Uint8Array(baseline.sourceZip).buffer,
+        updatedAt: baseline.updatedAt,
+        projectId: writer.projectId,
+      }, undefined, true);
+      assertCurrentCheckpoint(writer, restoreEpoch);
+      clearLaravelSessionFiles();
+      isTransitioningProject = false;
+      persistSuspended = false;
+      const restored = await persistOverlayNow();
+      if (restored.status !== "persisted") {
+        throw new Error(restored.status === "failed" ? restored.error : "Could not persist the restored workspace.");
+      }
+      restoredOverlayZip = null;
+      await setBaseline({ includeVendor: false }).catch(() => {});
+      return { ok: true };
+    } catch (error) {
+      await rollbackDemoReset(writer, restoreEpoch, previous, previousVendor, previousPhp, previousCookies, previousLoggedOut).catch(() => {});
+      throw error;
+    }
+  } finally {
+    snapshotRestoreInProgress = false;
+  }
+}
+
+async function resetDemoFromPreparedArchive(buffer: ArrayBuffer, expected: PreparedWorkspace): Promise<void> {
+  requireIdlePhp();
+  if (snapshotRestoreInProgress || projectSelectionInProgress) {
+    throw new Error("Wait for the current workspace operation to finish.");
+  }
+  const entries = unpackProjectArchive(new Uint8Array(buffer));
+  validatePreparedArchive(entries, expected);
+
+  snapshotRestoreInProgress = true;
+  try {
+    await Promise.allSettled(previewRequestsInFlight);
+    if (initPromise) await initPromise;
+    const writer = activeCheckpointWriter();
+    if (!writer) throw new Error("No active workspace owner.");
+
+    const previous = await readRecoveryCheckpoint();
+    const previousVendor = await idbGetNamedSnapshot(`proj-vendor-${writer.projectId}`);
+    const previousPhp = activePhpTargetVersion;
+    const previousCookies = { ...cookieStore.cookies };
+    const previousLoggedOut = await idbGetProjectLoggedOut(writer.projectId);
+
+    await beginProjectTransition();
+    const restoreEpoch = persistenceEpoch;
+    try {
+      cookieStore = new HttpCookieStore();
+      primedSessionCookies.clear();
+      await idbDeleteProjectCookies(writer.projectId);
+      await idbPutProjectLoggedOut(writer.projectId, false);
+
+      await importZip(buffer, { mode: "replace", persistVendor: true, phpVersion: expected.php }, entries);
+      const platform = await getPhpPlatform();
+      const extensions = new Set(platform.extensions.map(name => name.toLowerCase()));
+      if (!platform.version.startsWith(expected.php + ".") || expected.extensions.some(name => !extensions.has(name.toLowerCase()))) {
+        throw new Error("The PHP runtime does not satisfy the prepared workspace descriptor.");
+      }
+      clearLaravelSessionFiles();
+
+      const updatedAt = new Date().toISOString();
+      const vendor = exportVendorZipBytes();
+      if (!vendor.count) throw new Error("No prepared dependencies to save.");
+      const source = exportOverlayZipBytes({ includeVendor: false });
+      const snapshot: PersistedSnapshot = { version: 1, updatedAt, projectId: writer.projectId, zip: new Uint8Array(source).buffer };
+      const vendorName = `proj-vendor-${writer.projectId}`;
+      await checkpointWrite((store, fail) => {
+        requireCheckpointWriter(store, writer, fail, () => {
+          assertCurrentCheckpoint(writer, restoreEpoch);
+          store.put(snapshot, SNAPSHOT_KEY);
+          store.put({ ...snapshot, name: writer.snapshotName }, namedSnapshotKey(writer.snapshotName));
+          store.put({ version: 1, updatedAt, projectId: writer.projectId, zip: new Uint8Array(vendor.zip).buffer, name: vendorName }, namedSnapshotKey(vendorName));
+          store.put(cookieStore.cookies, projectCookiesKey(writer.projectId));
+        });
+      });
+      vendorDirty = false;
+      projectHasDependencyArchive = true;
+      await setPersistVendor(true, true).catch(() => {});
+      isTransitioningProject = false;
+      persistSuspended = false;
+      restoredOverlayZip = null;
+      await setBaseline({ includeVendor: false }).catch(() => {});
+      await idbPutDemoBaseline({
+        version: 1,
+        projectId: writer.projectId,
+        updatedAt,
+        sourceZip: new Uint8Array(source).buffer,
+        vendorZip: new Uint8Array(vendor.zip).buffer,
+      }).catch(() => {});
+    } catch (error) {
+      await rollbackDemoReset(writer, restoreEpoch, previous, previousVendor, previousPhp, previousCookies, previousLoggedOut).catch(() => {});
+      throw error;
+    }
+  } finally {
+    snapshotRestoreInProgress = false;
+  }
 }
 
 async function importZip(
@@ -7424,6 +7700,10 @@ const api: ExposedApi = {
   stagePreparedWorkspace,
   discardPreparedWorkspace,
   commitPreparedWorkspace,
+  saveDemoBaseline,
+  hasDemoBaseline,
+  resetDemoFromLocalBaseline,
+  resetDemoFromPreparedArchive,
   getChanges,
   setBaseline,
   revertPaths,

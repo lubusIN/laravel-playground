@@ -39,7 +39,7 @@ export function canActivatePreparedWorkspace(revision: TrustedPreviewRevision, l
       (loopback && import.meta.env.VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW === "true"));
 }
 
-export async function fetchActivePreparedRelease(revision: TrustedPreviewRevision, origin: string, signal: AbortSignal) {
+async function fetchReleaseInventory(origin: string, signal: AbortSignal) {
   const options = { signal, cache: "no-store", redirect: "error" } as const;
   const inventory = await fetch(new URL(RELEASE_PATH, origin), options);
   if (inventory.status === 404) return null;
@@ -53,10 +53,19 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
     throw new Error("Approved release data is unavailable.");
   }
   const registry = await inventory.json();
-  const key = registry.active;
+  if (registry.version !== 1 || !Array.isArray(registry.releases)) return null;
+  return registry;
+}
+
+async function fetchAndVerifyReleaseByKey(
+  registry: any,
+  key: string,
+  revision: TrustedPreviewRevision,
+  origin: string,
+  signal: AbortSignal,
+) {
+  const options = { signal, cache: "no-store", redirect: "error" } as const;
   const expectedCommit = /^[a-f0-9]{40}$/i.test(revision.commitSha) ? revision.commitSha.toLowerCase() : null;
-  if (registry.version !== 1 || !isValidReleaseKey(key) || !Array.isArray(registry.releases)) return null;
-  if (revision.releaseTag && key !== revision.releaseTag) return null;
   const legacyKeyCommit = RELEASE_KEY.exec(key)?.[1];
   if (legacyKeyCommit && expectedCommit && legacyKeyCommit !== expectedCommit) return null;
   const approved = registry.releases.find((entry: any) => entry?.key === key);
@@ -78,6 +87,63 @@ export async function fetchActivePreparedRelease(revision: TrustedPreviewRevisio
     throw new Error("The prepared release does not match the approved application and asset.");
   }
   return { release, url, key };
+}
+
+export async function fetchActivePreparedRelease(revision: TrustedPreviewRevision, origin: string, signal: AbortSignal) {
+  const registry = await fetchReleaseInventory(origin, signal);
+  if (!registry) return null;
+  const key = registry.active;
+  if (!isValidReleaseKey(key)) return null;
+  if (revision.releaseTag && key !== revision.releaseTag) return null;
+  return fetchAndVerifyReleaseByKey(registry, key, revision, origin, signal);
+}
+
+/**
+ * Resolves and verifies the exact release version for resetting an existing dedicated demo.
+ * Never silently upgrades to a newer active release.
+ */
+export async function fetchPreparedReleaseForReset(
+  revision: TrustedPreviewRevision,
+  origin: string,
+  signal: AbortSignal,
+) {
+  const registry = await fetchReleaseInventory(origin, signal);
+  if (!registry) {
+    throw new Error("Approved release inventory is unavailable.");
+  }
+  const targetKey = revision.verifiedReleaseKey || revision.releaseTag;
+  const expectedCommit = /^[a-f0-9]{40}$/i.test(revision.commitSha) ? revision.commitSha.toLowerCase() : null;
+
+  if (targetKey) {
+    if (!isValidReleaseKey(targetKey)) {
+      throw new Error("The current release identifier is invalid.");
+    }
+    const hasExactEntry = registry.releases.some((entry: any) => entry?.key === targetKey);
+    if (!hasExactEntry) {
+      throw new Error(`The original release (${targetKey}) is no longer available to restore.`);
+    }
+    const verified = await fetchAndVerifyReleaseByKey(registry, targetKey, revision, origin, signal);
+    if (!verified) {
+      throw new Error(`The original release (${targetKey}) did not match the current workspace version.`);
+    }
+    return verified;
+  }
+
+  if (!expectedCommit) {
+    throw new Error("Cannot determine the exact application version to restore.");
+  }
+
+  const candidateKey =
+    (isValidReleaseKey(registry.active) ? registry.active : null) ||
+    (isValidReleaseKey(registry.previous) ? registry.previous : null);
+  if (!candidateKey) {
+    throw new Error("No matching release is available to restore.");
+  }
+  const verified = await fetchAndVerifyReleaseByKey(registry, candidateKey, revision, origin, signal);
+  if (!verified || verified.release.commit !== expectedCommit) {
+    throw new Error("The available release does not match the current demo version.");
+  }
+  return verified;
 }
 
 export interface PreparedWorkspace {

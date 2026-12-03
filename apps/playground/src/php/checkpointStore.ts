@@ -6,6 +6,7 @@ export const OVERLAY_WRITER_KEY = "checkpoint-overlay-writer";
 export const NAMED_PREFIX = "named-v1:";
 export const writerKey = (id: string) => "checkpoint-writer:" + id;
 export const ownerKey = (name: string) => "checkpoint-owner:" + name;
+export const demoBaselineKey = (projectId: string) => "demo-baseline:" + projectId;
 export const changeKey = (change: ProjectCheckpointChange) =>
   "checkpoint-record:" + (change.kind === "add" ? change.record.id : change.projectId);
 

@@ -211,6 +211,10 @@ export type PlaygroundApi = {
   stagePreparedWorkspace(buffer: ArrayBuffer, expected: PreparedWorkspace, context: ProjectResumeContext, options?: { allowRecovery?: boolean }): Promise<void>;
   discardPreparedWorkspace(context: ProjectResumeContext): Promise<void>;
   commitPreparedWorkspace(context: ProjectResumeContext, change: Extract<ProjectCheckpointChange, { kind: "add" }>, options?: { allowRecovery?: boolean }): Promise<void>;
+  saveDemoBaseline?(projectId?: string): Promise<{ ok: boolean; error?: string }>;
+  hasDemoBaseline?(projectId?: string): Promise<boolean>;
+  resetDemoFromLocalBaseline?(): Promise<{ ok: boolean; reason?: "missing" | "error"; error?: string }>;
+  resetDemoFromPreparedArchive?(buffer: ArrayBuffer, expected: PreparedWorkspace): Promise<void>;
   getChanges(options?: { includeVendor?: boolean }): Promise<{
     added: string[];
     modified: string[];

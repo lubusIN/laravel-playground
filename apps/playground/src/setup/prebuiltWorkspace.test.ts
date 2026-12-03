@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { MAX_PROJECT_ARCHIVE_BYTES, unpackProjectArchive } from "./projectArchive";
-import { canActivatePreparedWorkspace, fetchActivePreparedRelease, parsePreparedRelease, validatePreparedArchive, type PreparedWorkspace } from "./prebuiltWorkspace";
+import { canActivatePreparedWorkspace, fetchActivePreparedRelease, fetchPreparedReleaseForReset, parsePreparedRelease, validatePreparedArchive, type PreparedWorkspace } from "./prebuiltWorkspace";
 import { allocateUnusedPreparedProjectId, findCompatibleSavedWorkspace, isVerifiedPreparedProjectRecord } from "./validatePreparedWorkspace";
 import { generateGitHubProjectId, generateProjectSnapshotName, type ProjectRecord } from "../ui/projects/projectService";
 import type { DeploymentConfig } from "./deploymentConfig";
@@ -156,6 +156,57 @@ describe("normal launcher release approval", () => {
         { ...savedRecord, gitHubRepo: { ...savedRecord.gitHubRepo!, verifiedReleaseKey: undefined } },
       ], pinnedCfg, "owner", "app")).toBeUndefined();
     }
+  });
+
+  it("fetchPreparedReleaseForReset restores the exact running release version and never silently upgrades to latest", async () => {
+    const oldCommit = "a".repeat(40);
+    const newCommit = "b".repeat(40);
+    const oldKey = "v1.0.0";
+    const newKey = "v1.1.0";
+    const oldIdentity = {
+      key: oldKey,
+      releaseRepository: "owner/app",
+      tag: oldKey,
+      attestationSha256: "c".repeat(64),
+    };
+    const newIdentity = {
+      key: newKey,
+      releaseRepository: "owner/app",
+      tag: newKey,
+      attestationSha256: "d".repeat(64),
+    };
+    const oldDescriptor = {
+      ...prepared,
+      commit: oldCommit,
+      ...oldIdentity,
+      archive: { url: "./workspace.zip", bytes: 10, sha256: "e".repeat(64) },
+    };
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ version: 1, active: newKey, previous: oldKey, releases: [newIdentity, oldIdentity] }))
+      .mockResolvedValueOnce(Response.json(oldDescriptor));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchPreparedReleaseForReset(
+      { owner: "owner", repo: "app", commitSha: oldCommit, verifiedReleaseKey: oldKey, releaseTag: oldKey },
+      origin,
+      new AbortController().signal,
+    );
+    expect(result.key).toBe(oldKey);
+    expect(result.release.commit).toBe(oldCommit);
+    expect(result.url.href).toBe(`${origin}/__prebuilt_release__/${oldKey}/workspace.json`);
+
+    // When oldKey is absent from registry.releases, must throw rather than upgrading to newKey
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      Response.json({ version: 1, active: newKey, releases: [newIdentity] })
+    ));
+    await expect(
+      fetchPreparedReleaseForReset(
+        { owner: "owner", repo: "app", commitSha: oldCommit, verifiedReleaseKey: oldKey, releaseTag: oldKey },
+        origin,
+        new AbortController().signal,
+      )
+    ).rejects.toThrow(/no longer available/i);
   });
 });
 

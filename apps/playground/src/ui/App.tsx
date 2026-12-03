@@ -76,7 +76,7 @@ import {
   matchesTrustedPreviewRevision,
 } from "../setup/deploymentConfig";
 import { discoverPlaygroundConfigFromWorkspace } from "../setup/playgroundConfig";
-import { canActivatePreparedWorkspace } from "../setup/prebuiltWorkspace";
+import { canActivatePreparedWorkspace, downloadPreparedWorkspace, fetchPreparedReleaseForReset } from "../setup/prebuiltWorkspace";
 import { activatePreparedWorkspace, findCompatibleSavedWorkspace } from "../setup/validatePreparedWorkspace";
 import {
   DEFAULT_PLAYGROUND_BRANDING,
@@ -168,6 +168,7 @@ import {
   FloatingDock,
   type FloatingPanelKind
 } from "./components/floating/FloatingDock";
+import { ResetDemoModal, type ResetDemoPhase } from "./components/floating/ResetDemoModal";
 import { FloatingTerminalCard } from "./components/floating/FloatingTerminalCard";
 import { FloatingSiteSettingsCard } from "./components/floating/FloatingSiteSettingsCard";
 import { FloatingLogsCard } from "./components/floating/FloatingLogsCard";
@@ -282,6 +283,13 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
   const [snapshotsLoading, setSnapshotsLoading] = useState(false);
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([]);
+  const [resetDemoModalOpen, setResetDemoModalOpen] = useState(false);
+  const [resetDemoPhase, setResetDemoPhase] = useState<ResetDemoPhase>("confirm");
+  const [resetDemoStepMsg, setResetDemoStepMsg] = useState("Restoring original workspace…");
+  const [resetDemoProgress, setResetDemoProgress] = useState<number | null>(null);
+  const [resetDemoError, setResetDemoError] = useState<string | null>(null);
+  const resetDemoInFlightRef = useRef(false);
+  const [hasLocalDemoBaseline, setHasLocalDemoBaseline] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -3726,6 +3734,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       } catch (baseErr) {
         console.warn("Launcher baseline save warning:", baseErr);
       }
+      await activeApi.saveDemoBaseline?.(newProjectId).catch(() => {});
 
       // 10. Register project record & workspace state
       const configuredPath =
@@ -5574,6 +5583,278 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
   }
 
   useEffect(() => {
+    if (!api || appScreen !== "workspace" || !activeProjectId) {
+      setHasLocalDemoBaseline(false);
+      return;
+    }
+    let cancelled = false;
+    api.hasDemoBaseline?.(activeProjectId)
+      .then((exists) => {
+        if (!cancelled) setHasLocalDemoBaseline(Boolean(exists));
+      })
+      .catch(() => {
+        if (!cancelled) setHasLocalDemoBaseline(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, appScreen, activeProjectId]);
+
+  const activeResetProjectRecord =
+    projectRecords.find((r) => r.id === activeProjectId) ||
+    loadProjectRecords().find((r) => r.id === activeProjectId);
+  const hasRestorableVerifiedRelease = Boolean(
+    activeResetProjectRecord?.gitHubRepo?.verifiedReleaseKey ||
+    (activeResetProjectRecord?.gitHubRepo?.owner &&
+      activeResetProjectRecord?.gitHubRepo?.repo &&
+      typeof window !== "undefined" &&
+      canActivatePreparedWorkspace(
+        {
+          owner: activeResetProjectRecord.gitHubRepo.owner,
+          repo: activeResetProjectRecord.gitHubRepo.repo,
+          commitSha: activeResetProjectRecord.gitHubRepo.commitSha || "",
+          releaseTag:
+            activeResetProjectRecord.gitHubRepo.verifiedReleaseKey ||
+            (!/^[a-f0-9]{40}$/i.test(deploymentConfig.ref ?? "") ? deploymentConfig.ref : undefined),
+          verifiedReleaseKey: activeResetProjectRecord.gitHubRepo.verifiedReleaseKey,
+        },
+        new URL(window.location.href)
+      ))
+  );
+  const hasRestorableGitHubSource = Boolean(
+    activeResetProjectRecord?.projectType === "github" &&
+    activeResetProjectRecord.gitHubRepo?.owner &&
+    activeResetProjectRecord.gitHubRepo?.repo &&
+    (activeResetProjectRecord.gitHubRepo?.commitSha || activeResetProjectRecord.gitHubRepo?.ref)
+  );
+  const canResetWorkspace = Boolean(
+    isDedicatedMode
+      ? (hasLocalDemoBaseline || hasRestorableVerifiedRelease || hasRestorableGitHubSource || deploymentConfig.repository)
+      : (hasLocalDemoBaseline || hasRestorableVerifiedRelease || hasRestorableGitHubSource)
+  );
+  const resetActionLabel = isDedicatedMode ? "Reset demo" : "Reset project";
+
+  function handleOpenResetDemo() {
+    if (!canResetWorkspace) return;
+    if (resetDemoInFlightRef.current) {
+      setResetDemoModalOpen(true);
+      return;
+    }
+    setResetDemoPhase("confirm");
+    setResetDemoError(null);
+    setResetDemoProgress(null);
+    setResetDemoStepMsg("Restoring original workspace…");
+    setResetDemoModalOpen(true);
+  }
+
+  async function handleConfirmResetDemo() {
+    if (!canResetWorkspace || !api || resetDemoInFlightRef.current) return;
+    resetDemoInFlightRef.current = true;
+    setResetDemoPhase("resetting");
+    setResetDemoError(null);
+    setResetDemoProgress(null);
+    setResetDemoStepMsg("Restoring original workspace…");
+
+    cancelPendingAutoSave();
+    localFolderSync.detach();
+
+    try {
+      const currentRecord =
+        loadProjectRecords().find((r) => r.id === activeProjectIdRef.current) ||
+        projectRecords.find((r) => r.id === activeProjectIdRef.current);
+
+      const localResult = await api.resetDemoFromLocalBaseline?.();
+      if (!localResult || !localResult.ok) {
+        if (localResult?.reason === "error") {
+          throw new Error(localResult.error || "Could not restore the local demo workspace.");
+        }
+
+        const repoOwner = currentRecord?.gitHubRepo?.owner || deploymentConfig.repository?.owner;
+        const repoName = currentRecord?.gitHubRepo?.repo || deploymentConfig.repository?.repo;
+        const commitSha = currentRecord?.gitHubRepo?.commitSha || "";
+        const verifiedReleaseKey = currentRecord?.gitHubRepo?.verifiedReleaseKey;
+        if (!repoOwner || !repoName) {
+          throw new Error("Cannot identify the application repository to restore.");
+        }
+
+        const revision = {
+          owner: repoOwner,
+          repo: repoName,
+          commitSha,
+          releaseTag:
+            verifiedReleaseKey ||
+            (!/^[a-f0-9]{40}$/i.test(deploymentConfig.ref ?? "") ? deploymentConfig.ref : undefined),
+          verifiedReleaseKey,
+        };
+
+        const usePrebuilt =
+          Boolean(verifiedReleaseKey) ||
+          canActivatePreparedWorkspace(revision, new URL(window.location.href));
+
+        if (usePrebuilt) {
+          setResetDemoStepMsg("Retrieving original release…");
+          const controller = new AbortController();
+          const downloadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)]);
+          const { release, url } = await fetchPreparedReleaseForReset(
+            revision,
+            window.location.origin,
+            downloadSignal
+          );
+          setResetDemoProgress(0);
+          const zip = await downloadPreparedWorkspace(release, url, downloadSignal, (bytes) => {
+            setResetDemoStepMsg(`Downloading release (${Math.floor((bytes / release.archive.bytes) * 100)}%)`);
+            setResetDemoProgress((bytes / release.archive.bytes) * 100);
+          });
+          setResetDemoProgress(null);
+          setResetDemoStepMsg("Verifying and restoring workspace…");
+          await api.resetDemoFromPreparedArchive!(zip, release);
+        } else {
+          const targetRef = commitSha || currentRecord?.gitHubRepo?.ref || deploymentConfig.ref;
+          if (!targetRef) {
+            throw new Error("Cannot determine the source revision to restore.");
+          }
+          setResetDemoStepMsg("Downloading original source archive…");
+          const composerProxyBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_COMPOSER_PROXY_URL)
+            ? String(import.meta.env.VITE_COMPOSER_PROXY_URL).replace(/\/+$/, "")
+            : "/__composer_proxy__";
+          const zipBuffer = await downloadGitHubArchive(
+            repoOwner,
+            repoName,
+            targetRef,
+            composerProxyBase,
+            undefined,
+            deploymentConfig
+          );
+          const config = parseLaravelPlaygroundConfig(zipBuffer);
+          const analysis = await analyzeZipArchive(zipBuffer, { runtimePhpVersion: config?.php });
+          if (config?.php) {
+            analysis.targetPhpVersion = config.php;
+          }
+          const compat = validateLaravelProjectCompatibility(analysis, config);
+          if (!compat.compatible) {
+            throw new Error(compat.error || "Repository is not compatible with Playground for Laravel.");
+          }
+
+          setResetDemoStepMsg("Rebuilding workspace…");
+          await api.clearSessionCookies?.();
+          await api.setProjectLoggedOut?.(false);
+
+          const orch = new ProjectSetupOrchestrator({
+            api,
+            nodeRuntime,
+            analysis,
+            fileBuffer: zipBuffer,
+            importMode: "replace",
+            persistVendor: true,
+            useSqliteForRemote: true,
+            runSeeders:
+              config?.database?.seed ??
+              (analysis.availableSeeders && analysis.availableSeeders.length > 0 ? true : false),
+            selectedSeeder:
+              config?.database?.seeder || analysis.availableSeeders?.[0] || "DatabaseSeeder",
+            onStepChange: (_steps, activeStep) => {
+              if (activeStep) setResetDemoStepMsg(activeStep.label);
+            },
+          });
+          const res = await orch.runAll();
+          if (!res.success) {
+            throw new Error(res.error || "Workspace rebuild failed.");
+          }
+          if (config?.env && Object.keys(config.env).length > 0) {
+            let envContent = await api.readText("/workspace/.env").catch(() => "");
+            for (const [k, v] of Object.entries(config.env)) {
+              const regex = new RegExp(`^${k}=.*$`, "m");
+              if (regex.test(envContent)) {
+                envContent = envContent.replace(regex, `${k}=${v}`);
+              } else {
+                envContent += `\n${k}=${v}`;
+              }
+            }
+            await api.writeText("/workspace/.env", envContent);
+          }
+
+          const projId = currentRecord?.id || activeProjectIdRef.current || "default";
+          const snapName = currentRecord?.snapshotName || generateProjectSnapshotName(projId);
+          await api.saveSnapshot(snapName, { includeVendor: true });
+          if (projId !== "default" && api.saveProjectDependencies) {
+            await api.saveProjectDependencies(projId).catch(() => {});
+          }
+          await api.setBaseline({ includeVendor: false }).catch(() => {});
+          await api.saveDemoBaseline?.(projId).catch(() => {});
+        }
+      }
+
+      setResetDemoStepMsg("Signing in…");
+      const discovered = await discoverPlaygroundConfigFromWorkspace(api).catch(() => null);
+      const parsedCfg = discovered?.config ?? null;
+      const loginCfg = parsedCfg?.login ?? null;
+      if (loginCfg && loginCfg.enabled !== false && loginCfg.strategy === "session") {
+        const auth = await executeAutoLoginSession(api, loginCfg);
+        if (!auth.success) {
+          throw new Error(auth.error || "Configured auto-login failed after reset.");
+        }
+      }
+
+      const initialPreviewPath =
+        parsedCfg?.preview?.path ||
+        (parsedCfg?.login?.strategy === "route" ? parsedCfg.login.path : undefined) ||
+        currentRecord?.gitHubRepo?.targetPath ||
+        "/";
+
+      const projId = currentRecord?.id || activeProjectIdRef.current || "default";
+      let targetFile = "/workspace/routes/web.php";
+      try {
+        await api.readText(targetFile);
+      } catch {
+        try {
+          const allF = await api.allFiles();
+          const candidate = allF.find((f) => !f.includes("/vendor/") && !f.includes("/.git/"));
+          if (candidate) targetFile = candidate;
+        } catch {}
+      }
+
+      openFilesRef.current = [targetFile];
+      setOpenFiles([targetFile]);
+      setSelectedPath(targetFile);
+      await loadFile(api, targetFile, { discardCurrentBuffer: true });
+      if (monacoRef.current) {
+        disposeStaleMonacoModels(
+          monacoRef.current,
+          [targetFile],
+          editorRef.current?.getModel?.() ?? null,
+          projId
+        );
+      }
+
+      saveProjectWorkspaceState(projId, {
+        openFiles: [targetFile],
+        activeFile: targetFile,
+        previewPath: initialPreviewPath,
+      });
+
+      setPreviewError(null);
+      navigatePreviewPath(initialPreviewPath);
+      setIframeKey((k) => k + 1);
+      setFilesIndex(null);
+      setSearchResults(null);
+      setExplorerKey((k) => k + 1);
+      setStatus(await api.getStatus());
+      refreshChanges().catch(() => {});
+      setHasLocalDemoBaseline(true);
+      setActiveFloatingPanel(null);
+      setResetDemoModalOpen(false);
+      setResetDemoPhase("confirm");
+      setResetDemoProgress(null);
+    } catch (err) {
+      setResetDemoProgress(null);
+      setResetDemoError(err instanceof Error ? err.message : String(err));
+      setResetDemoPhase("error");
+    } finally {
+      resetDemoInFlightRef.current = false;
+    }
+  }
+
+  useEffect(() => {
     // Change tracking reads the PHP filesystem, which is prepared by the project operation.
     if (!api || appScreen !== "workspace") return;
     refreshChanges().catch(() => {});
@@ -7252,6 +7533,9 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         }}
         onNewProject={features.createProject ? () => setCreateNewProjectModalOpen(true) : undefined}
         onOpenLocalFolder={features.localFolderSync ? handleOpenLocalFolder : undefined}
+        onResetDemo={canResetWorkspace ? handleOpenResetDemo : undefined}
+        resetDemoInProgress={resetDemoPhase === "resetting"}
+        resetDemoLabel={resetActionLabel}
         onReset={() => {
           if (features.createProject) reset().catch(() => {});
         }}
@@ -7272,6 +7556,26 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           });
         }}
       />
+
+      {canResetWorkspace ? (
+        <ResetDemoModal
+          open={resetDemoModalOpen}
+          phase={resetDemoPhase}
+          stepMessage={resetDemoStepMsg}
+          progressPercent={resetDemoProgress}
+          errorMessage={resetDemoError}
+          resetLabel={resetActionLabel}
+          onConfirm={() => {
+            handleConfirmResetDemo().catch(() => {});
+          }}
+          onCancel={() => {
+            if (resetDemoInFlightRef.current) return;
+            setResetDemoModalOpen(false);
+            setResetDemoError(null);
+            setResetDemoPhase("confirm");
+          }}
+        />
+      ) : null}
 
       <QuickSearchPopover
         isOpen={quickSearchOpen}

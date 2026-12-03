@@ -313,5 +313,43 @@ describe("FloatingDock component", () => {
     expect(content).toContain("handleDockKeyDown");
     expect(content).toContain("suppressClickRef");
   });
+
+  it("renders Reset demo / Reset project action in the toolbar menu only when onResetDemo is provided", () => {
+    const standardHtml = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
+    expect(standardHtml).not.toContain('aria-label="Reset demo"');
+    expect(standardHtml).not.toContain('aria-label="Reset project"');
+    expect(standardHtml).not.toContain(">Reset demo<");
+    expect(standardHtml).not.toContain(">Reset project<");
+
+    const dedicatedHtml = renderToStaticMarkup(
+      React.createElement(FloatingDock, {
+        ...baseProps,
+        onResetDemo: () => {},
+        resetDemoLabel: "Reset demo",
+      })
+    );
+    expect(dedicatedHtml).toContain('aria-label="Reset demo"');
+    expect(dedicatedHtml).toContain(">Reset demo<");
+
+    const standardRestorableHtml = renderToStaticMarkup(
+      React.createElement(FloatingDock, {
+        ...baseProps,
+        onResetDemo: () => {},
+        resetDemoLabel: "Reset project",
+      })
+    );
+    expect(standardRestorableHtml).toContain('aria-label="Reset project"');
+    expect(standardRestorableHtml).toContain(">Reset project<");
+
+    const resettingHtml = renderToStaticMarkup(
+      React.createElement(FloatingDock, {
+        ...baseProps,
+        onResetDemo: () => {},
+        resetDemoInProgress: true,
+      })
+    );
+    expect(resettingHtml).toContain("Resetting…");
+    expect(resettingHtml).toContain("disabled");
+  });
 });
 
