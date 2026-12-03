@@ -152,4 +152,16 @@ describe("FloatingSiteSettingsCard (Config Modal)", () => {
     expect(html).not.toContain("Powered by Playground for Laravel");
     expect(html).not.toContain("border-t border-slate-100");
   });
+
+  it("renders Manage rules & logs and Runtime Info links when handlers are provided", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(FloatingSiteSettingsCard, {
+        ...defaultProps,
+        onOpenNetworkSettings: vi.fn(),
+        onOpenRuntimeInfo: vi.fn(),
+      })
+    );
+    expect(html).toContain("Manage rules &amp; logs…");
+    expect(html).toContain("Runtime Info…");
+  });
 });

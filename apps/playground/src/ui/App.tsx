@@ -373,7 +373,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
   const [phpPlatform, setPhpPlatform] = useState<PhpPlatform | null>(null);
   const [blueprintOpen, setBlueprintOpen] = useState(false);
   const [emailOpen, setEmailOpen] = useState(false);
-  const [siteSettingsOpen, setSiteSettingsOpen] = useState(false);
+  const [siteSettingsMode, setSiteSettingsMode] = useState<"network" | "runtime" | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [apiTesterOpen, setApiTesterOpen] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "unsaved" | "failed">("saved");
@@ -6884,7 +6884,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
               : undefined
           }
           onOpenExport={features.exportProject ? () => setExportOpen(true) : undefined}
-          onOpenSettings={features.configSettings ? () => setSiteSettingsOpen(true) : undefined}
+          onOpenSettings={features.configSettings ? () => setSiteSettingsMode("runtime") : undefined}
           saveStatus={autoSaveStatus === "saving" || autoSaveStatus === "failed" ? autoSaveStatus : dirty ? "unsaved" : "saved"}
           dirty={dirty}
           onSave={() => {
@@ -7395,7 +7395,11 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
           onRevokeNetworkPermission={handleRevokeNetworkPermission}
           onOpenNetworkSettings={() => {
             setActiveFloatingPanel(null);
-            setSiteSettingsOpen(true);
+            setSiteSettingsMode("network");
+          }}
+          onOpenRuntimeInfo={() => {
+            setActiveFloatingPanel(null);
+            setSiteSettingsMode("runtime");
           }}
           onClose={() => setActiveFloatingPanel(null)}
           onApply={async (params) => {
@@ -7782,7 +7786,8 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
       />
 
       <SiteSettingsModal
-        open={features.configSettings && siteSettingsOpen}
+        open={features.configSettings && siteSettingsMode !== null}
+        mode={siteSettingsMode ?? "runtime"}
         status={status}
         phpPlatform={phpPlatform}
         swControlled={swControlled}
@@ -7794,15 +7799,7 @@ export function App({ checkpointRecovery = false }: { checkpointRecovery?: boole
         onUpdateNetworkPolicy={handleUpdateNetworkPolicy}
         onRevokeNetworkPermission={handleRevokeNetworkPermission}
         onRestoreDedicatedNetwork={handleRestoreDedicatedNetwork}
-        onClose={() => setSiteSettingsOpen(false)}
-        onOpenComposer={() => {
-          if (!features.packages) return;
-          setComposerPackagesError(null);
-          setComposerPackagesNotice(null);
-          setComposerPreflight(null);
-          setComposerPackagesOpen(true);
-          refreshComposerPackages().catch(() => {});
-        }}
+        onClose={() => setSiteSettingsMode(null)}
         onOpenCompanion={() => {
           setRemoteToolingError(null);
           setRemoteToolingOpen(true);

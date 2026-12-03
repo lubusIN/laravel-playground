@@ -529,9 +529,11 @@ describe("Playground Project Directory & Custom Branding", () => {
           }),
         })
       );
-      expect(settingsHtml).toContain("_playground/config.json");
-      expect(settingsHtml).toContain("Open-source fitness management");
-      expect(settingsHtml).toContain("Powered by Playground for Laravel");
+      expect(settingsHtml).toContain("Runtime Info");
+      expect(settingsHtml).not.toContain("_playground/config.json");
+      expect(settingsHtml).not.toContain("Open-source fitness management");
+      expect(settingsHtml).not.toContain("Powered by Playground for Laravel");
+      expect(settingsHtml).not.toContain("Composer Packages");
 
       const errHtml = renderToStaticMarkup(
         React.createElement(BrandingProvider, {

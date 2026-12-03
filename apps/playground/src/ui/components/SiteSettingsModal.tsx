@@ -1,8 +1,6 @@
 import React, { useState, useEffect } from "react";
-import type { PlaygroundApi, PlaygroundStatus, PhpPlatform } from "../../php/client";
+import type { PlaygroundStatus, PhpPlatform } from "../../php/client";
 import { ModalTitle } from "./ModalTitle";
-import { useBranding } from "../branding/BrandingContext";
-import { PoweredByPlayground, ProductLogo } from "./Brand";
 import {
   normalizeAllowedOriginPattern,
   type EffectiveNetworkPolicy,
@@ -10,8 +8,11 @@ import {
   type NetworkingMode,
 } from "../../networking/networkPolicy";
 
+export type SiteSettingsModalMode = "network" | "runtime";
+
 export function SiteSettingsModal({
   open,
+  mode = "runtime",
   status,
   phpPlatform,
   swControlled,
@@ -24,12 +25,12 @@ export function SiteSettingsModal({
   onRevokeNetworkPermission,
   onRestoreDedicatedNetwork,
   onClose,
-  onOpenComposer,
   onOpenCompanion,
   onReset,
-  onClearData
+  onClearData,
 }: {
   open: boolean;
+  mode?: SiteSettingsModalMode;
   status: PlaygroundStatus | null;
   phpPlatform: PhpPlatform | null;
   swControlled: boolean;
@@ -47,13 +48,11 @@ export function SiteSettingsModal({
   onRevokeNetworkPermission?: () => void;
   onRestoreDedicatedNetwork?: () => void;
   onClose: () => void;
-  onOpenComposer: () => void;
+  onOpenComposer?: () => void;
   onOpenCompanion: () => void;
   onReset?: () => void;
   onClearData: () => void;
 }) {
-  const { branding } = useBranding();
-  const [tab, setTab] = useState<"general" | "runtime">("general");
   const [editNetMode, setEditNetMode] = useState<NetworkingMode>(networkPolicy?.effectiveMode ?? "disabled");
   const [editOriginsText, setEditOriginsText] = useState((networkPolicy?.allowedOrigins || []).join(", "));
   const [editWriteApproved, setEditWriteApproved] = useState(Boolean(networkPolicy?.writeApproved));
@@ -67,191 +66,104 @@ export function SiteSettingsModal({
     setNetOriginError(null);
   }, [networkPolicy, open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
+  const isNetworkMode = mode === "network";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-4 backdrop-blur-sm" onMouseDown={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm animate-in fade-in duration-150 font-sans"
+      onMouseDown={onClose}
+    >
       <div
-        className="mt-10 flex max-h-[85vh] w-full max-w-[700px] flex-col overflow-hidden rounded-xl border border-white/10 bg-[#1e2028] text-slate-100 shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="site-settings-modal-title"
+        className="flex max-h-[85vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-[0_20px_60px_rgba(0,0,0,0.18)] animate-in zoom-in-95 duration-150"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-500/20 text-orange-400">
-              <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-            </div>
-            <div>
-              <ModalTitle className="text-white">Config</ModalTitle>
-              <p className="text-xs text-slate-400">Configure playground environment, runtime, packages, and storage</p>
-            </div>
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ModalTitle id="site-settings-modal-title" className="dark:text-slate-100">
+              {isNetworkMode ? "Network Access" : "Runtime Info"}
+            </ModalTitle>
+            {isNetworkMode && networkPolicy ? (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  networkPolicy.effectiveMode === "disabled" || !networkPolicy.approved
+                    ? "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    : networkPolicy.effectiveMode === "restricted"
+                      ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300"
+                      : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                }`}
+              >
+                {!networkPolicy.approved || networkPolicy.effectiveMode === "disabled"
+                  ? "Disabled"
+                  : networkPolicy.effectiveMode === "restricted"
+                    ? "Restricted"
+                    : "Public"}
+              </span>
+            ) : null}
           </div>
           <button
-            className="rounded-lg border border-transparent p-1.5 text-slate-400 hover:bg-white/10 hover:text-white transition"
+            type="button"
             onClick={onClose}
+            aria-label="Close"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 transition cursor-pointer"
           >
-            <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M18 6L6 18M6 6l12 12" />
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
         </div>
 
-        <div className="flex border-b border-white/10 bg-[#191b22] px-5">
-          <button
-            className={`border-b-2 px-3 py-2.5 text-xs font-medium transition ${
-              tab === "general"
-                ? "border-red-500 text-red-400"
-                : "border-transparent text-slate-400 hover:text-slate-200"
-            }`}
-            onClick={() => setTab("general")}
-          >
-            Overview & Quick Tools
-          </button>
-          <button
-            className={`border-b-2 px-3 py-2.5 text-xs font-medium transition ${
-              tab === "runtime"
-                ? "border-red-500 text-red-400"
-                : "border-transparent text-slate-400 hover:text-slate-200"
-            }`}
-            onClick={() => setTab("runtime")}
-          >
-            PHP & Service Worker Info
-          </button>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-auto p-5 space-y-4">
-          {tab === "general" ? (
-            <div className="space-y-4">
-              {/* Quick links to existing tooling */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <button
-                  className="flex flex-col items-start gap-1 rounded-lg border border-white/10 bg-[#191b22] p-3 text-left hover:border-red-500/50 hover:bg-white/5 transition"
-                  onClick={() => {
-                    onClose();
-                    onOpenComposer();
-                  }}
-                >
-                  <div className="text-xs font-semibold text-white">Composer Packages</div>
-                  <div className="text-[11px] text-slate-400">Install and manage PHP dependencies</div>
-                </button>
-
-                <button
-                  className="flex flex-col items-start gap-1 rounded-lg border border-white/10 bg-[#191b22] p-3 text-left hover:border-red-500/50 hover:bg-white/5 transition"
-                  onClick={() => {
-                    onClose();
-                    onOpenCompanion();
-                  }}
-                >
-                  <div className="text-xs font-semibold text-white">Local Companion</div>
-                  <div className="text-[11px] text-slate-400">Connect local host tools & remote builds</div>
-                </button>
-              </div>
-
-              {/* About / Project Branding */}
-              {branding.source !== "default" ? (
-                <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-2.5">
-                  <div className="flex items-center justify-between gap-3">
-                    <ProductLogo
-                      appName={branding.appName}
-                      logoUrl={branding.assets.logo}
-                      logoDarkUrl={branding.assets.logoDark}
-                      primaryColor={branding.primaryColor}
-                      primaryForeground={branding.primaryForeground}
-                      website={branding.website}
-                      surface="dark"
-                      size="small"
-                    />
-                    {branding.sourceFile ? (
-                      <span className="rounded bg-white/10 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                        {branding.sourceFile}
-                      </span>
-                    ) : null}
-                  </div>
-                  {branding.description ? (
-                    <p className="text-slate-400 leading-relaxed">{branding.description}</p>
-                  ) : null}
-                  {(branding.website || branding.showPoweredBy) ? (
-                    <div className="flex items-center justify-between pt-1 text-[11px]">
-                      {branding.website ? (
-                        <a
-                          href={branding.website}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-slate-300 hover:text-white underline underline-offset-2"
-                        >
-                          {branding.website}
-                        </a>
-                      ) : (
-                        <span />
-                      )}
-                      {branding.showPoweredBy ? <PoweredByPlayground surface="dark" /> : null}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Status summary */}
-              <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-2.5">
-                <div className="font-semibold text-white text-xs mb-1">Environment Details</div>
-                <div className="flex justify-between text-slate-300">
-                  <span className="text-slate-500">Framework:</span>
-                  <span className="font-mono text-white">Laravel 12.x</span>
-                </div>
-                <div className="flex justify-between text-slate-300">
-                  <span className="text-slate-500">PHP Version:</span>
-                  <span className="font-mono text-white">PHP {phpPlatform?.version ?? "8.3.x"} (Wasm)</span>
-                </div>
-                <div className="flex justify-between text-slate-300">
-                  <span className="text-slate-500">Database:</span>
-                  <span className="font-mono text-white">SQLite (in-memory / OPFS IndexedDB)</span>
-                </div>
-                <div className="flex justify-between text-slate-300">
-                  <span className="text-slate-500">Base Image:</span>
-                  <span className="text-emerald-400 font-medium">
-                    {status?.installedLaravel ? "Installed" : status?.rootfsZipAvailable ? "Available" : "Booting…"}
-                  </span>
-                </div>
-              </div>
-
-              {/* Outbound Networking Permissions */}
+        {/* Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 text-xs">
+          {isNetworkMode ? (
+            <div className="space-y-5">
+              {/* Permissions & Rules */}
               {networkPolicy ? (
-                <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 text-xs space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="font-semibold text-white text-xs">Outbound Networking</div>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        networkPolicy.effectiveMode === "disabled"
-                          ? "bg-slate-500/20 text-slate-300"
-                          : networkPolicy.effectiveMode === "restricted"
-                            ? "bg-amber-500/20 text-amber-300"
-                            : "bg-emerald-500/20 text-emerald-300"
-                      }`}
-                    >
-                      {networkPolicy.effectiveMode === "disabled"
-                        ? "Disabled"
-                        : networkPolicy.effectiveMode === "restricted"
-                          ? "Restricted"
-                          : "Public"}
-                    </span>
+                <section className="space-y-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Permissions &amp; Rules
                   </div>
 
                   {isDedicatedMode ? (
-                    <div className="space-y-2.5">
-                      <p className="text-[11px] text-slate-400">
+                    <div className="space-y-3">
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                         {networkPolicy.source === "dedicated-revoked"
                           ? "Outbound networking has been revoked for this browser session."
                           : networkPolicy.approved
                             ? "Outbound networking is approved by this dedicated deployment."
                             : "Outbound networking is disabled for this deployment."}
                       </p>
-                      <div className="flex flex-wrap items-center gap-2">
+                      {networkPolicy.allowedOrigins.length > 0 ? (
+                        <div className="space-y-1">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Approved origins</div>
+                          <div className="font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
+                            {networkPolicy.allowedOrigins.join(", ")}
+                          </div>
+                        </div>
+                      ) : null}
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         {networkPolicy.approved && onRevokeNetworkPermission ? (
                           <button
                             type="button"
                             onClick={onRevokeNetworkPermission}
-                            className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition cursor-pointer"
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer"
                           >
                             Revoke Permission
                           </button>
@@ -259,7 +171,7 @@ export function SiteSettingsModal({
                           <button
                             type="button"
                             onClick={onRestoreDedicatedNetwork}
-                            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20 transition cursor-pointer"
+                            className="rounded-lg bg-[var(--brand-primary)] px-3 py-1.5 text-xs font-semibold text-[var(--brand-primary-foreground)] hover:opacity-90 transition cursor-pointer"
                           >
                             Restore Deployment Permission
                           </button>
@@ -267,9 +179,11 @@ export function SiteSettingsModal({
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
-                      <div className="flex items-center gap-2">
-                        <label htmlFor="site-settings-net-mode" className="text-slate-400 w-24 shrink-0">Mode</label>
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-[110px_1fr] items-center gap-3">
+                        <label htmlFor="site-settings-net-mode" className="text-slate-700 dark:text-slate-300">
+                          Mode
+                        </label>
                         <select
                           id="site-settings-net-mode"
                           aria-label="Outbound Network Mode"
@@ -278,7 +192,7 @@ export function SiteSettingsModal({
                             setEditNetMode(e.target.value as NetworkingMode);
                             setNetOriginError(null);
                           }}
-                          className="flex-1 rounded-md border border-white/10 bg-[#0f1117] px-2.5 py-1 text-xs text-white outline-none"
+                          className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)] cursor-pointer"
                         >
                           <option value="disabled">Disabled (No external requests)</option>
                           <option value="public">Public (Supported public internet)</option>
@@ -287,8 +201,8 @@ export function SiteSettingsModal({
                       </div>
 
                       {editNetMode === "restricted" ? (
-                        <div>
-                          <label htmlFor="site-settings-net-origins" className="block text-[11px] text-slate-400 mb-1">
+                        <div className="space-y-1.5">
+                          <label htmlFor="site-settings-net-origins" className="block text-[11px] text-slate-600 dark:text-slate-400">
                             Approved origins (comma-separated, e.g. https://api.example.com)
                           </label>
                           <input
@@ -301,28 +215,28 @@ export function SiteSettingsModal({
                               setNetOriginError(null);
                             }}
                             placeholder="https://ui-avatars.com, https://api.example.com"
-                            className="w-full rounded-md border border-white/10 bg-[#0f1117] px-2.5 py-1 font-mono text-[11px] text-white outline-none"
+                            className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 dark:text-slate-100 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)]"
                           />
                         </div>
                       ) : null}
 
                       {editNetMode !== "disabled" ? (
-                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={editWriteApproved}
                             onChange={(e) => setEditWriteApproved(e.target.checked)}
-                            className="rounded border-white/20"
+                            className="rounded border-slate-300 dark:border-slate-700 accent-[var(--brand-primary)]"
                           />
                           <span>Allow external write operations (POST, PUT, PATCH, DELETE)</span>
                         </label>
                       ) : null}
 
                       {netOriginError ? (
-                        <p className="text-[11px] text-red-400">{netOriginError}</p>
+                        <p className="text-[11px] text-red-600 dark:text-red-400">{netOriginError}</p>
                       ) : null}
 
-                      <div className="flex items-center gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           type="button"
                           onClick={() => {
@@ -349,7 +263,7 @@ export function SiteSettingsModal({
                               remember: true,
                             });
                           }}
-                          className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 transition cursor-pointer"
+                          className="rounded-lg bg-[var(--brand-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--brand-primary-foreground)] hover:opacity-90 transition cursor-pointer"
                         >
                           Apply Network Settings
                         </button>
@@ -357,7 +271,7 @@ export function SiteSettingsModal({
                           <button
                             type="button"
                             onClick={onRevokeNetworkPermission}
-                            className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition cursor-pointer"
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer"
                           >
                             Revoke Permission
                           </button>
@@ -365,88 +279,91 @@ export function SiteSettingsModal({
                       </div>
                     </div>
                   )}
+                </section>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Network policy information is currently unavailable.
+                </p>
+              )}
 
-                  {networkLogs.length > 0 ? (
-                    <div className="border-t border-white/10 pt-2.5 space-y-1">
-                      <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                        Recent Outbound Requests
-                      </div>
-                      <div className="max-h-24 overflow-y-auto space-y-1 font-mono text-[10px]">
-                        {networkLogs.slice(-5).reverse().map((log) => (
-                          <div key={log.id} className="flex items-center justify-between gap-2 text-slate-300 truncate">
-                            <span className="truncate">{log.method} {log.url}</span>
-                            <span className={log.blocked ? "text-red-400 shrink-0" : "text-emerald-400 shrink-0"}>
-                              {log.blocked ? (log.reason || "blocked") : String(log.status ?? "ok")}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
+              {/* Request Logs */}
+              <section className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Recent Outbound Requests
                 </div>
-              ) : null}
-
-              {/* Danger Zone */}
-              <div className="rounded-lg border border-red-500/20 bg-red-500/5 p-4 text-xs space-y-3">
-                <div className="font-semibold text-red-400">Danger Zone</div>
-                {onReset ? (
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-slate-200 font-medium">Reset Playground</div>
-                      <div className="text-slate-400 text-[11px]">Reverts filesystem and database to initial state.</div>
-                    </div>
-                    <button
-                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition"
-                      onClick={() => {
-                        onClose();
-                        onReset();
-                      }}
-                    >
-                      Reset
-                    </button>
+                {networkLogs.length > 0 ? (
+                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 font-mono text-[11px]">
+                    {networkLogs.slice(-10).reverse().map((log) => (
+                      <div key={log.id} className="flex items-center justify-between gap-3 px-3 py-2 text-slate-700 dark:text-slate-300">
+                        <span className="truncate">{log.method} {log.url}</span>
+                        <span className={log.blocked ? "text-red-600 dark:text-red-400 shrink-0 font-medium" : "text-emerald-600 dark:text-emerald-400 shrink-0 font-medium"}>
+                          {log.blocked ? (log.reason || "blocked") : String(log.status ?? "ok")}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ) : null}
-                <div className={`flex items-center justify-between ${onReset ? "border-t border-red-500/10 pt-3" : ""}`}>
-                  <div>
-                    <div className="text-slate-200 font-medium">Clear All Stored Data</div>
-                    <div className="text-slate-400 text-[11px]">Deletes IndexedDB persistence and unregisters Service Worker.</div>
-                  </div>
-                  <button
-                    className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition"
-                    onClick={() => {
-                      onClose();
-                      onClearData();
-                    }}
-                  >
-                    Clear Data
-                  </button>
-                </div>
-              </div>
+                ) : (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    No outbound requests recorded in this session.
+                  </p>
+                )}
+              </section>
             </div>
           ) : (
-            <div className="space-y-4 text-xs">
-              <div className="rounded-lg border border-white/10 bg-[#16181f] p-4 space-y-2">
-                <div className="font-semibold text-white text-xs mb-1">Service Worker Controller</div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Controller Active:</span>
-                  <span className={swControlled ? "text-emerald-400 font-medium" : "text-amber-400 font-medium"}>
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {/* Environment Details */}
+              <section className="pb-4 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                  Environment Details
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">Framework</span>
+                  <span className="font-mono text-slate-900 dark:text-slate-100">Laravel 12.x</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">PHP Version</span>
+                  <span className="font-mono text-slate-900 dark:text-slate-100">PHP {phpPlatform?.version ?? "8.3.x"} (Wasm)</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">Database</span>
+                  <span className="font-mono text-slate-900 dark:text-slate-100">SQLite (in-memory / OPFS IndexedDB)</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">Base Image</span>
+                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                    {status?.installedLaravel ? "Installed" : status?.rootfsZipAvailable ? "Available" : "Booting…"}
+                  </span>
+                </div>
+              </section>
+
+              {/* Service Worker Diagnostics */}
+              <section className="py-4 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                  Service Worker Diagnostics
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">Controller Active</span>
+                  <span className={swControlled ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-amber-600 dark:text-amber-400 font-medium"}>
                     {swControlled ? "Active" : "Not controlling page (reload needed)"}
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">SW Version:</span>
-                  <span className="text-slate-200 font-mono">{swStale ? "Stale" : "Up to date"}</span>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">SW Version</span>
+                  <span className="font-mono text-slate-900 dark:text-slate-100">{swStale ? "Stale" : "Up to date"}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Active by Ping:</span>
-                  <span className={swActiveByPing ? "text-emerald-400" : "text-slate-400"}>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-500 dark:text-slate-400">Active by Ping</span>
+                  <span className={swActiveByPing ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-slate-500 dark:text-slate-400"}>
                     {swActiveByPing ? "Yes" : "Waiting for ping response"}
                   </span>
                 </div>
-              </div>
+              </section>
 
-              <div className="rounded-lg border border-white/10 bg-[#16181f] p-4">
-                <div className="font-semibold text-white text-xs mb-2">Loaded PHP Extensions</div>
+              {/* Loaded PHP Extensions */}
+              <section className="py-4 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Loaded PHP Extensions
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {(phpPlatform?.extensions ?? [
                     "pdo_sqlite",
@@ -458,25 +375,89 @@ export function SiteSettingsModal({
                     "ctype",
                     "json",
                     "filter",
-                    "hash"
+                    "hash",
                   ]).map((ext) => (
                     <span
                       key={ext}
-                      className="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                      className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
                     >
                       {ext}
                     </span>
                   ))}
                 </div>
-              </div>
+              </section>
+
+              {/* Local Companion */}
+              <section className="py-4 flex items-center justify-between gap-4">
+                <div>
+                  <div className="font-medium text-slate-900 dark:text-slate-100">Local Companion</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Connect local host tools &amp; remote builds
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenCompanion();
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer shrink-0"
+                >
+                  Open
+                </button>
+              </section>
+
+              {/* Storage & Reset */}
+              <section className="pt-4 space-y-3">
+                {onReset ? (
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="font-medium text-slate-900 dark:text-slate-100">Reset Playground</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Reverts filesystem and database to initial state.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onReset();
+                      }}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer shrink-0"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                ) : null}
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="font-medium text-slate-900 dark:text-slate-100">Clear All Stored Data</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Deletes IndexedDB persistence and unregisters Service Worker.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onClearData();
+                    }}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer shrink-0"
+                  >
+                    Clear Data
+                  </button>
+                </div>
+              </section>
             </div>
           )}
         </div>
 
-        <div className="flex justify-end border-t border-white/10 bg-[#191b22] px-5 py-3">
+        {/* Footer */}
+        <div className="flex justify-end border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-6 py-3 shrink-0">
           <button
-            className="rounded-lg border border-white/10 bg-white/5 px-4 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white transition"
+            type="button"
             onClick={onClose}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer"
           >
             Close
           </button>
