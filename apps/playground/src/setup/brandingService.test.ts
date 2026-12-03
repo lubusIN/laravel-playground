@@ -454,8 +454,63 @@ describe("Playground Project Directory & Custom Branding", () => {
         })
       );
       expect(headerHtml).toContain('data-testid="dedicated-project-title"');
-      expect(headerHtml).toContain("Try Gymie");
-      expect(headerHtml).toContain("Powered by Playground for Laravel");
+      expect(headerHtml).toContain("<img ");
+      expect(headerHtml).not.toContain(">Try Gymie</span>");
+      expect(headerHtml).not.toContain("Powered by Playground for Laravel");
+      expect(headerHtml).not.toContain("border-l border-[#E5E7EB]");
+
+      // Fallback when no custom logo is available: displays application name
+      const fallbackHeaderHtml = renderToStaticMarkup(
+        React.createElement(BrandingProvider, {
+          branding: {
+            ...branded,
+            assets: {},
+          },
+          children: React.createElement(Header, {
+            projectName: "Try Gymie",
+            features: {
+              createProject: false,
+              importProject: false,
+              switchProject: false,
+              duplicateProject: false,
+              renameProject: false,
+              deleteProject: false,
+              localFolderSync: false,
+              badgeGenerator: false,
+              arbitraryRepositories: false,
+              snapshots: false,
+              packages: true,
+              apiTester: true,
+              terminal: true,
+              database: true,
+              logs: true,
+              artisanCommands: true,
+              changesAndDiff: true,
+              codeEditor: true,
+              splitView: true,
+              exportProject: true,
+              configSettings: true,
+            },
+            filesOpen: true,
+            onToggleSidebar: vi.fn(),
+            onOpenSearch: vi.fn(),
+            onOpenSnapshots: vi.fn(),
+            onRenameProject: vi.fn(),
+            onDuplicateProject: vi.fn(),
+            onDeleteProject: vi.fn(),
+            saveStatus: "saved",
+            dirty: false,
+            onSave: vi.fn(),
+            changesCount: 0,
+            onOpenChanges: vi.fn(),
+            buildState: "idle",
+            onBuildAssets: vi.fn(),
+          }),
+        })
+      );
+      expect(fallbackHeaderHtml).toContain('data-testid="dedicated-project-title"');
+      expect(fallbackHeaderHtml).toContain(">Try Gymie</span>");
+      expect(fallbackHeaderHtml).not.toContain("Powered by Playground for Laravel");
 
       const settingsHtml = renderToStaticMarkup(
         React.createElement(BrandingProvider, {

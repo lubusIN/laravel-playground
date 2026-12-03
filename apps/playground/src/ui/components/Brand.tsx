@@ -233,6 +233,7 @@ export function ProductLogo({
   surface = "light",
   size = "default",
   iconOnly = false,
+  hideNameWithLogo = false,
   className = "",
 }: {
   appName: string;
@@ -244,6 +245,7 @@ export function ProductLogo({
   surface?: "light" | "dark";
   size?: "small" | "default" | "large";
   iconOnly?: boolean;
+  hideNameWithLogo?: boolean;
   className?: string;
 }) {
   const [imgFailed, setImgFailed] = React.useState(false);
@@ -274,7 +276,7 @@ export function ProductLogo({
           onError={() => setImgFailed(true)}
           className={`${sizeClasses.img} w-auto object-contain shrink-0`}
         />
-        {!iconOnly ? (
+        {!iconOnly && !hideNameWithLogo ? (
           <span className={`font-semibold tracking-tight ${sizeClasses.title} ${textColor} truncate max-w-[220px]`}>
             {appName}
           </span>

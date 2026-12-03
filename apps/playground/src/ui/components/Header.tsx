@@ -7,7 +7,7 @@ import {
   type DeploymentFeatures,
 } from "../../setup/deploymentConfig";
 import { useBranding } from "../branding/BrandingContext";
-import { PoweredByPlayground, ProductLogo } from "./Brand";
+import { ProductLogo } from "./Brand";
 
 export type HeaderProps = {
   projectName: string;
@@ -231,9 +231,9 @@ export function Header({
         ) : (
           <div
             data-testid="dedicated-project-title"
-            className="flex h-9 items-center gap-2.5 px-2 text-sm font-semibold text-[#171717] tracking-tight"
+            className="flex h-9 items-center px-1.5 text-sm font-semibold text-[#171717] tracking-tight"
           >
-            {branding.isCustomShellBranded || branding.assets.logo ? (
+            {branding.isCustomShellBranded || branding.assets.logo || branding.assets.logoDark ? (
               <ProductLogo
                 appName={branding.appName || projectName || "Project"}
                 logoUrl={branding.assets.logo}
@@ -242,15 +242,13 @@ export function Header({
                 primaryForeground={branding.primaryForeground}
                 website={branding.website}
                 size="small"
+                hideNameWithLogo
               />
             ) : (
               <span className="truncate max-w-[180px] sm:max-w-[260px]">
-                {projectName || "Project"}
+                {projectName || branding.appName || "Project"}
               </span>
             )}
-            {branding.showPoweredBy ? (
-              <PoweredByPlayground className="hidden lg:inline-flex border-l border-[#E5E7EB] pl-2.5" />
-            ) : null}
           </div>
         )}
 
