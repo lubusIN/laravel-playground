@@ -153,7 +153,7 @@ export function FloatingSiteSettingsCard({
 
   return (
     <div
-      className="fixed bottom-[156px] left-1/2 -translate-x-1/2 z-40 w-[420px] max-w-[94vw] max-h-[calc(100vh-190px)] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 overflow-visible flex flex-col animate-in fade-in zoom-in-95 duration-150 p-6 select-auto font-sans"
+      className="fixed bottom-[156px] left-1/2 -translate-x-1/2 z-40 w-[420px] max-w-[94vw] max-h-[calc(100vh-190px)] bg-white text-slate-900 rounded-2xl shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 overflow-visible flex flex-col animate-in fade-in zoom-in-95 duration-150 p-6 select-auto font-sans"
       onMouseDown={(e) => e.stopPropagation()}
     >
       {/* Header matching Config title */}
@@ -323,7 +323,7 @@ export function FloatingSiteSettingsCard({
                 <button
                   type="button"
                   onClick={onOpenNetworkSettings}
-                  className="text-[11px] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline font-medium cursor-pointer"
+                  className="text-[11px] text-slate-600 hover:text-slate-900 hover:underline font-medium cursor-pointer"
                 >
                   Manage rules &amp; logs…
                 </button>
@@ -335,12 +335,12 @@ export function FloatingSiteSettingsCard({
         {/* Runtime Info */}
         {onOpenRuntimeInfo ? (
           <div className="grid grid-cols-[135px_1fr] items-center gap-3 pt-1">
-            <label className="font-normal text-slate-700 dark:text-slate-300">Runtime</label>
+            <label className="font-normal text-slate-700">Runtime</label>
             <div>
               <button
                 type="button"
                 onClick={onOpenRuntimeInfo}
-                className="text-[11px] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline font-medium cursor-pointer"
+                className="text-[11px] text-slate-600 hover:text-slate-900 hover:underline font-medium cursor-pointer"
               >
                 Runtime Info…
               </button>

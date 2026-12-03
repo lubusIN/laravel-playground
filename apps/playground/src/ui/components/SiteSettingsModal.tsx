@@ -91,23 +91,23 @@ export function SiteSettingsModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="site-settings-modal-title"
-        className="flex max-h-[85vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-[0_20px_60px_rgba(0,0,0,0.18)] animate-in zoom-in-95 duration-150"
+        className="flex max-h-[85vh] w-full max-w-[540px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.35)] ring-1 ring-black/5 animate-in zoom-in-95 duration-150"
         onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4 shrink-0">
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <ModalTitle id="site-settings-modal-title" className="dark:text-slate-100">
+            <ModalTitle id="site-settings-modal-title">
               {isNetworkMode ? "Network Access" : "Runtime Info"}
             </ModalTitle>
             {isNetworkMode && networkPolicy ? (
               <span
                 className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                   networkPolicy.effectiveMode === "disabled" || !networkPolicy.approved
-                    ? "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    ? "bg-slate-100 text-slate-600"
                     : networkPolicy.effectiveMode === "restricted"
-                      ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300"
-                      : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                      ? "bg-amber-50 text-amber-700"
+                      : "bg-emerald-50 text-emerald-700"
                 }`}
               >
                 {!networkPolicy.approved || networkPolicy.effectiveMode === "disabled"
@@ -122,7 +122,7 @@ export function SiteSettingsModal({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 transition cursor-pointer"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition cursor-pointer"
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
@@ -137,13 +137,13 @@ export function SiteSettingsModal({
               {/* Permissions & Rules */}
               {networkPolicy ? (
                 <section className="space-y-3">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     Permissions &amp; Rules
                   </div>
 
                   {isDedicatedMode ? (
                     <div className="space-y-3">
-                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      <p className="text-xs text-slate-600 leading-relaxed">
                         {networkPolicy.source === "dedicated-revoked"
                           ? "Outbound networking has been revoked for this browser session."
                           : networkPolicy.approved
@@ -152,8 +152,8 @@ export function SiteSettingsModal({
                       </p>
                       {networkPolicy.allowedOrigins.length > 0 ? (
                         <div className="space-y-1">
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">Approved origins</div>
-                          <div className="font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
+                          <div className="text-[11px] text-slate-500">Approved origins</div>
+                          <div className="font-mono text-[11px] text-slate-800 break-all">
                             {networkPolicy.allowedOrigins.join(", ")}
                           </div>
                         </div>
@@ -163,7 +163,7 @@ export function SiteSettingsModal({
                           <button
                             type="button"
                             onClick={onRevokeNetworkPermission}
-                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer"
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 transition cursor-pointer"
                           >
                             Revoke Permission
                           </button>
@@ -181,7 +181,7 @@ export function SiteSettingsModal({
                   ) : (
                     <div className="space-y-3">
                       <div className="grid grid-cols-[110px_1fr] items-center gap-3">
-                        <label htmlFor="site-settings-net-mode" className="text-slate-700 dark:text-slate-300">
+                        <label htmlFor="site-settings-net-mode" className="text-slate-700">
                           Mode
                         </label>
                         <select
@@ -192,7 +192,7 @@ export function SiteSettingsModal({
                             setEditNetMode(e.target.value as NetworkingMode);
                             setNetOriginError(null);
                           }}
-                          className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)] cursor-pointer"
+                          className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)] shadow-2xs cursor-pointer"
                         >
                           <option value="disabled">Disabled (No external requests)</option>
                           <option value="public">Public (Supported public internet)</option>
@@ -202,7 +202,7 @@ export function SiteSettingsModal({
 
                       {editNetMode === "restricted" ? (
                         <div className="space-y-1.5">
-                          <label htmlFor="site-settings-net-origins" className="block text-[11px] text-slate-600 dark:text-slate-400">
+                          <label htmlFor="site-settings-net-origins" className="block text-[11px] text-slate-600">
                             Approved origins (comma-separated, e.g. https://api.example.com)
                           </label>
                           <input
@@ -215,25 +215,25 @@ export function SiteSettingsModal({
                               setNetOriginError(null);
                             }}
                             placeholder="https://ui-avatars.com, https://api.example.com"
-                            className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 dark:text-slate-100 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)]"
+                            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-800 outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary-ring)] shadow-2xs"
                           />
                         </div>
                       ) : null}
 
                       {editNetMode !== "disabled" ? (
-                        <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={editWriteApproved}
                             onChange={(e) => setEditWriteApproved(e.target.checked)}
-                            className="rounded border-slate-300 dark:border-slate-700 accent-[var(--brand-primary)]"
+                            className="rounded border-slate-300 accent-[var(--brand-primary)]"
                           />
                           <span>Allow external write operations (POST, PUT, PATCH, DELETE)</span>
                         </label>
                       ) : null}
 
                       {netOriginError ? (
-                        <p className="text-[11px] text-red-600 dark:text-red-400">{netOriginError}</p>
+                        <p className="text-[11px] text-red-600">{netOriginError}</p>
                       ) : null}
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -271,7 +271,7 @@ export function SiteSettingsModal({
                           <button
                             type="button"
                             onClick={onRevokeNetworkPermission}
-                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer"
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 transition cursor-pointer"
                           >
                             Revoke Permission
                           </button>
@@ -281,56 +281,56 @@ export function SiteSettingsModal({
                   )}
                 </section>
               ) : (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-slate-500">
                   Network policy information is currently unavailable.
                 </p>
               )}
 
               {/* Request Logs */}
-              <section className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-2.5">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <section className="border-t border-slate-200 pt-4 space-y-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   Recent Outbound Requests
                 </div>
                 {networkLogs.length > 0 ? (
-                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 font-mono text-[11px]">
+                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 font-mono text-[11px]">
                     {networkLogs.slice(-10).reverse().map((log) => (
-                      <div key={log.id} className="flex items-center justify-between gap-3 px-3 py-2 text-slate-700 dark:text-slate-300">
+                      <div key={log.id} className="flex items-center justify-between gap-3 px-3 py-2 text-slate-700">
                         <span className="truncate">{log.method} {log.url}</span>
-                        <span className={log.blocked ? "text-red-600 dark:text-red-400 shrink-0 font-medium" : "text-emerald-600 dark:text-emerald-400 shrink-0 font-medium"}>
+                        <span className={log.blocked ? "text-red-600 shrink-0 font-medium" : "text-emerald-600 shrink-0 font-medium"}>
                           {log.blocked ? (log.reason || "blocked") : String(log.status ?? "ok")}
                         </span>
                       </div>
                     ))}
                   </div>
                 ) : (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-xs text-slate-500">
                     No outbound requests recorded in this session.
                   </p>
                 )}
               </section>
             </div>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="divide-y divide-slate-200">
               {/* Environment Details */}
               <section className="pb-4 space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
                   Environment Details
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">Framework</span>
-                  <span className="font-mono text-slate-900 dark:text-slate-100">Laravel 12.x</span>
+                  <span className="text-slate-500">Framework</span>
+                  <span className="font-mono text-slate-900">Laravel 12.x</span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">PHP Version</span>
-                  <span className="font-mono text-slate-900 dark:text-slate-100">PHP {phpPlatform?.version ?? "8.3.x"} (Wasm)</span>
+                  <span className="text-slate-500">PHP Version</span>
+                  <span className="font-mono text-slate-900">PHP {phpPlatform?.version ?? "8.3.x"} (Wasm)</span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">Database</span>
-                  <span className="font-mono text-slate-900 dark:text-slate-100">SQLite (in-memory / OPFS IndexedDB)</span>
+                  <span className="text-slate-500">Database</span>
+                  <span className="font-mono text-slate-900">SQLite (in-memory / OPFS IndexedDB)</span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">Base Image</span>
-                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                  <span className="text-slate-500">Base Image</span>
+                  <span className="font-medium text-emerald-600">
                     {status?.installedLaravel ? "Installed" : status?.rootfsZipAvailable ? "Available" : "Booting…"}
                   </span>
                 </div>
@@ -338,22 +338,22 @@ export function SiteSettingsModal({
 
               {/* Service Worker Diagnostics */}
               <section className="py-4 space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
                   Service Worker Diagnostics
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">Controller Active</span>
-                  <span className={swControlled ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-amber-600 dark:text-amber-400 font-medium"}>
+                  <span className="text-slate-500">Controller Active</span>
+                  <span className={swControlled ? "text-emerald-600 font-medium" : "text-amber-600 font-medium"}>
                     {swControlled ? "Active" : "Not controlling page (reload needed)"}
                   </span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">SW Version</span>
-                  <span className="font-mono text-slate-900 dark:text-slate-100">{swStale ? "Stale" : "Up to date"}</span>
+                  <span className="text-slate-500">SW Version</span>
+                  <span className="font-mono text-slate-900">{swStale ? "Stale" : "Up to date"}</span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 dark:text-slate-400">Active by Ping</span>
-                  <span className={swActiveByPing ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-slate-500 dark:text-slate-400"}>
+                  <span className="text-slate-500">Active by Ping</span>
+                  <span className={swActiveByPing ? "text-emerald-600 font-medium" : "text-slate-500"}>
                     {swActiveByPing ? "Yes" : "Waiting for ping response"}
                   </span>
                 </div>
@@ -361,7 +361,7 @@ export function SiteSettingsModal({
 
               {/* Loaded PHP Extensions */}
               <section className="py-4 space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   Loaded PHP Extensions
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -379,7 +379,7 @@ export function SiteSettingsModal({
                   ]).map((ext) => (
                     <span
                       key={ext}
-                      className="rounded-md bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300"
+                      className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
                     >
                       {ext}
                     </span>
@@ -390,8 +390,8 @@ export function SiteSettingsModal({
               {/* Local Companion */}
               <section className="py-4 flex items-center justify-between gap-4">
                 <div>
-                  <div className="font-medium text-slate-900 dark:text-slate-100">Local Companion</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  <div className="font-medium text-slate-900">Local Companion</div>
+                  <div className="text-[11px] text-slate-500">
                     Connect local host tools &amp; remote builds
                   </div>
                 </div>
@@ -401,7 +401,7 @@ export function SiteSettingsModal({
                     onClose();
                     onOpenCompanion();
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer shrink-0"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer shrink-0"
                 >
                   Open
                 </button>
@@ -412,8 +412,8 @@ export function SiteSettingsModal({
                 {onReset ? (
                   <div className="flex items-center justify-between gap-4">
                     <div>
-                      <div className="font-medium text-slate-900 dark:text-slate-100">Reset Playground</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="font-medium text-slate-900">Reset Playground</div>
+                      <div className="text-[11px] text-slate-500">
                         Reverts filesystem and database to initial state.
                       </div>
                     </div>
@@ -423,7 +423,7 @@ export function SiteSettingsModal({
                         onClose();
                         onReset();
                       }}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer shrink-0"
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 transition cursor-pointer shrink-0"
                     >
                       Reset
                     </button>
@@ -431,8 +431,8 @@ export function SiteSettingsModal({
                 ) : null}
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="font-medium text-slate-900 dark:text-slate-100">Clear All Stored Data</div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="font-medium text-slate-900">Clear All Stored Data</div>
+                    <div className="text-[11px] text-slate-500">
                       Deletes IndexedDB persistence and unregisters Service Worker.
                     </div>
                   </div>
@@ -442,7 +442,7 @@ export function SiteSettingsModal({
                       onClose();
                       onClearData();
                     }}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition cursor-pointer shrink-0"
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 transition cursor-pointer shrink-0"
                   >
                     Clear Data
                   </button>
@@ -453,11 +453,11 @@ export function SiteSettingsModal({
         </div>
 
         {/* Footer */}
-        <div className="flex justify-end border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-6 py-3 shrink-0">
+        <div className="flex justify-end border-t border-slate-200 bg-slate-50/70 px-6 py-3 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer"
+            className="rounded-lg border border-slate-200 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer"
           >
             Close
           </button>
