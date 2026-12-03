@@ -284,19 +284,22 @@ describe("FloatingDock component", () => {
     expect(html).toContain("w-full min-w-0 bg-transparent text-[13px]");
   });
 
-  it("renders minimize-to-icon control and compact PlaygroundLogo restore button with persistence and accessibility", () => {
+  it("supports drag-to-dock corner collapsing without a separate minimize button, with persistence and keyboard support", () => {
     const filePath = path.resolve(__dirname, "./FloatingDock.tsx");
     const content = fs.readFileSync(filePath, "utf-8");
     const html = renderToStaticMarkup(React.createElement(FloatingDock, baseProps));
 
-    expect(html).toContain('title="Minimize toolbar"');
-    expect(html).toContain('aria-label="Minimize toolbar"');
+    expect(html).not.toContain('title="Minimize toolbar"');
     expect(html).toContain('title="Restore Playground toolbar"');
     expect(html).toContain('aria-label="Restore Playground toolbar"');
     expect(html).toContain('aria-controls="playground-floating-toolbar"');
     expect(html).toContain('id="playground-floating-toolbar"');
+    expect(html).toContain("safe-area-inset-bottom");
     expect(content).toContain("PlaygroundLogo");
-    expect(content).toContain("lp:dock:collapsed");
+    expect(content).toContain("lp:dock:position");
+    expect(content).toContain("handleDockPointerDown");
+    expect(content).toContain("handleDockKeyDown");
+    expect(content).toContain("suppressClickRef");
   });
 });
 

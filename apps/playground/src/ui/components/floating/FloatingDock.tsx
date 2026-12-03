@@ -81,16 +81,23 @@ export function FloatingDock({
   const newButtonRef = useRef<HTMLButtonElement | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
   const toolsGroupRef = useRef<HTMLDivElement | null>(null);
-  const collapseButtonRef = useRef<HTMLButtonElement | null>(null);
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const suppressClickRef = useRef(false);
   const [toolsExpanded, setToolsExpanded] = useState(false);
-  const [collapsed, setCollapsed] = useState(() => {
+  const [dockPosition, setDockPosition] = useState<"center" | "left" | "right">(() => {
     try {
-      return localStorage.getItem("lp:dock:collapsed") === "true";
+      const saved = localStorage.getItem("lp:dock:position");
+      return saved === "left" || saved === "right" ? saved : "center";
     } catch {
-      return false;
+      return "center";
     }
   });
+  const [dragState, setDragState] = useState<{ active: boolean; offsetX: number; snapTarget: "center" | "left" | "right" }>({
+    active: false,
+    offsetX: 0,
+    snapTarget: "center",
+  });
+  const isDocked = dockPosition === "left" || dockPosition === "right";
   const [minimized, setMinimized] = useState(() => {
     try {
       return localStorage.getItem("lp:dock:minimized") === "true";
@@ -99,23 +106,91 @@ export function FloatingDock({
     }
   });
 
-  function setDockCollapsed(next: boolean, moveFocus = false) {
+  function updateDockPosition(next: "center" | "left" | "right", moveFocus = false) {
     setNewMenuOpen(false);
-    if (next) {
+    if (next !== "center") {
       setActivePanel(null);
     }
-    setCollapsed(next);
+    setDockPosition(next);
     try {
-      localStorage.setItem("lp:dock:collapsed", String(next));
+      localStorage.setItem("lp:dock:position", next);
     } catch {}
     if (moveFocus) {
       requestAnimationFrame(() => {
-        if (next) {
-          restoreButtonRef.current?.focus();
+        if (next === "center") {
+          dockRef.current?.focus();
         } else {
-          collapseButtonRef.current?.focus();
+          restoreButtonRef.current?.focus();
         }
       });
+    }
+  }
+
+  function handleDockPointerDown(e: React.PointerEvent<HTMLElement>) {
+    if (isDocked) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target && ["INPUT", "TEXTAREA", "SELECT", "OPTION"].includes(target.tagName)) return;
+
+    const startX = e.clientX;
+    const dockRect = dockRef.current?.getBoundingClientRect();
+    const viewportWidth = window.innerWidth;
+    const dockThreshold = Math.min(180, Math.max(64, viewportWidth * 0.16));
+    const maxOffset = dockRect
+      ? Math.max(80, (viewportWidth - dockRect.width) / 2 + dockRect.width * 0.35)
+      : viewportWidth * 0.4;
+
+    let dragging = false;
+    let latestSnap: "center" | "left" | "right" = "center";
+
+    const computeSnap = (dx: number): "center" | "left" | "right" => {
+      if (dx <= -dockThreshold || (dockRect && dockRect.left + dx <= 24)) return "left";
+      if (dx >= dockThreshold || (dockRect && dockRect.right + dx >= viewportWidth - 24)) return "right";
+      return "center";
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const rawDx = moveEvent.clientX - startX;
+      if (!dragging && Math.abs(rawDx) < 6) return;
+      if (!dragging) {
+        dragging = true;
+        suppressClickRef.current = true;
+        setNewMenuOpen(false);
+      }
+      const clampedX = Math.max(-maxOffset, Math.min(maxOffset, rawDx));
+      latestSnap = computeSnap(clampedX);
+      setDragState({ active: true, offsetX: clampedX, snapTarget: latestSnap });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (dragging) {
+        setDragState({ active: false, offsetX: 0, snapTarget: "center" });
+        if (latestSnap !== "center") {
+          updateDockPosition(latestSnap);
+        }
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function handleDockKeyDown(e: React.KeyboardEvent<HTMLElement>) {
+    const target = e.target as HTMLElement | null;
+    if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+    if (e.altKey && e.key === "ArrowLeft") {
+      e.preventDefault();
+      updateDockPosition("left", true);
+    } else if (e.altKey && e.key === "ArrowRight") {
+      e.preventDefault();
+      updateDockPosition("right", true);
     }
   }
 
@@ -201,6 +276,11 @@ export function FloatingDock({
     setActivePanel((curr) => (curr === panel ? null : panel));
   }
 
+  const cornerPositionClass =
+    dockPosition === "left"
+      ? "left-[max(0.875rem,env(safe-area-inset-left))]"
+      : "right-[max(0.875rem,env(safe-area-inset-right))]";
+
   return (
     <>
       <button
@@ -208,11 +288,12 @@ export function FloatingDock({
         type="button"
         aria-label="Restore Playground toolbar"
         title="Restore Playground toolbar"
-        aria-expanded={!collapsed}
+        aria-expanded={!isDocked}
         aria-controls="playground-floating-toolbar"
-        onClick={() => setDockCollapsed(false, true)}
-        className={`fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)] hover:bg-[#1b1b1b] hover:border-white/25 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition-all duration-200 ease-out select-none ${
-          collapsed
+        data-dock-position={dockPosition}
+        onClick={() => updateDockPosition("center", true)}
+        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] ${cornerPositionClass} z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)] hover:bg-[#1b1b1b] hover:border-white/25 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition-all duration-200 ease-out select-none ${
+          isDocked
             ? "opacity-100 scale-100 translate-y-0 visible"
             : "opacity-0 scale-90 translate-y-2 pointer-events-none invisible"
         }`}
@@ -223,11 +304,30 @@ export function FloatingDock({
       <nav
         id="playground-floating-toolbar"
         ref={dockRef}
-        aria-label="Playground Toolbar"
-        aria-hidden={collapsed}
-        className={`fixed bottom-3.5 left-1/2 -translate-x-1/2 z-40 w-max max-w-[96vw] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none transition-all duration-200 ease-out origin-bottom ${
-          collapsed
-            ? "opacity-0 scale-95 translate-y-2 pointer-events-none invisible"
+        tabIndex={-1}
+        aria-label="Playground Toolbar (drag horizontally to dock, or press Alt+Left or Alt+Right)"
+        aria-hidden={isDocked}
+        onPointerDown={handleDockPointerDown}
+        onKeyDown={handleDockKeyDown}
+        onClickCapture={(e) => {
+          if (suppressClickRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
+        style={{
+          touchAction: "pan-y",
+          transform: `translateX(calc(-50% + ${dragState.offsetX}px))`,
+        }}
+        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100vw-1.5rem-env(safe-area-inset-left)-env(safe-area-inset-right))] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none origin-bottom cursor-grab active:cursor-grabbing ${
+          dragState.active
+            ? dragState.snapTarget !== "center"
+              ? "opacity-85 scale-[0.96] transition-opacity duration-150"
+              : "transition-none"
+            : "transition-all duration-200 ease-out"
+        } ${
+          isDocked
+            ? "opacity-0 scale-90 translate-y-2 pointer-events-none invisible"
             : "opacity-100 scale-100 translate-y-0 visible"
         }`}
       >
@@ -424,22 +524,6 @@ export function FloatingDock({
               strokeWidth="2.2"
             >
               <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
-            </svg>
-          </button>
-
-          {/* Minimize entire toolbar into compact Playground icon */}
-          <button
-            ref={collapseButtonRef}
-            type="button"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#2e333d] text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition shrink-0"
-            title="Minimize toolbar"
-            aria-label="Minimize toolbar"
-            aria-expanded={!collapsed}
-            aria-controls="playground-floating-toolbar"
-            onClick={() => setDockCollapsed(true, true)}
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M5 12h14" />
             </svg>
           </button>
         </div>
