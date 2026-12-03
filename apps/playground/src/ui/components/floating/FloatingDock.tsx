@@ -82,7 +82,9 @@ export function FloatingDock({
   const dockRef = useRef<HTMLElement | null>(null);
   const toolsGroupRef = useRef<HTMLDivElement | null>(null);
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const morphIconRef = useRef<HTMLDivElement | null>(null);
   const suppressClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
   const [dockPosition, setDockPosition] = useState<"center" | "left" | "right">(() => {
     try {
@@ -91,11 +93,6 @@ export function FloatingDock({
     } catch {
       return "center";
     }
-  });
-  const [dragState, setDragState] = useState<{ active: boolean; offsetX: number; snapTarget: "center" | "left" | "right" }>({
-    active: false,
-    offsetX: 0,
-    snapTarget: "center",
   });
   const isDocked = dockPosition === "left" || dockPosition === "right";
   const [minimized, setMinimized] = useState(() => {
@@ -106,11 +103,33 @@ export function FloatingDock({
     }
   });
 
+  function resetDragStyles() {
+    const nav = dockRef.current;
+    const icon = restoreButtonRef.current;
+    const morph = morphIconRef.current;
+    if (nav) {
+      nav.style.transition = "";
+      nav.style.transform = "";
+      nav.style.opacity = "";
+    }
+    if (icon) {
+      icon.style.transition = "";
+      icon.style.transform = "";
+      icon.style.opacity = "";
+    }
+    if (morph) {
+      morph.style.transition = "";
+      morph.style.transform = "";
+      morph.style.opacity = "";
+    }
+  }
+
   function updateDockPosition(next: "center" | "left" | "right", moveFocus = false) {
     setNewMenuOpen(false);
     if (next !== "center") {
       setActivePanel(null);
     }
+    resetDragStyles();
     setDockPosition(next);
     try {
       localStorage.setItem("lp:dock:position", next);
@@ -126,60 +145,219 @@ export function FloatingDock({
     }
   }
 
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
   function handleDockPointerDown(e: React.PointerEvent<HTMLElement>) {
     if (isDocked) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target && ["INPUT", "TEXTAREA", "SELECT", "OPTION"].includes(target.tagName)) return;
 
+    const captureTarget = e.currentTarget;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
-    const dockRect = dockRef.current?.getBoundingClientRect();
+    const nav = dockRef.current;
+    const morph = morphIconRef.current;
+    if (!nav) return;
+
+    const dockRect = nav.getBoundingClientRect();
     const viewportWidth = window.innerWidth;
-    const dockThreshold = Math.min(180, Math.max(64, viewportWidth * 0.16));
-    const maxOffset = dockRect
-      ? Math.max(80, (viewportWidth - dockRect.width) / 2 + dockRect.width * 0.35)
-      : viewportWidth * 0.4;
+    const dockDistance = Math.min(220, Math.max(90, viewportWidth * 0.2));
+    const maxOffset = Math.max(80, (viewportWidth - dockRect.width) / 2 + dockRect.width * 0.35);
 
     let dragging = false;
-    let latestSnap: "center" | "left" | "right" = "center";
+    let rafId = 0;
+    let latestDx = 0;
+    let snapTarget: "center" | "left" | "right" = "center";
 
-    const computeSnap = (dx: number): "center" | "left" | "right" => {
-      if (dx <= -dockThreshold || (dockRect && dockRect.left + dx <= 24)) return "left";
-      if (dx >= dockThreshold || (dockRect && dockRect.right + dx >= viewportWidth - 24)) return "right";
-      return "center";
+    const updateSnapTarget = (dx: number) => {
+      const clampedX = Math.max(-maxOffset, Math.min(maxOffset, dx));
+      const absX = Math.abs(clampedX);
+      const progress = Math.min(1, Math.max(0, (absX - 18) / Math.max(1, dockDistance - 18)));
+      // Hysteresis prevents flickering when hovering near the docking threshold.
+      if (snapTarget === "center") {
+        if (progress >= 0.68) snapTarget = clampedX < 0 ? "left" : "right";
+      } else if (progress <= 0.45) {
+        snapTarget = "center";
+      } else {
+        snapTarget = clampedX < 0 ? "left" : "right";
+      }
+      return { clampedX, progress };
+    };
+
+    const applyFrame = () => {
+      rafId = 0;
+      const { clampedX, progress } = updateSnapTarget(latestDx);
+      const scale = 1 - progress * 0.45;
+      nav.style.transition = "none";
+      nav.style.transform = `translate3d(calc(-50% + ${clampedX}px), 0, 0) scale(${scale})`;
+      nav.style.opacity = String(Math.max(0.15, 1 - progress * 0.85));
+
+      if (morph) {
+        morph.style.transition = "none";
+        morph.style.transform = `translate3d(calc(-50% + ${clampedX}px), 0, 0) scale(${0.75 + progress * 0.25})`;
+        morph.style.opacity = String(Math.max(0, (progress - 0.15) / 0.85));
+      }
     };
 
     const onMove = (moveEvent: PointerEvent) => {
-      const rawDx = moveEvent.clientX - startX;
-      if (!dragging && Math.abs(rawDx) < 6) return;
+      if (moveEvent.pointerId !== pointerId) return;
+      latestDx = moveEvent.clientX - startX;
+      if (!dragging && Math.abs(latestDx) < 6) return;
       if (!dragging) {
         dragging = true;
         suppressClickRef.current = true;
         setNewMenuOpen(false);
+        try {
+          captureTarget.setPointerCapture(pointerId);
+        } catch {}
       }
-      const clampedX = Math.max(-maxOffset, Math.min(maxOffset, rawDx));
-      latestSnap = computeSnap(clampedX);
-      setDragState({ active: true, offsetX: clampedX, snapTarget: latestSnap });
+      updateSnapTarget(latestDx);
+      if (!rafId) {
+        rafId = requestAnimationFrame(applyFrame);
+      }
     };
 
-    const onUp = () => {
+    const finishDrag = (cancelled: boolean) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-      if (dragging) {
-        setDragState({ active: false, offsetX: 0, snapTarget: "center" });
-        if (latestSnap !== "center") {
-          updateDockPosition(latestSnap);
+      window.removeEventListener("pointercancel", onCancel);
+      dragCleanupRef.current = null;
+      try {
+        if (captureTarget.hasPointerCapture(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
         }
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 0);
+      } catch {}
+
+      if (!dragging) return;
+      if (!cancelled && snapTarget !== "center") {
+        updateDockPosition(snapTarget);
+      } else {
+        nav.style.transition = "transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out";
+        nav.style.transform = "translate3d(-50%, 0, 0) scale(1)";
+        nav.style.opacity = "1";
+        if (morph) {
+          morph.style.transition = "transform 200ms ease-out, opacity 160ms ease-out";
+          morph.style.transform = "translate3d(-50%, 0, 0) scale(0.75)";
+          morph.style.opacity = "0";
+        }
+        window.setTimeout(resetDragStyles, 250);
+      }
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      finishDrag(false);
+    };
+    const onCancel = () => finishDrag(true);
+
+    dragCleanupRef.current = () => finishDrag(true);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  }
+
+  function handleDockedIconPointerDown(e: React.PointerEvent<HTMLButtonElement>) {
+    if (!isDocked) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+
+    const captureTarget = e.currentTarget;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const icon = restoreButtonRef.current;
+    if (!icon) return;
+
+    const dir = dockPosition === "left" ? 1 : -1;
+    const maxPull = Math.min(220, Math.max(90, window.innerWidth * 0.25));
+    let dragging = false;
+    let rafId = 0;
+    let latestDx = 0;
+    let shouldRestore = false;
+
+    const updateRestoreTarget = (dx: number) => {
+      const towardsCenter = Math.max(0, Math.min(maxPull, dx * dir));
+      const tx = towardsCenter * dir;
+      const progress = Math.min(1, towardsCenter / Math.max(64, maxPull * 0.55));
+      if (!shouldRestore && progress >= 0.65) shouldRestore = true;
+      else if (shouldRestore && progress <= 0.4) shouldRestore = false;
+      return { tx, progress };
+    };
+
+    const applyFrame = () => {
+      rafId = 0;
+      const { tx, progress } = updateRestoreTarget(latestDx);
+      icon.style.transition = "none";
+      icon.style.transform = `translate3d(${tx}px, 0, 0) scale(${1 + progress * 0.15})`;
+      icon.style.opacity = String(1 - progress * 0.25);
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      latestDx = moveEvent.clientX - startX;
+      if (!dragging && Math.abs(latestDx) < 6) return;
+      if (!dragging) {
+        dragging = true;
+        suppressClickRef.current = true;
+        try {
+          captureTarget.setPointerCapture(pointerId);
+        } catch {}
+      }
+      updateRestoreTarget(latestDx);
+      if (!rafId) {
+        rafId = requestAnimationFrame(applyFrame);
       }
     };
 
+    const finishDrag = (cancelled: boolean) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      dragCleanupRef.current = null;
+      try {
+        if (captureTarget.hasPointerCapture(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
+        }
+      } catch {}
+
+      if (!dragging) return;
+      if (!cancelled && shouldRestore) {
+        updateDockPosition("center");
+      } else {
+        icon.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out";
+        icon.style.transform = "translate3d(0, 0, 0) scale(1)";
+        icon.style.opacity = "1";
+        window.setTimeout(resetDragStyles, 230);
+      }
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      finishDrag(false);
+    };
+    const onCancel = () => finishDrag(true);
+
+    dragCleanupRef.current = () => finishDrag(true);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointercancel", onCancel);
   }
 
   function handleDockKeyDown(e: React.KeyboardEvent<HTMLElement>) {
@@ -283,6 +461,15 @@ export function FloatingDock({
 
   return (
     <>
+      <div
+        ref={morphIconRef}
+        aria-hidden="true"
+        style={{ transform: "translate3d(-50%, 0, 0) scale(0.75)", opacity: 0 }}
+        className="fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] left-1/2 z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/15 shadow-[0_20px_60px_rgba(0,0,0,0.65)] pointer-events-none select-none will-change-transform"
+      >
+        <PlaygroundLogo className="h-5 w-5 text-white" strokeWidth={5.5} />
+      </div>
+
       <button
         ref={restoreButtonRef}
         type="button"
@@ -291,10 +478,15 @@ export function FloatingDock({
         aria-expanded={!isDocked}
         aria-controls="playground-floating-toolbar"
         data-dock-position={dockPosition}
-        onClick={() => updateDockPosition("center", true)}
-        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] ${cornerPositionClass} z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)] hover:bg-[#1b1b1b] hover:border-white/25 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition-all duration-200 ease-out select-none ${
+        onPointerDown={handleDockedIconPointerDown}
+        onClick={() => {
+          if (suppressClickRef.current) return;
+          updateDockPosition("center", true);
+        }}
+        style={{ touchAction: "pan-y" }}
+        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] ${cornerPositionClass} z-40 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#121212]/95 backdrop-blur-md text-slate-100 border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)] hover:bg-[#1b1b1b] hover:border-white/25 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] transition-all duration-250 ease-out select-none will-change-transform ${
           isDocked
-            ? "opacity-100 scale-100 translate-y-0 visible"
+            ? "opacity-100 scale-100 translate-y-0 visible cursor-grab active:cursor-grabbing"
             : "opacity-0 scale-90 translate-y-2 pointer-events-none invisible"
         }`}
       >
@@ -317,17 +509,10 @@ export function FloatingDock({
         }}
         style={{
           touchAction: "pan-y",
-          transform: `translateX(calc(-50% + ${dragState.offsetX}px))`,
         }}
-        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100vw-1.5rem-env(safe-area-inset-left)-env(safe-area-inset-right))] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none origin-bottom cursor-grab active:cursor-grabbing ${
-          dragState.active
-            ? dragState.snapTarget !== "center"
-              ? "opacity-85 scale-[0.96] transition-opacity duration-150"
-              : "transition-none"
-            : "transition-all duration-200 ease-out"
-        } ${
+        className={`fixed bottom-[max(0.875rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100vw-1.5rem-env(safe-area-inset-left)-env(safe-area-inset-right))] bg-[#121212]/95 backdrop-blur-md text-slate-100 rounded-2xl shadow-[0_20px_60px_rgba(0,0,0,0.65)] border border-white/10 flex flex-col select-none origin-bottom cursor-grab active:cursor-grabbing will-change-transform transition-all duration-250 ease-out ${
           isDocked
-            ? "opacity-0 scale-90 translate-y-2 pointer-events-none invisible"
+            ? "opacity-0 scale-75 translate-y-2 pointer-events-none invisible"
             : "opacity-100 scale-100 translate-y-0 visible"
         }`}
       >
