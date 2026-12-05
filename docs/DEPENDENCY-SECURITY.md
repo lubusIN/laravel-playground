@@ -10,7 +10,7 @@ Reviewed the 57 open Dependabot high-severity alerts on main on November 29, 202
 | 41, 42, 48–51, 69–72 | brace-expansion | 2.0.2 → 2.1.6, 5.0.2 → 5.0.11 | Lockfile copies support build and archive file matching. See the separate Vivari asset findings below. |
 | 59, 60 | Browserslist | 4.28.1 → 4.28.7 | Build-time browser targets from the Playground checkout. Pages accepts no browser target queries or custom Browserslist stats. |
 | 44, 45, 53, 55, 56, 64, 65, 68 | fast-uri | 3.1.0 → 3.1.7 | AJV dependency in build tooling. The public outbound proxy uses URL and its own network policy. |
-| 28 | Lodash | 4.17.23 → 4.18.1 | Workbox and optional local companion archive tooling. The first patched release, 4.18.0, was deprecated upstream. See the separate Vivari asset findings below. |
+| 28 | Lodash | 4.17.23 → 4.18.1 | Workbox build tooling. The first patched release, 4.18.0, was deprecated upstream. See the separate Vivari asset findings below. |
 | 12, 15–18 | Minimatch | 5.1.6 → 5.1.8, 10.2.2 → 10.2.3 | Build and archive globs. The workspace's 9.0.9 copy already clears these advisories. Vivari ships additional copies. |
 | 54, 57, 61 | Nano ID | 3.3.11 → 3.3.18 | PostCSS build dependency. The affected generators are absent from the production browser bundles. |
 | 27 | path-to-regexp | 0.1.12 → 0.1.13 | Express's Node-side route matcher. Pages Functions use their own routes. |

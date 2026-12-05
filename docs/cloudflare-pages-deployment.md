@@ -325,3 +325,21 @@ When upgrading `@php-wasm/web`:
 - **Cause**: Packagist API (`repo.packagist.org`) or GitHub release archives block browser origins.
 - **Fix**: Deploy the included CORS proxy in `tools/cors-proxy` to Cloudflare Workers and set `VITE_COMPOSER_PROXY_URL=https://<your-worker>.workers.dev` in Pages environment variables.
 
+---
+
+## 13. Dedicated Deployment Mode (Optional)
+
+To deploy Playground for Laravel as a single-application demo (for example, `https://playground.example.com/`), set these build-time environment variables in Cloudflare Pages:
+
+| Variable | Example | Purpose |
+|---|---|---|
+| `VITE_PLAYGROUND_MODE` | `dedicated` | Locks the deployment to one repository and hides multi-project controls. |
+| `VITE_PLAYGROUND_REPOSITORY` | `owner/repo` | Target GitHub repository. |
+| `VITE_PLAYGROUND_RELEASE_TRACKING` | `pinned` or `latest` | Follow a pinned release tag/commit (`pinned`) or the default release in `playground-releases.json` (`latest`). |
+| `VITE_PLAYGROUND_REF` | `v3.2.0` | Release tag or full 40-character commit SHA when `pinned`. |
+| `VITE_PLAYGROUND_TRUSTED_PREVIEW_ORIGIN` | `https://playground.example.com` | Exact HTTPS origin for dedicated preview trust. |
+| `VITE_PLAYGROUND_PREBUILT_ACTIVATION` | `true` | Enables application release-based prepared workspace delivery via `/__prebuilt_release__`. |
+
+For public repositories using `.github/workflows/playground-prebuilt.yml`, no runtime GitHub personal access token or manual `PLAYGROUND_PREBUILT_RELEASES` JSON binding is required. See [tools/prebuilt-workspace/README.md](../tools/prebuilt-workspace/README.md) for release publishing details.
+
+

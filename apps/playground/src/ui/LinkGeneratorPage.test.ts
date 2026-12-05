@@ -172,7 +172,8 @@ describe("LinkGeneratorPage and Route Resolution", () => {
 
       expect(content).toContain("isLinkGeneratorRoute()");
       expect(content).toContain("<LinkGeneratorPage />");
-      expect(content).toContain("<App />");
+      expect(content).toContain("<App checkpointRecovery={checkpointRecovery} />");
+      expect(content).toMatch(/isGenerator\s*\?\s*<LinkGeneratorPage \/>\s*:\s*<App\b/);
     });
   });
 

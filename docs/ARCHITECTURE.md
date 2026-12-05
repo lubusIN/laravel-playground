@@ -1,19 +1,19 @@
 # Architecture
 
-The playground runs entirely in the browser:
+**Playground for Laravel** runs Laravel applications entirely in the browser:
 
-- A **Service Worker** intercepts requests under `/preview/<scope>/*` (and same-origin subresource requests whose referrer is a preview URL).
-- A **PHP (WASM) runtime** lives inside a **Web Worker** and serves requests via `php.request()`.
-- The Laravel project filesystem lives at `/workspace` (Emscripten FS) and is persisted via a **zip snapshot in IndexedDB** (overlay-style).
-- The UI talks directly to the PHP worker (and the SW forwards preview requests to it).
+- **Service Worker (`src/sw.ts`)**: Intercepts requests under `/preview/<scope>/*` (and same-origin subresource requests from preview frames), enforces outbound networking policies, and forwards preview requests to the active tab.
+- **PHP WebAssembly Worker (`src/php/worker-thread.ts`)**: Runs PHP 8.3 or 8.4 (`@php-wasm/web`) inside a dedicated Web Worker, serving HTTP requests via `public/index.php`, running Artisan/Composer commands, and executing SQLite queries.
+- **Persistence & Checkpoints (`src/php/checkpointStore.ts`)**: The `/workspace` filesystem (source, SQLite database, generated assets, and `vendor/`) is persisted in IndexedDB as scoped project snapshots, vendor dependency archives, and immutable demo baselines (used by **Reset demo / Reset project**).
+- **Frontend Asset Builds (`src/node/`)**: Executes Vite/npm builds in-browser via `@vivari/core` and persists built `public/build` artifacts to the workspace checkpoint.
 
-## Preview flow
-1. UI boots a PHP Web Worker and registers the Service Worker.
-2. Worker generates a unique `<scope>` and the UI shows an `<iframe src="/preview/<scope>/">`.
-3. The Service Worker forwards preview requests to the UI tab (message bridge), which forwards them to the PHP worker.
-4. The PHP worker executes `public/index.php` (and serves real files from `public/` when present).
+## Preview Flow
 
-## Persistence
-The PHP build used for MVP does not ship Emscripten IDBFS, so the playground persists an overlay snapshot:
-- On boot: restore a zip snapshot from IndexedDB into `/workspace` (selected writable paths).
-- On changes (file writes, artisan runs, web requests): re-zip those paths and store back to IndexedDB (debounced).
+1. The UI initializes the PHP Web Worker and waits for the Service Worker controller.
+2. Each workspace tab generates a unique `<scope>` and renders the preview iframe at `/preview/<scope>/`.
+3. The Service Worker bridges preview HTTP requests to the tab, which dispatches them to the PHP worker and returns the rendered response.
+
+## Deployment & Delivery Modes
+
+- **Standard Mode**: Multi-project environment supporting new projects, snapshots, ZIP import/export, Local Folder Sync, and launching public GitHub repositories.
+- **Dedicated Mode**: Locks the deployment to a configured repository and supports **application release-based prepared workspace delivery**. GitHub Actions attaches `workspace.zip`, `workspace.json`, `playground-releases.json`, and Sigstore provenance attestations to normal application releases; Cloudflare Pages Functions (`/functions/__prebuilt_release__/`) verify and stream those assets directly without runtime GitHub REST API calls or personal access tokens.

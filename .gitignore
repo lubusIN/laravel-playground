@@ -17,17 +17,33 @@ blob-report/
 
 # Temporary, debug & scratch
 scratch/
+tmp/
+temp/
+*.tmp
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Environment & credentials
+# Internal notes & reports
+docs/refactoring/
+*-report.md
+*-audit*.md
+
+# Environment, credentials & local databases
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
+!**/.env.example
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
+*.p12
+*.crt
+*.sqlite
+*.db
 
 # IDE & OS
 .DS_Store
@@ -40,6 +56,6 @@ Thumbs.db
 # Base image build workspace & temporary template archives
 assets/laravel-base/.build/
 apps/playground/public/rootfs-*.zip
+!apps/playground/public/rootfs-13.x.zip
 assets/r2/
 .wrangler/
-

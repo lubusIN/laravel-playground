@@ -1,66 +1,84 @@
-# Laravel Playground (PHP→WASM)
+# Playground for Laravel
 
-Browser-only Laravel runtime inspired by WordPress Playground.
+**Playground for Laravel** runs full Laravel applications directly in your browser using WebAssembly—no local PHP, database server, or backend hosting required.
 
-## Prereqs
-- Node 20+
-- `pnpm` via Corepack (no global install needed). You do **not** need `corepack enable` (it may require `sudo` on macOS).
+## Live Playground & Examples
 
-## Install
-```sh
+- **Official Playground**: [laravelplayground.com](https://laravelplayground.com/)
+- **Real-World Dedicated Demo**: [Gymie Playground](https://playground.gymie.in/) ([`lubusIN/gymie`](https://github.com/lubusIN/gymie))
+
+## Supported Features
+
+- **In-Browser PHP & Laravel Runtime**: Runs PHP 8.3 and 8.4 via WebAssembly (`@php-wasm/web`) with Laravel 12.x and 13.x base images and SQLite (`PDO_SQLite`).
+- **Service Worker Request Routing**: Intercepts scoped preview requests (`/preview/<scope>/`) and routes them through the PHP runtime with per-tab isolation.
+- **Persistent Workspaces & Snapshots**: Saves workspace files, SQLite databases, and Composer dependencies to IndexedDB, with manual snapshots and **Reset demo / Reset project** support.
+- **Code Editor & Developer Tools**: Includes a Monaco code editor, file explorer, quick search, diff/changes view, Artisan & PHP terminal, SQLite database viewer, error logs, and API tester.
+- **Browser-Based Composer & Frontend Builds**: Install, update, and remove Composer packages and run Vite frontend asset builds directly in the browser.
+- **GitHub Repository Launcher**: Launch public Laravel repositories by URL or query string (`?repo=owner/repo`) with support for `_playground/config.json` auto-setup, seeders, and auto-login.
+- **Local Folder Sync**: Two-way workspace sync with a local directory in Chromium-based browsers via the File System Access API.
+- **Floating Preview Toolbar**: Movable bottom toolbar with drag-to-dock corner collapsing, path navigation, layout switching, and quick access to tools.
+
+## Getting Started
+
+### Prerequisites
+
+- **Node.js**: `>= 20`
+- **Corepack / pnpm**: `pnpm 9` (`corepack enable`)
+
+### Local Development
+
+```bash
+# Install dependencies
 corepack pnpm install
-```
 
-## Build a real Laravel 12 rootfs
-This project expects a `rootfs.zip` at `apps/playground/public/rootfs.zip`.
-
-```sh
-corepack pnpm base-image
-```
-
-That command uses your local `php` + `composer` to create a pinned Laravel project, install `vendor/`, and zip it.
-
-If the preview shows `Composer detected issues in your platform` (e.g. requiring PHP 8.4 while the playground runs PHP 8.3), rebuild the base image:
-
-```sh
-corepack pnpm base-image -- --clean
-```
-
-## Run
-```sh
+# Start the development server
 corepack pnpm dev
 ```
 
-Open the URL printed by Vite.
+Open the local URL printed by Vite (typically `http://localhost:5173`).
 
-### Trusted application previews on localhost
+### Build & Test
 
-For applications you trust, such as a reviewed Gymie import, add this line to
-`apps/playground/.env.development.local`:
+```bash
+# Type-check and run tests
+corepack pnpm test
 
-```dotenv
-VITE_PLAYGROUND_TRUSTED_LOCAL_PREVIEW=true
+# Create a production build (outputs to apps/playground/dist)
+corepack pnpm build
 ```
 
-Run `corepack pnpm dev` and open `http://localhost:5173/`. If Vite is already running,
-reload the page after the server picks up the setting. Saved projects and assets
-remain available.
+## Deployment Modes
 
-This opt-in lets preview scripts use the local Playground shell's browser
-storage and APIs. Standard hosted previews retain the opaque sandbox.
+Playground for Laravel supports two deployment modes configured at build time via `VITE_PLAYGROUND_*` variables:
 
-## Notes
-- If `rootfs.zip` is missing, the playground boots a tiny stub filesystem to validate the SW/worker plumbing (not real Laravel).
-- The preview runs under a per-tab scoped path (e.g. `/preview/<scope>/`) so multiple tabs can run independently.
-- Optional tool: if your base image includes Adminer, open it at `/preview/<scope>/__tools__/adminer.php` and connect to SQLite at `/workspace/database/database.sqlite`.
+1. **Standard Mode (`VITE_PLAYGROUND_MODE=standard`, default)**:
+   - Multi-project workspace with project creation, switching, duplication, snapshots, ZIP import/export, Local Folder Sync, and the GitHub repository launcher.
+2. **Dedicated Mode (`VITE_PLAYGROUND_MODE=dedicated`)**:
+   - Locks the deployment to a single configured GitHub repository (`VITE_PLAYGROUND_REPOSITORY`) and ref/tag (`VITE_PLAYGROUND_REF`, with `VITE_PLAYGROUND_RELEASE_TRACKING=pinned` or `latest`).
+   - Supports **application release-based prepared workspace delivery**, where GitHub Actions builds, validates, and attaches `workspace.zip`, `workspace.json`, `playground-releases.json`, and Sigstore provenance attestations to normal application releases, and Cloudflare Pages Functions deliver and verify them without runtime GitHub REST API calls or personal access tokens.
+   - Includes **Reset demo** to restore the workspace, database, files, dependencies, and demo session to the original prepared state.
 
-## Experimental browser build
-The Workspace menu includes **Browser Build** in development. It sends only frontend build sources to the separate browser-Linux runtime and imports the verified `public/build` output back into Laravel. This is an opt-in experiment, not an npm/Composer replacement: dependencies must already be bundled in the runtime image, and the build can take several minutes and reserve over 2 GiB of WASM memory.
+See [Cloudflare Pages Deployment Guide](docs/cloudflare-pages-deployment.md) and [Prebuilt Workspace Guide](tools/prebuilt-workspace/README.md) for setup details.
 
-Prepare the runtime image as described in `tools/browser-runtime-spike/README.md`, then run `corepack pnpm browser-runtime` alongside `corepack pnpm dev`. Open **Workspace → Browser Build**, wait for “Runtime ready,” then click **Build assets**. For a deployed static app, set `VITE_BROWSER_RUNTIME_URL` at build time, serve the runtime assets separately, and configure the app host with COOP/COEP and a `cross-origin-isolated` Permissions-Policy allowing the runtime origin. This path is not validated for production or every browser.
+## Documentation
 
-If Browser Build reports that the page is not cross-origin isolated, restart the dev server and hard reload the Playground tab. In DevTools, `window.crossOriginIsolated` must be `true`. For a static host, the Playground HTML response needs `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Permissions-Policy: cross-origin-isolated=(self "https://your-runtime-origin.example")`. The separate runtime must also allow cross-origin embedding (the included runtime server does this). Serve both over HTTPS in production; JavaScript cannot add these document headers after the page has loaded.
+- [Architecture](docs/ARCHITECTURE.md)
+- [Repository Configuration (`_playground/config.json`)](docs/REPOSITORY_CONFIGURATION.md)
+- [Cloudflare Pages Deployment](docs/cloudflare-pages-deployment.md)
+- [Prebuilt Workspace Delivery](tools/prebuilt-workspace/README.md)
+- [Browser Composer](docs/browser-composer.md)
+- [Current Limitations](docs/LIMITATIONS.md)
+- [Updating Laravel Base Images](docs/UPDATING_LARAVEL.md)
+
+## Contributing & Security
+
+- Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+- To report security vulnerabilities, see [SECURITY.md](SECURITY.md).
+
+## Credits
+
+Built by [LUBUS](https://lubus.in) and contributors. Powered by [`@php-wasm`](https://github.com/WordPress/wordpress-playground) (inspired by WordPress Playground), [`@vivari/core`](https://github.com/nicholasray/vivari), [Monaco Editor](https://microsoft.github.io/monaco-editor/), and [Laravel](https://laravel.com).
 
 ## License
 
-Playground is licensed under the [MIT License](LICENSE). Bundled third-party assets retain their [license notices](apps/playground/public/THIRD-PARTY-NOTICES.txt).
+MIT License — see [LICENSE](LICENSE).
