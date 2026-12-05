@@ -80,10 +80,18 @@ See the [Cloudflare Pages Deployment Guide](docs/cloudflare-pages-deployment.md)
 - Contributions are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md).
 - To report a security issue, see [SECURITY.md](SECURITY.md).
 
-## Credits
+## Inspiration
 
-Built by [LUBUS](https://lubus.in) and contributors. Powered by [`@php-wasm`](https://github.com/WordPress/wordpress-playground) (inspired by WordPress Playground), [`@vivari/core`](https://github.com/nicholasray/vivari), [Monaco Editor](https://microsoft.github.io/monaco-editor/), and [Laravel](https://laravel.com).
+Playground for Laravel is inspired by the foundational work of the [WordPress Playground](https://github.com/WordPress/wordpress-playground) team in bringing full-stack applications into the browser through WebAssembly. It is powered by [`@php-wasm`](https://github.com/WordPress/wordpress-playground), [`@vivari/core`](https://github.com/nicholasray/vivari), [Monaco Editor](https://microsoft.github.io/monaco-editor/), and [Laravel](https://laravel.com).
+
+## Meet Your Artisans
+
+[LUBUS](https://lubus.in/?utm_source=github&utm_medium=open-source&utm_campaign=laravel-playground) is a technology consulting and engineering partner based in Mumbai.
+
+<a href="https://book.lubus.in/">
+<img src="https://raw.githubusercontent.com/lubusIN/.github/refs/heads/main/profile/banner.png" alt="Work with LUBUS">
+</a>
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+Playground for Laravel is open-source software licensed under the [MIT License](LICENSE).
