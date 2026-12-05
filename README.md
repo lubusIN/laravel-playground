@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/playground-preview.png" alt="Playground for Laravel running Laravel 13 in the browser" width="860" />
+  <img src="docs/assets/playground-for-laravel-preview.png" alt="Playground for Laravel running Laravel 13 in the browser" width="860" />
 </p>
 
 ## Why Playground for Laravel?
