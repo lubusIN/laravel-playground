@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="apps/playground/public/favicon.svg" alt="Playground for Laravel" width="64" height="64" />
+  <img src="apps/playground/public/favicon.svg" alt="Playground for Laravel" width="64" />
 </p>
 
 <h1 align="center">Playground for Laravel</h1>
