@@ -1,64 +1,69 @@
-# Playground for Laravel
+<p align="center">
+  <img src="apps/playground/public/favicon.svg" alt="Playground for Laravel" width="64" height="64" />
+</p>
 
-**Playground for Laravel** runs full Laravel applications directly in your browser using WebAssembly—no local PHP, database server, or backend hosting required.
+<h1 align="center">Playground for Laravel</h1>
 
-## Live Playground & Examples
+<p align="center">
+  Run full Laravel applications directly in your browser—no local PHP, database, or server setup required.
+</p>
+
+<p align="center">
+  <a href="https://laravelplayground.com/"><strong>Try Playground</strong></a> ·
+  <a href="https://playground.gymie.in/">Live Demo (Gymie)</a> ·
+  <a href="docs/ARCHITECTURE.md">Documentation</a>
+</p>
+
+<p align="center">
+  <img src="docs/assets/playground-preview.png" alt="Playground for Laravel running Laravel 13 in the browser" width="860" />
+</p>
+
+## Why Playground for Laravel?
+
+- **Try Laravel instantly**: Spin up Laravel 12 or 13 with PHP 8.3 or 8.4 in seconds from any modern browser.
+- **Share reproducible demos & bug reports**: Launch public GitHub repositories directly by URL (`?repo=owner/repo`) with automatic setup, seeding, and demo login.
+- **Embed interactive product demos**: Host dedicated single-application demos with instant **Reset demo** support and fast prepared workspace delivery.
+- **Develop in the browser**: Edit code, run Artisan and Composer commands, inspect SQLite tables, test API routes, and build Vite assets without leaving the tab.
+
+## Features
+
+- **In-Browser PHP & SQLite**: Runs PHP 8.3/8.4 and SQLite locally in your browser with automatic workspace persistence.
+- **Code Editor & Developer Tools**: Built-in Monaco editor, file explorer, quick search, diff viewer, Artisan/PHP terminal, SQLite database browser, error logs, and API tester.
+- **Composer & Frontend Builds**: Install, update, or remove Composer packages and run Vite builds directly in the browser.
+- **Snapshots & Reset**: Save and restore workspace snapshots, or reset a demo back to its clean initial state with one click.
+- **Local Folder Sync**: Two-way directory sync with a local folder in Chromium-based browsers.
+
+## Live Links
 
 - **Official Playground**: [laravelplayground.com](https://laravelplayground.com/)
-- **Real-World Dedicated Demo**: [Gymie Playground](https://playground.gymie.in/) ([`lubusIN/gymie`](https://github.com/lubusIN/gymie))
+- **Example Dedicated Demo**: [Gymie Playground](https://playground.gymie.in/) ([`lubusIN/gymie`](https://github.com/lubusIN/gymie))
 
-## Supported Features
+## Local Development
 
-- **In-Browser PHP & Laravel Runtime**: Runs PHP 8.3 and 8.4 via WebAssembly (`@php-wasm/web`) with Laravel 12.x and 13.x base images and SQLite (`PDO_SQLite`).
-- **Service Worker Request Routing**: Intercepts scoped preview requests (`/preview/<scope>/`) and routes them through the PHP runtime with per-tab isolation.
-- **Persistent Workspaces & Snapshots**: Saves workspace files, SQLite databases, and Composer dependencies to IndexedDB, with manual snapshots and **Reset demo / Reset project** support.
-- **Code Editor & Developer Tools**: Includes a Monaco code editor, file explorer, quick search, diff/changes view, Artisan & PHP terminal, SQLite database viewer, error logs, and API tester.
-- **Browser-Based Composer & Frontend Builds**: Install, update, and remove Composer packages and run Vite frontend asset builds directly in the browser.
-- **GitHub Repository Launcher**: Launch public Laravel repositories by URL or query string (`?repo=owner/repo`) with support for `_playground/config.json` auto-setup, seeders, and auto-login.
-- **Local Folder Sync**: Two-way workspace sync with a local directory in Chromium-based browsers via the File System Access API.
-- **Floating Preview Toolbar**: Movable bottom toolbar with drag-to-dock corner collapsing, path navigation, layout switching, and quick access to tools.
-
-## Getting Started
-
-### Prerequisites
-
-- **Node.js**: `>= 20`
-- **Corepack / pnpm**: `pnpm 9` (`corepack enable`)
-
-### Local Development
+Requires **Node.js `>= 20`** and **Corepack** (`pnpm 9`).
 
 ```bash
-# Install dependencies
+corepack enable
 corepack pnpm install
-
-# Start the development server
 corepack pnpm dev
 ```
 
-Open the local URL printed by Vite (typically `http://localhost:5173`).
-
-### Build & Test
+Open `http://localhost:5173` in your browser.
 
 ```bash
 # Type-check and run tests
 corepack pnpm test
 
-# Create a production build (outputs to apps/playground/dist)
+# Build for production (outputs to apps/playground/dist)
 corepack pnpm build
 ```
 
 ## Deployment Modes
 
-Playground for Laravel supports two deployment modes configured at build time via `VITE_PLAYGROUND_*` variables:
+- **Standard Mode (`VITE_PLAYGROUND_MODE=standard`, default)**: Multi-project workspace with project creation, snapshots, ZIP import/export, Local Folder Sync, and the GitHub repository launcher.
+- **Dedicated Mode (`VITE_PLAYGROUND_MODE=dedicated`)**: Locks the deployment to a single GitHub repository and supports application release-based prepared workspace delivery via GitHub Actions and Cloudflare Pages.
 
-1. **Standard Mode (`VITE_PLAYGROUND_MODE=standard`, default)**:
-   - Multi-project workspace with project creation, switching, duplication, snapshots, ZIP import/export, Local Folder Sync, and the GitHub repository launcher.
-2. **Dedicated Mode (`VITE_PLAYGROUND_MODE=dedicated`)**:
-   - Locks the deployment to a single configured GitHub repository (`VITE_PLAYGROUND_REPOSITORY`) and ref/tag (`VITE_PLAYGROUND_REF`, with `VITE_PLAYGROUND_RELEASE_TRACKING=pinned` or `latest`).
-   - Supports **application release-based prepared workspace delivery**, where GitHub Actions builds, validates, and attaches `workspace.zip`, `workspace.json`, `playground-releases.json`, and Sigstore provenance attestations to normal application releases, and Cloudflare Pages Functions deliver and verify them without runtime GitHub REST API calls or personal access tokens.
-   - Includes **Reset demo** to restore the workspace, database, files, dependencies, and demo session to the original prepared state.
-
-See [Cloudflare Pages Deployment Guide](docs/cloudflare-pages-deployment.md) and [Prebuilt Workspace Guide](tools/prebuilt-workspace/README.md) for setup details.
+See the [Cloudflare Pages Deployment Guide](docs/cloudflare-pages-deployment.md) and [Repository Configuration](docs/REPOSITORY_CONFIGURATION.md) for setup details.
 
 ## Documentation
 
@@ -72,8 +77,8 @@ See [Cloudflare Pages Deployment Guide](docs/cloudflare-pages-deployment.md) and
 
 ## Contributing & Security
 
-- Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
-- To report security vulnerabilities, see [SECURITY.md](SECURITY.md).
+- Contributions are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md).
+- To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ## Credits
 
