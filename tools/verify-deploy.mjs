@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -85,7 +86,14 @@ checkFile("_headers");
 checkFile("sw.js");
 checkFile("manifest.webmanifest");
 checkFile("rootfs.zip");
-checkFile("rootfs-13.x.zip", true);
+if (checkFile("rootfs-13.x.zip")) {
+  const checksum = createHash("sha256").update(fs.readFileSync(path.join(DIST, "rootfs-13.x.zip"))).digest("hex");
+  const expectedChecksum = fs.readFileSync(path.join(ROOT, "assets", "laravel-base", "rootfs-13.x.sha256"), "utf8").trim();
+  if (checksum !== expectedChecksum) {
+    console.error("  ❌ rootfs-13.x.zip does not match the pinned starter checksum.");
+    hasErrors = true;
+  }
+}
 checkFile("rootfs-sample.json");
 checkFile("composer.zip");
 checkFile("composer.phar");
