@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="apps/playground/public/favicon.svg" alt="Playground for Laravel" width="184" />
+  <img src=".github/logo.svg" alt="Playground for Laravel" width="184" />
 </p>
 
 <h1 align="center">Playground for Laravel</h1>
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/playground-for-laravel-preview.png" alt="Playground for Laravel running Laravel 13 in the browser" width="860" />
+  <img src=".github/banner.png" alt="Playground for Laravel running Laravel 13 in the browser" width="860" />
 </p>
 
 ## Why Playground for Laravel?
