@@ -1,6 +1,6 @@
-<p align="center"><img height="50" src=".github/logo.svg" alt="Playground for Laravel"></p>
+<p align="center"><img height="50" src=".github/assets/logo.svg" alt="Playground for Laravel"></p>
 
-![Playground for Laravel](.github/banner.png)
+![Playground for Laravel](.github/assets/banner.png)
 
 [![Launch Playground](https://img.shields.io/badge/Launch%20Playground-0052FF?style=for-the-badge)](https://laravel-playground.pages.dev/)
 
